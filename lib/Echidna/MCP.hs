@@ -43,6 +43,8 @@ import EVM.Types (Addr, VM, VMType(Concrete), W256)
 import EVM.ABI (AbiValue(..), AbiType(..), abiValueType)
 import Echidna.Encoding (jsonValueText)
 import Echidna.Exec (execTx)
+import Echidna.LogicalCoverage (mergeLogicalCoverage)
+import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Test (checkETest, getResultFromVM)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail, isOptimizationTest)
 import Echidna.Types.Solidity (SolConf(..))
@@ -799,6 +801,7 @@ streamableToolsList = object
       , streamableTool "get_reproducer" "Get a reproducer snapshot" streamableReproducerSchema
       , streamableTool "get_coverage_hits" "Get coverage line hits" streamableEmptyArgsSchema
       , streamableTool "get_coverage_executions" "Get per-line execution and failed-execution counts" streamableEmptyArgsSchema
+      , streamableTool "get_logical_coverage" "Get per-method logical coverage (success, failure, revert reasons)" streamableEmptyArgsSchema
       ]
   ]
   where
@@ -863,6 +866,7 @@ streamableResourcesList = object
       , streamableResource "echidna://run/reproducer/<test-key>" "Single reproducer snapshot"
       , streamableResource "echidna://coverage/lines" "Coverage line hits"
       , streamableResource "echidna://coverage/executions" "Coverage per-line execution counts"
+      , streamableResource "echidna://stats/logical-coverage" "Logical coverage"
       ]
   ]
   where
@@ -954,6 +958,7 @@ runStreamableTool env workerRefs st name args =
     "get_coverage_executions" -> do
       result <- streamableCoverageExecutionsWhenReady env st
       pure $ either (StreamableToolRpcError streamableCoverageNotReadyCode) StreamableToolOk result
+    "get_logical_coverage" -> StreamableToolOk <$> streamableLogicalCoverage env workerRefs
     _ -> pure $ StreamableToolRpcError (-32602) ("Unknown tool: " <> name)
 
 readStreamableResource :: Env -> [IORef WorkerState] -> StreamableMCPState -> Text -> IO (Either Text Value)
@@ -970,9 +975,20 @@ readStreamableResource env workerRefs st uri =
         Right parsed -> Right <$> streamableReproducers env st parsed
     ("echidna://coverage/lines", _) -> streamableCoverageLinesWhenReady env st
     ("echidna://coverage/executions", _) -> streamableCoverageExecutionsWhenReady env st
+    ("echidna://stats/logical-coverage", _) -> Right <$> streamableLogicalCoverage env workerRefs
     (path, _) | "echidna://run/reproducer/" `T.isPrefixOf` path ->
       streamableReproducer env st (StreamableReproducerArgs . streamableDecodeUriComponent $ T.drop (T.length "echidna://run/reproducer/") path)
     _ -> pure . Left $ "Unknown resource: " <> uri
+
+streamableLogicalCoverage :: Env -> [IORef WorkerState] -> IO Value
+streamableLogicalCoverage env workerRefs = do
+  workers <- mapM readIORef workerRefs
+  let conf = env.cfg.campaignConf
+      merged =
+        if not conf.logicalCoverage
+          then emptyLogicalCoverage
+          else mergeLogicalCoverage conf.logicalCoverageMaxReasons (map (.logicalCoverage) workers)
+  pure (toJSON merged)
 
 streamableStatus :: Env -> [IORef WorkerState] -> StreamableMCPState -> IO Value
 streamableStatus env workerRefs st = do

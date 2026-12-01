@@ -17,6 +17,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types (W256, VM(labels), VMType(Concrete), Addr, Expr (LitAddr), Contract(..))
 
 import Echidna.ABI (GenDict(..), encodeSig)
+import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalCoverageReport)
 import Echidna.Pretty (ppTxCall)
 import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
 import Echidna.SymExec.Symbolic (forceWord)
@@ -69,13 +70,24 @@ ppCampaign workerStates = do
   let seedPrinted = "Seed: " <> ppSeed workerStates
   corpusPrinted <- ppCorpus
   let callsPrinted = ppTotalCalls workerStates
+  logicalCoveragePrinted <- ppLogicalCoverage workerStates
   pure $ unlines
     [ testsPrinted
     , coveragePrinted
     , corpusPrinted
     , seedPrinted
     , callsPrinted
+    , logicalCoveragePrinted
     ]
+
+ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
+ppLogicalCoverage workerStates = do
+  conf <- asks (.cfg.campaignConf)
+  if not conf.logicalCoverage then
+    pure ""
+  else do
+    let merged = mergeLogicalCoverage conf.logicalCoverageMaxReasons (map (.logicalCoverage) workerStates)
+    pure $ unlines (formatLogicalCoverageReport conf.logicalCoverageTopN merged)
 
 -- | Given rules for pretty-printing associated addresses, and whether to print
 -- them, pretty-print a 'Transaction'.

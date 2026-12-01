@@ -5,7 +5,7 @@ module Echidna.Execution where
 
 import Control.Concurrent.STM (atomically, writeTChan)
 import Control.DeepSeq (force)
-import Control.Monad (when, unless, forM_)
+import Control.Monad (when, unless, forM_, foldM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
 import Control.Monad.Reader (MonadReader, asks, liftIO, ask)
@@ -34,6 +34,7 @@ import EVM.Types qualified as EVM
 import Echidna.ABI
 import Echidna.Events (extractEventValues)
 import Echidna.Exec
+import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
@@ -108,6 +109,19 @@ callseqWithStateFlush publishState vm txSeq isReplaying = do
     rTypes <- gets (.genDict.rTypes)
     modify' $ \ws ->
       ws { sampledFunctions = updateSampleStats rTypes sampled results }
+
+  -- Record per-SolCall logical coverage. Explicit WorkerState update avoids
+  -- clashing with CampaignConf's logicalCoverage field.
+  when conf.logicalCoverage $ do
+    current <- gets (.logicalCoverage)
+    updated <- foldM
+      (\acc (tx, result) -> updateLogicalCoverage conf.logicalCoverageMaxReasons vm' tx result acc)
+      current
+      results
+    let setWorkerLogicalCoverage :: WorkerState -> WorkerState
+        setWorkerLogicalCoverage workerState =
+          workerState { logicalCoverage = updated }
+    modify' setWorkerLogicalCoverage
 
   -- If there is new coverage, add the transaction list to the corpus
   newCoverage <- gets (.newCoverage)

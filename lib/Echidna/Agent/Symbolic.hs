@@ -45,6 +45,7 @@ import Echidna.SymExec.Common (extractTxs, extractErrors)
 import Echidna.SymExec.Exploration (exploreContract, getTargetMethodFromTx, getRandomTargetMethod)
 import Echidna.SymExec.Verification (verifyMethod, isSuitableToVerifyMethod)
 import Echidna.Types.Agent
+import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), getNFuzzWorkers)
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), SymbolicCmd(..), FuzzerCmd(..), BroadcastMsg(NewCoverageInfo))
@@ -98,6 +99,7 @@ instance Agent SymbolicAgent where
           , runningThreads = []
           , prioritizedSequences = []
           , sampledFunctions = Map.empty
+          , logicalCoverage = emptyLogicalCoverage
           }
 
     let callback = get >>= liftIO . writeIORef ref

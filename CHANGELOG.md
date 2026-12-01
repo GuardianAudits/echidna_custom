@@ -1,3 +1,7 @@
+## Unreleased
+
+* Restore built-in logical coverage from the 4.3 line: per-method total/success/fail counts, revert reasons, and argument ranges. Written to `corpusDir/logical_coverage.json`, shown on the status line (`logic:`), included in the text report, and exposed over MCP as `get_logical_coverage` and `echidna://stats/logical-coverage`. Default on; `logicalCoverageTopN` (10) applies to the text summary only; stored revert reasons are capped by `logicalCoverageMaxReasons` (10).
+
 ## 4.5.1
 
 * hevm grows EVM memory geometrically again (2x) instead of to the exact size on every expansion. Exact-size growth copied the whole memory on each expansion, and suites whose call frames reach ~1 MiB of memory (as Solar-built harnesses do) fragmented the Haskell heap: on a Solar-built suite, RSS halves and fragmentation drops from 5.3 GiB to zero with no loss of throughput

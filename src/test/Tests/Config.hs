@@ -10,7 +10,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, assertBool, assertEqual, assertFailure)
 
 import Echidna.Config (defaultConfig, parseConfig)
-import Echidna.Types.Campaign (CampaignConf(..))
+import Echidna.Types.Campaign (CampaignConf(..), defaultLogicalCoverageMaxReasons, defaultLogicalCoverageTopN)
 import Echidna.Types.Config (EConfigWithUsage(..), EConfig(..), MCPConf(..), MCPTransport(..), defaultMCPConf, validateMCPConf)
 import Echidna.Types.Tx (TxConf(..))
 import Echidna.Types.Worker (WorkerEvent(..))
@@ -24,6 +24,25 @@ configTests = testGroup "Configuration tests" $
       assertBool "" config.campaignConf.coverageEnabled
   , testCase "coverage enabled by default" $
       assertBool "" defaultConfig.campaignConf.coverageEnabled
+  , testCase "logicalCoverage enabled by default" $
+      assertBool "" defaultConfig.campaignConf.logicalCoverage
+  , testCase "logicalCoverageTopN defaults to 10" $
+      assertEqual "" defaultLogicalCoverageTopN defaultConfig.campaignConf.logicalCoverageTopN
+  , testCase "logicalCoverageMaxReasons defaults to 10" $
+      assertEqual "" defaultLogicalCoverageMaxReasons defaultConfig.campaignConf.logicalCoverageMaxReasons
+  , testCase "parse logicalCoverage keys" $ do
+      let yaml = BS8.pack $ unlines
+            [ "logicalCoverage: false"
+            , "logicalCoverageTopN: 3"
+            , "logicalCoverageMaxReasons: 7"
+            ]
+      case Y.decodeEither' yaml of
+        Right (c :: EConfigWithUsage) -> do
+          let cc = c.econfig.campaignConf
+          assertEqual "logicalCoverage" False cc.logicalCoverage
+          assertEqual "logicalCoverageTopN" 3 cc.logicalCoverageTopN
+          assertEqual "logicalCoverageMaxReasons" 7 cc.logicalCoverageMaxReasons
+        Left e -> assertFailure $ "unexpected decoding error: " <> show e
   , testCase "edge coverage enabled by default" $
       assertBool "" defaultConfig.campaignConf.coverageEdges
   , testCase "New coverage log keeps its fields in place and appends edges" $ do
@@ -132,6 +151,11 @@ configTests = testGroup "Configuration tests" $
       EConfigWithUsage _ bad unset <- parseConfig "basic/default.yaml"
       assertBool ("unused options: " ++ show bad) $ null bad
       let unset' = unset & sans "seed"
+            & sans "logicalCoverage"
+            & sans "logicalCoverageTopN"
+            & sans "logicalCoverageMaxReasons"
+            & sans "logicalCoverageMaxSamples"
+            & sans "logicalCoverageMaxDepth"
       assertBool ("unset options: " ++ show unset') $ null unset'
   , testCase "W256 decoding" $ do
       let maxW256  = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"

@@ -12,6 +12,7 @@ import Tests.Foundry (foundryTests)
 import Tests.HitCounts (hitCountTests)
 import Tests.FoundryTestGen (foundryTestGenTests)
 import Tests.Integration (integrationTests)
+import Tests.LogicalCoverage (logicalCoverageTests)
 import Tests.MCPParse (mcpParseTests)
 import Tests.Onchain (onchainTests)
 import Tests.Optimization (optimizationTests)
@@ -34,6 +35,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , integrationTests
            , valuesTests
            , coverageTests
+           , logicalCoverageTests
            , sourceMappingTests
            , abiv2Tests
            , assertionTests
