@@ -33,6 +33,7 @@ import EVM.Types (Addr, Contract, VM, VMType(Concrete), W256)
 
 import Echidna.ABI
 import Echidna.Campaign (spawnListener)
+import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalStatus)
 import Echidna.Output.Corpus (saveCorpusEvent)
 import Echidna.Output.JSON qualified
 import Echidna.Types.Agent (runAgent)
@@ -466,6 +467,14 @@ statusLine env states lastUpdateRef = do
           formatWorker (wid, step, seqLength) =
             "W" <> show wid <> ":" <> show step <> "/" <> show shrinkLimit <> "(" <> show seqLength <> ")"
 
+  let logicalCoverageSummary =
+        if env.cfg.campaignConf.logicalCoverage
+          then formatLogicalStatus
+                 (mergeLogicalCoverage
+                    env.cfg.campaignConf.logicalCoverageMaxReasons
+                    (map (.logicalCoverage) states))
+          else ""
+
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)
     <> ", fuzzing: " <> show totalCalls <> "/" <> show env.cfg.campaignConf.testLimit
     <> ", values: " <> show ((.value) <$> filter isOptimizationTest tests)
@@ -473,3 +482,4 @@ statusLine env states lastUpdateRef = do
     <> ", corpus: " <> show (Corpus.corpusSize corpus)
     <> shrinkingPart
     <> ", gas/s: " <> show gasPerSecond
+    <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)

@@ -41,6 +41,7 @@ import EVM.Types (Addr)
 import Echidna
 import Echidna.Campaign (isSuccessful)
 import Echidna.Config
+import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Foundry
@@ -91,7 +92,7 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
 
   initialCorpus <- loadInitialCorpus env
   -- start ui and run tests
-  _campaign <- runReaderT (ui vm dict initialCorpus cliSelectedContract) env
+  campaignStates <- runReaderT (ui vm dict initialCorpus cliSelectedContract) env
 
   tests <- traverse readIORef env.testRefs
 
@@ -130,6 +131,15 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
             (PropertyTest{}, state) | isLargeOrSolved state -> saveRepro test
             _ -> pure ()
 
+  -- save logical coverage independently of coverageFormats
+  when cfg.campaignConf.logicalCoverage $ do
+    let merged = mergeLogicalCoverage
+          cfg.campaignConf.logicalCoverageMaxReasons
+          (map (.logicalCoverage) campaignStates)
+        outputDir = fromMaybe "." cfg.campaignConf.corpusDir
+    liftIO $ createDirectoryIfMissing True outputDir
+    measureIO cfg.solConf.quiet "Saving logical coverage" $
+      LBS.writeFile (outputDir </> "logical_coverage.json") (logicalCoverageToJSON merged)
 
   -- save coverage reports
   let coverageDir = cfg.campaignConf.coverageDir <|> cfg.campaignConf.corpusDir
@@ -168,6 +178,11 @@ data Options = Options
   , cliCorpusDir        :: Maybe FilePath
   , cliCoverageDir      :: Maybe FilePath
   , cliCoverageLineHits :: Maybe Bool
+  , cliLogicalCoverage  :: Maybe Bool
+  , cliLogicalCoverageTopN :: Maybe Int
+  , cliLogicalCoverageMaxReasons :: Maybe Int
+  , cliLogicalCoverageMaxSamples :: Maybe Int
+  , cliLogicalCoverageMaxDepth :: Maybe Int
   , cliMcpEnabled      :: Maybe Bool
   , cliMcpTransport    :: Maybe MCPTransport
   , cliMcpHost         :: Maybe Text
@@ -251,6 +266,21 @@ options = Options . NE.fromList
   <*> optional (option bool $ long "coverage-line-hits"
     <> metavar "BOOL"
     <> help "Write coverage_hits.json and expose line hits over MCP.")
+  <*> optional (option bool $ long "logical-coverage"
+    <> metavar "BOOL"
+    <> help "Enable logical coverage reporting (default: true).")
+  <*> optional (option auto $ long "logical-coverage-topn"
+    <> metavar "INT"
+    <> help "Number of methods to show in logical coverage summary.")
+  <*> optional (option auto $ long "logical-coverage-max-reasons"
+    <> metavar "INT"
+    <> help "Maximum number of revert reasons stored per method.")
+  <*> optional (option auto $ long "logical-coverage-max-samples"
+    <> metavar "INT"
+    <> help "Reserved; unused in this port.")
+  <*> optional (option auto $ long "logical-coverage-max-depth"
+    <> metavar "INT"
+    <> help "Reserved; unused in this port.")
   <*> optional (option bool $ long "mcp"
     <> metavar "BOOL"
     <> help "Enable MCP server.")
@@ -400,6 +430,11 @@ overrideConfig config Options{..} = do
       { corpusDir = cliCorpusDir <|> campaignConf.corpusDir
       , coverageDir = cliCoverageDir <|> campaignConf.coverageDir
       , coverageLineHits = fromMaybe campaignConf.coverageLineHits cliCoverageLineHits
+      , logicalCoverage = fromMaybe campaignConf.logicalCoverage cliLogicalCoverage
+      , logicalCoverageTopN = fromMaybe campaignConf.logicalCoverageTopN cliLogicalCoverageTopN
+      , logicalCoverageMaxReasons = fromMaybe campaignConf.logicalCoverageMaxReasons cliLogicalCoverageMaxReasons
+      , logicalCoverageMaxSamples = fromMaybe campaignConf.logicalCoverageMaxSamples cliLogicalCoverageMaxSamples
+      , logicalCoverageMaxDepth = fromMaybe campaignConf.logicalCoverageMaxDepth cliLogicalCoverageMaxDepth
       , testLimit = fromMaybe campaignConf.testLimit cliTestLimit
       , shrinkLimit = fromMaybe campaignConf.shrinkLimit cliShrinkLimit
       , seqLen = fromMaybe campaignConf.seqLen cliSeqLen

@@ -44,6 +44,7 @@ import Echidna.Transaction (genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
+import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions)
 import Echidna.Types.Config (Env(..), EConfig(..), markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
@@ -96,6 +97,7 @@ instance Agent FuzzerAgent where
           , runningThreads = []
           , prioritizedSequences = []
           , sampledFunctions = Map.empty
+          , logicalCoverage = emptyLogicalCoverage
           }
 
     -- Callback to update the IORef with the current state
