@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE RecordWildCards #-}
 
 {-# LANGUAGE GADTs #-}
@@ -19,7 +20,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as BS16
 import Data.List (sortBy)
 import Data.Map (Map)
-import Data.Map qualified as Map
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -42,6 +43,8 @@ import Echidna.LogicalCoverage.Types
   , mergeLogicalCoverage
   , logicalCoverageToJSON
   , trimReasons
+  , forceCallStats
+  , forceList
   )
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Signature (SolCall)
@@ -65,8 +68,10 @@ updateLogicalCoverage maxReasons vm tx result (LogicalCoverage m) =
       let success = isSuccess result
       let reason = if success then Nothing else failureReason result
       let existing = Map.findWithDefault (emptyCallStats (length (snd solCall))) methodKey m
-      let updated = applyCallUpdate maxReasons success calldataLen (snd solCall) reason existing
-      pure $ LogicalCoverage $ Map.insert methodKey updated m
+      let !updated = applyCallUpdate maxReasons success calldataLen (snd solCall) reason existing
+      -- Data.Map.Strict plus the strict update below keep each stored value
+      -- fully evaluated, so it no longer retains the VM, tx, or result.
+      pure $! LogicalCoverage $ Map.insert methodKey updated m
     _ -> pure $ LogicalCoverage m
 
 formatLogicalStatus :: LogicalCoverage -> String
@@ -157,7 +162,9 @@ applyCallUpdate
   -> CallStats
   -> CallStats
 applyCallUpdate maxReasons success calldataLen args reason stats =
-  stats
+  -- The record fields are strict, but that only reaches WHNF; force the
+  -- contents of the Maybe and list fields as well.
+  forceCallStats $ stats
     { totalCalls = stats.totalCalls + 1
     , successCalls = stats.successCalls + if success then 1 else 0
     , failedCalls = stats.failedCalls + if success then 0 else 1
@@ -175,7 +182,7 @@ updateParamStatsList existing values =
   let targetLen = max (length existing) (length values)
       padded = existing ++ replicate (targetLen - length existing) ParamUnsupported
       updated = zipWith updateParamStats padded values
-  in updated ++ drop (length updated) padded
+  in forceList (updated ++ drop (length updated) padded)
 
 updateParamStats :: ParamStats -> AbiValue -> ParamStats
 updateParamStats stat val =
@@ -216,19 +223,19 @@ updateMin :: Ord a => Maybe a -> Maybe a -> Maybe a
 updateMin existing newVal = case (existing, newVal) of
   (Nothing, x) -> x
   (x, Nothing) -> x
-  (Just x, Just y) -> Just (min x y)
+  (Just x, Just y) -> Just $! min x y
 
 updateMax :: Ord a => Maybe a -> Maybe a -> Maybe a
 updateMax existing newVal = case (existing, newVal) of
   (Nothing, x) -> x
   (x, Nothing) -> x
-  (Just x, Just y) -> Just (max x y)
+  (Just x, Just y) -> Just $! max x y
 
 calldataLength :: SolCall -> Maybe Int
 calldataLength (fname, args) =
   let sig = encodeSig (fname, abiValueType <$> args)
       calldata = abiCalldata sig (V.fromList args)
-  in Just (BS.length calldata)
+  in Just $! BS.length calldata
 
 isSuccess :: VMResult Concrete -> Bool
 isSuccess = \case

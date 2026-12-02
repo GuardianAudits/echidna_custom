@@ -9,13 +9,15 @@ module Echidna.LogicalCoverage.Types
   , mergeLogicalCoverage
   , logicalCoverageToJSON
   , trimReasons
+  , forceCallStats
+  , forceList
   ) where
 
 import Data.Aeson (ToJSON(..), object, (.=), encode)
 import Data.ByteString.Lazy qualified as LBS
 import Data.List (sortBy)
 import Data.Map (Map)
-import Data.Map qualified as Map
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 
 newtype LogicalCoverage = LogicalCoverage
@@ -110,7 +112,7 @@ mergeLogicalCoverage maxReasons coverages =
 
 mergeCallStats :: CallStats -> CallStats -> CallStats
 mergeCallStats a b =
-  CallStats
+  forceCallStats $ CallStats
     { totalCalls = a.totalCalls + b.totalCalls
     , successCalls = a.successCalls + b.successCalls
     , failedCalls = a.failedCalls + b.failedCalls
@@ -126,7 +128,7 @@ mergeParamStatsList a b =
   let targetLen = max (length a) (length b)
       pad xs = xs ++ replicate (targetLen - length xs) ParamUnsupported
       zipped = zipWith mergeParamStats (pad a) (pad b)
-  in zipped
+  in forceList zipped
 
 mergeParamStats :: ParamStats -> ParamStats -> ParamStats
 mergeParamStats x y = case (x, y) of
@@ -146,14 +148,32 @@ trimReasons maxReasons reasons
   where
     compareReason (k1, v1) (k2, v2) = compare v2 v1 <> compare k1 k2
 
+-- | Evaluate the parts of a 'CallStats' that its strict fields leave at WHNF:
+-- the values inside the 'Maybe' fields and every list element. 'ParamStats'
+-- fields are strict, so WHNF of each element is enough. Without this, each
+-- per-call update leaves a thunk that keeps the previous stats alive.
+forceCallStats :: CallStats -> CallStats
+forceCallStats cs =
+  forceMaybe cs.calldataLenMin
+    `seq` forceMaybe cs.calldataLenMax
+    `seq` forceList cs.argStatsSuccess
+    `seq` forceList cs.argStatsFailure
+    `seq` cs
+  where
+    forceMaybe = maybe () (`seq` ())
+
+-- | Evaluate the spine and every element of a list to WHNF.
+forceList :: [a] -> [a]
+forceList xs = foldr seq () xs `seq` xs
+
 minMaybe :: Ord a => Maybe a -> Maybe a -> Maybe a
 minMaybe a b = case (a, b) of
   (Nothing, x) -> x
   (x, Nothing) -> x
-  (Just x, Just y) -> Just (min x y)
+  (Just x, Just y) -> Just $! min x y
 
 maxMaybe :: Ord a => Maybe a -> Maybe a -> Maybe a
 maxMaybe a b = case (a, b) of
   (Nothing, x) -> x
   (x, Nothing) -> x
-  (Just x, Just y) -> Just (max x y)
+  (Just x, Just y) -> Just $! max x y
