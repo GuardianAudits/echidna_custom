@@ -1,6 +1,7 @@
-## Unreleased
+## 4.5.2
 
 * Restore built-in logical coverage from the 4.3 line: per-method total/success/fail counts, revert reasons, and argument ranges. Written to `corpusDir/logical_coverage.json`, shown on the status line (`logic:`), included in the text report, and exposed over MCP as `get_logical_coverage` and `echidna://stats/logical-coverage`. Default on; `logicalCoverageTopN` (10) applies to the text summary only; stored revert reasons are capped by `logicalCoverageMaxReasons` (10).
+* `echidna --version` and the UI title report 4.5.2.
 
 ## 4.5.1
 
