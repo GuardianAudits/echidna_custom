@@ -143,6 +143,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "logicalCoverageMaxReasons" ..!= defaultLogicalCoverageMaxReasons
         <*> v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
         <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
+        <*> v ..:? "logicalCoveragePassThrough" ..!= defaultLogicalCoveragePassThrough
         where
         smtSolver = v ..:? "symExecSMTSolver" >>= \case
           Just ("z3" :: String)  -> pure Z3

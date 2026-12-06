@@ -1,3 +1,9 @@
+## Unreleased (logical coverage: protocol calls)
+
+* Logical coverage now records the calls the harness makes into the code under test, with the values that code receives. A call counts when every frame between it and the transaction is pass-through: the transaction's target, or a method listed in the new `logicalCoveragePassThrough` key (default: the four `doFunctionCall` overloads of the fuzzing templates' `fl`). Read-only calls, delegatecalls, cheatcode calls and calls the protocol makes in turn are left out. Each call is keyed `Contract.method(types)` from the callee's ABI. A proxy's ABI lacks the implementation's methods, so those come from all compiled ABIs and the key names the proxy by its `vm.label`, or `Name@address`. The stats are the same as for harness methods. They are in `protocolCalls` in `logical_coverage.json` and the MCP `get_logical_coverage` result, and in a `Protocol calls:` section of the text report. They are recorded only when coverage is collected.
+* Integer argument stats gain `bands`: 33 call counts by bit length of the absolute value (the value 0, then 1–8, 9–16 … 249–256 bits), and `negative` for signed values. Both are kept separately for succeeded and failed calls, and summed across workers.
+* `logical_coverage.json` and the MCP result carry `schemaVersion: 2` and `bandBits: 8`.
+
 ## 4.5.2
 
 * Restore built-in logical coverage from the 4.3 line: per-method total/success/fail counts, revert reasons, and argument ranges. Written to `corpusDir/logical_coverage.json`, shown on the status line (`logic:`), included in the text report, and exposed over MCP as `get_logical_coverage` and `echidna://stats/logical-coverage`. Default on; `logicalCoverageTopN` (10) applies to the text summary only; stored revert reasons are capped by `logicalCoverageMaxReasons` (10).

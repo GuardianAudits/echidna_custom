@@ -11,13 +11,21 @@ module Echidna.LogicalCoverage
   , mergeLogicalCoverage
   , logicalCoverageToJSON
   , updateLogicalCoverage
+  , recordProtocolCalls
+  , ObservedCall(..)
+  , ProtocolCallKeys
   , formatLogicalStatus
   , formatLogicalCoverageReport
   ) where
 
-import Control.Monad.Reader (MonadReader, MonadIO)
+import Control.Monad (foldM)
+import Control.Monad.Reader (MonadReader, MonadIO, asks)
+import Data.Binary.Get (runGetOrFail)
+import Data.Bits (shiftL, (.|.))
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as BS16
+import Data.ByteString.Lazy qualified as LBS
 import Data.List (sortBy)
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
@@ -26,14 +34,21 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
 import Data.Vector qualified as V
+import Data.Word (Word32)
 import Text.Printf (printf)
 
-import EVM.ABI (AbiValue(..), abiValueType)
-import EVM.Types (VM(..), VMResult(..), VMType(Concrete), EvmError(..), Expr(..))
+import EVM.ABI (AbiType, AbiValue(..), abiValueType, getAbiSeq)
+import EVM.Dapp (DappInfo(..))
+import EVM.Solidity (Method(..), SolcContract(..))
+import EVM.Types (VM(..), VMResult(..), VMType(Concrete), EvmError(..), Expr(..), Contract(..), FunctionSelector(..))
+-- The fields of hevm's Env (vm.env.contracts); its name clashes with Echidna's Env.
+import EVM.Types qualified as EVM (Env(..))
 
 import Echidna.ABI (signatureCall, encodeSig, encodeSigWithName, abiCalldata)
 import Echidna.ContractName (contractNameForAddr)
 import Echidna.Events (decodeRevertMsg)
+import Echidna.SourceMapping (findSrcByMetadata)
+import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.LogicalCoverage.Types
   ( LogicalCoverage(..)
   , CallStats(..)
@@ -45,6 +60,9 @@ import Echidna.LogicalCoverage.Types
   , trimReasons
   , forceCallStats
   , forceList
+  , ObservedCall(..)
+  , ProtocolCallKeys
+  , addToBands
   )
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Signature (SolCall)
@@ -58,7 +76,8 @@ updateLogicalCoverage
   -> VMResult Concrete
   -> LogicalCoverage
   -> m LogicalCoverage
-updateLogicalCoverage maxReasons vm tx result (LogicalCoverage m) =
+updateLogicalCoverage maxReasons vm tx result lc =
+  let m = lc.methods in
   case tx.call of
     SolCall solCall -> do
       contractName <- contractNameForAddr vm tx.dst
@@ -71,12 +90,86 @@ updateLogicalCoverage maxReasons vm tx result (LogicalCoverage m) =
       let !updated = applyCallUpdate maxReasons success calldataLen (snd solCall) reason existing
       -- Data.Map.Strict plus the strict update below keep each stored value
       -- fully evaluated, so it no longer retains the VM, tx, or result.
-      pure $! LogicalCoverage $ Map.insert methodKey updated m
-    _ -> pure $ LogicalCoverage m
+      pure $! lc { methods = Map.insert methodKey updated m }
+    _ -> pure lc
+
+-- | Fold the calls a transaction made into the code under test into
+-- 'protocolCalls'. Each call is keyed by the called contract and method; its
+-- arguments are decoded with that method's ABI, so the argument stats are
+-- the values the protocol received.
+recordProtocolCalls
+  :: (MonadReader Env m, MonadIO m)
+  => Int
+  -> VM Concrete
+  -> ProtocolCallKeys
+  -> [ObservedCall]
+  -> LogicalCoverage
+  -> m (ProtocolCallKeys, LogicalCoverage)
+recordProtocolCalls maxReasons vm keys0 calls lc0 =
+  foldM step (keys0, lc0) calls
+  where
+    step (keys, lc) call = do
+      (keys', (key, argTypes)) <- resolveProtocolCall vm keys call
+      let args = maybe [] (decodeArgs call.callCalldata) argTypes
+          reason = if call.callSuccess then Nothing else Just (decodeRevertReason call.callOutput)
+          argCount = maybe 0 length argTypes
+          existing = Map.findWithDefault (emptyCallStats argCount) key lc.protocolCalls
+          !updated = applyCallUpdate maxReasons call.callSuccess (Just (BS.length call.callCalldata)) args reason existing
+      pure (keys', lc { protocolCalls = Map.insert key updated lc.protocolCalls })
+
+-- | The report key and argument types of a call, from the cache when seen
+-- before. The method comes from the callee's own ABI; a proxy's ABI lacks
+-- the implementation's methods, so those come from all compiled ABIs and
+-- the key names the proxy by its label, or by name and address.
+resolveProtocolCall
+  :: (MonadReader Env m, MonadIO m)
+  => VM Concrete
+  -> ProtocolCallKeys
+  -> ObservedCall
+  -> m (ProtocolCallKeys, (Text, Maybe [AbiType]))
+resolveProtocolCall vm keys call = do
+  let contract = Map.lookup (LitAddr call.callTarget) vm.env.contracts
+      codehash = maybe 0 (\c -> forceWord c.codehash) contract
+      selector = selectorOf call.callCalldata
+      cacheKey = (call.callTarget, codehash, fromMaybe 0 selector)
+  case Map.lookup cacheKey keys of
+    Just resolved -> pure (keys, resolved)
+    Nothing -> do
+      dapp <- asks (.dapp)
+      name <- contractNameForAddr vm call.callTarget
+      let own = contract >>= \c -> findSrcByMetadata c dapp
+          ownMethod = do
+            solc <- own
+            sel <- selector
+            Map.lookup (FunctionSelector sel) solc.abiMap
+          anyMethod = selector >>= \sel -> Map.lookup (FunctionSelector sel) dapp.abiMap
+          instanceName = fromMaybe (name <> "@" <> T.pack (show call.callTarget)) (Map.lookup call.callTarget vm.labels)
+          resolved = case (ownMethod, anyMethod, selector) of
+            (Just method, _, _) -> (name <> "." <> method.methodSignature, Just (map snd method.inputs))
+            (Nothing, Just method, _) -> (instanceName <> "." <> method.methodSignature, Just (map snd method.inputs))
+            (Nothing, Nothing, Just sel) -> (instanceName <> "." <> selectorText sel, Nothing)
+            (Nothing, Nothing, Nothing) -> (instanceName <> ".fallback()", Nothing)
+      pure (Map.insert cacheKey resolved keys, resolved)
+
+selectorOf :: ByteString -> Maybe Word32
+selectorOf cd
+  | BS.length cd < 4 = Nothing
+  | otherwise = Just $ BS.foldl' (\acc b -> (acc `shiftL` 8) .|. fromIntegral b) 0 (BS.take 4 cd)
+
+selectorText :: Word32 -> Text
+selectorText sel = T.pack (printf "0x%08x" sel)
+
+-- | Arguments decoded with the method's types; none when the calldata does
+-- not decode (a call made with hand-built calldata may not).
+decodeArgs :: ByteString -> [AbiType] -> [AbiValue]
+decodeArgs cd types =
+  case runGetOrFail (getAbiSeq (length types) types) (LBS.fromStrict (BS.drop 4 cd)) of
+    Right (_, _, values) -> V.toList values
+    Left _ -> []
 
 formatLogicalStatus :: LogicalCoverage -> String
-formatLogicalStatus (LogicalCoverage stats) =
-  case selectTopMethod stats of
+formatLogicalStatus lc =
+  case selectTopMethod lc.methods of
     Nothing -> ""
     Just (name, st) ->
       let total = st.totalCalls
@@ -88,12 +181,15 @@ formatLogicalStatus (LogicalCoverage stats) =
       in "logic: " <> T.unpack name <> " " <> show ok <> "/" <> show total <> " ok (" <> printf "%.1f%%" pct <> ")" <> suffix
 
 formatLogicalCoverageReport :: Int -> LogicalCoverage -> [String]
-formatLogicalCoverageReport topN (LogicalCoverage stats)
-  | Map.null stats = ["Logical coverage: none"]
+formatLogicalCoverageReport topN lc
+  | Map.null lc.methods && Map.null lc.protocolCalls = ["Logical coverage: none"]
   | otherwise =
-      "Logical coverage:" : concatMap formatEntry (take topN sorted)
+      section "Logical coverage:" lc.methods
+        <> section "Protocol calls:" lc.protocolCalls
   where
-    sorted = sortMethods stats
+    section title stats
+      | Map.null stats = []
+      | otherwise = title : concatMap formatEntry (take topN (sortMethods stats))
 
 formatEntry :: (Text, CallStats) -> [String]
 formatEntry (name, st) =
@@ -191,8 +287,21 @@ updateParamStats stat val =
     Just (Left num) ->
       case stat of
         ParamNumeric{..} ->
-          ParamNumeric { minValue = min minValue num, maxValue = max maxValue num, count = count + 1 }
-        ParamUnsupported -> ParamNumeric { minValue = num, maxValue = num, count = 1 }
+          ParamNumeric
+            { minValue = min minValue num
+            , maxValue = max maxValue num
+            , count = count + 1
+            , bands = addToBands num bands
+            , negative = negative + if num < 0 then 1 else 0
+            }
+        ParamUnsupported ->
+          ParamNumeric
+            { minValue = num
+            , maxValue = num
+            , count = 1
+            , bands = addToBands num mempty
+            , negative = if num < 0 then 1 else 0
+            }
         ParamBool{} -> stat
     Just (Right b) ->
       case stat of

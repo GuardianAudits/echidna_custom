@@ -45,6 +45,8 @@ import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
+import Echidna.LogicalCoverage.CallWatch (CallWatch, WatchConf(..), newCallWatch, passThroughSelectors, watchStep, watchedCalls)
+import Echidna.LogicalCoverage.Types (ObservedCall)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeTypeOf, lookupUsingCodehashOrInsert)
 import Echidna.SymExec.Symbolic (forceBuf)
@@ -286,21 +288,34 @@ data CoverageCache = CoverageCache
     -- when the unit is eligible for hit counts
   }
 
--- | Execute a transaction, logging coverage at every step.
+-- | Execute a transaction, logging coverage at every step. With logical
+-- coverage on, also returns the calls the transaction made into the code
+-- under test (see "Echidna.LogicalCoverage.CallWatch").
 execTxWithCov
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
   => CovSlot -- ^ private coverage slot of the calling agent
   -> Tx
-  -> m (VMResult Concrete, Bool)
+  -> m (VMResult Concrete, Bool, [ObservedCall])
 execTxWithCov slot tx = do
   env <- ask
 
   liftIO $ beginTx slot
   covContextRef <- liftIO $ newIORef (False, Nothing)
+  let campaignConf = env.cfg.campaignConf
+      watchConf
+        | campaignConf.logicalCoverage = Just WatchConf
+            { txTarget = tx.dst
+            , passThrough = passThroughSelectors campaignConf.logicalCoveragePassThrough
+            }
+        | otherwise = Nothing
+  -- Survives across queries, like the coverage context: a call may be
+  -- open when execution stops to fetch a slot.
+  watchRef <- liftIO $ newIORef newCallWatch
 
   modify' (setHevmTracesEnabled False)
-  r <- execTxWith (execCov env covContextRef) tx
+  r <- execTxWith (execCov env covContextRef watchConf watchRef) tx
   modify' (setHevmTracesEnabled False)
+  protocolCalls <- liftIO $ watchedCalls <$> readIORef watchRef
 
   (grew, lastLoc) <- liftIO $ readIORef covContextRef
 
@@ -318,7 +333,7 @@ execTxWithCov slot tx = do
   -- the slot's permanent counts; a failure to do so never affects coverage.
   liftIO $ commitTx slot (failed r)
 
-  pure (r, grew || grew')
+  pure (r, grew || grew', protocolCalls)
   where
     failed r = case getResult r of
       ReturnTrue -> False
@@ -326,26 +341,29 @@ execTxWithCov slot tx = do
       Stop -> False
       _ -> True
     -- the same as EVM.exec but collects coverage, will stop on a query
-    execCov env covContextRef = do
+    execCov env covContextRef watchConf watchRef = do
       vm <- get
       -- The context survives across calls: execution resumes here after
       -- answering a query, and the last location must span the whole tx.
       ctx <- liftIO $ readIORef covContextRef
-      (r, vm', ctx') <- liftIO $ loop Nothing ctx vm
+      watch <- liftIO $ readIORef watchRef
+      (r, vm', ctx', watch') <- liftIO $ loop Nothing ctx watch vm
       liftIO $ writeIORef covContextRef ctx'
+      liftIO $ writeIORef watchRef watch'
       put vm'
       pure r
       where
       -- | Repeatedly exec a step and add coverage until we have an end result
       loop
-        :: Maybe CoverageCache -> CoverageContext -> VM Concrete
-        -> IO (VMResult Concrete, VM Concrete, CoverageContext)
-      loop cache !ctx !vm = case vm.result of
+        :: Maybe CoverageCache -> CoverageContext -> CallWatch -> VM Concrete
+        -> IO (VMResult Concrete, VM Concrete, CoverageContext, CallWatch)
+      loop cache !ctx !watch !vm = case vm.result of
         Nothing -> do
           (cache', ctx') <- addCoverage env slot cache ctx vm
+          let watch' = maybe watch (\wc -> watchStep wc watch vm) watchConf
           vm' <- stepVM vm
-          loop (Just cache') ctx' vm'
-        Just r -> pure (r, vm, ctx)
+          loop (Just cache') ctx' watch' vm'
+        Just r -> pure (r, vm, ctx, watch)
 
       -- | Execute one instruction on the EVM
       stepVM :: VM Concrete -> IO (VM Concrete)
