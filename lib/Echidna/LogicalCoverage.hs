@@ -41,6 +41,8 @@ import EVM.ABI (AbiType, AbiValue(..), abiValueType, getAbiSeq)
 import EVM.Dapp (DappInfo(..))
 import EVM.Solidity (Method(..), SolcContract(..))
 import EVM.Types (VM(..), VMResult(..), VMType(Concrete), EvmError(..), Expr(..), Contract(..), FunctionSelector(..))
+-- The fields of hevm's Env (vm.env.contracts); its name clashes with Echidna's Env.
+import EVM.Types qualified as EVM (Env(..))
 
 import Echidna.ABI (signatureCall, encodeSig, encodeSigWithName, abiCalldata)
 import Echidna.ContractName (contractNameForAddr)
