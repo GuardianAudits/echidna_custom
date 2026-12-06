@@ -98,6 +98,7 @@ instance Agent FuzzerAgent where
           , prioritizedSequences = []
           , sampledFunctions = Map.empty
           , logicalCoverage = emptyLogicalCoverage
+          , protocolCallKeys = Map.empty
           }
 
     -- Callback to update the IORef with the current state

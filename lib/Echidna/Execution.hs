@@ -34,7 +34,7 @@ import EVM.Types qualified as EVM
 import Echidna.ABI
 import Echidna.Events (extractEventValues)
 import Echidna.Exec
-import Echidna.LogicalCoverage (updateLogicalCoverage)
+import Echidna.LogicalCoverage (recordProtocolCalls, updateLogicalCoverage)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
@@ -257,8 +257,17 @@ execTxOptC
 execTxOptC vm tx = do
   env <- ask
   slot <- gets (.covSlot)
-  ((res, grew), vm') <- runStateT (execTxWithCov (env.coverageSlots V.! slot) tx) (resetTxTransientState vm)
+  ((res, grew, protocolCalls), vm') <- runStateT (execTxWithCov (env.coverageSlots V.! slot) tx) (resetTxTransientState vm)
   let vm'' = clearTxBookkeeping vm'
+  -- The calls the harness made into the code under test. Recorded here, per
+  -- transaction, since the VM after this one still holds their callees.
+  unless (null protocolCalls) $ do
+    ws <- get
+    (keys', lc') <- recordProtocolCalls
+      env.cfg.campaignConf.logicalCoverageMaxReasons vm'' ws.protocolCallKeys protocolCalls ws.logicalCoverage
+    let setProtocolCalls :: WorkerState -> WorkerState
+        setProtocolCalls workerState = workerState { protocolCallKeys = keys', logicalCoverage = lc' }
+    modify' setProtocolCalls
   when grew $ do
     modify' $ \workerState ->
       let

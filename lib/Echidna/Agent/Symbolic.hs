@@ -100,6 +100,7 @@ instance Agent SymbolicAgent where
           , prioritizedSequences = []
           , sampledFunctions = Map.empty
           , logicalCoverage = emptyLogicalCoverage
+          , protocolCallKeys = Map.empty
           }
 
     let callback = get >>= liftIO . writeIORef ref

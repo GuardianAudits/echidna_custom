@@ -12,7 +12,7 @@ import EVM.Solvers (Solver(..))
 import EVM.ABI (AbiValue(..))
 
 import Echidna.ABI (GenDict, emptyDict)
-import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
+import Echidna.LogicalCoverage.Types (LogicalCoverage, ProtocolCallKeys, emptyLogicalCoverage)
 import Echidna.Types
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
@@ -181,6 +181,10 @@ data CampaignConf = CampaignConf
     -- ^ Maximum number of samples for future expansions
   , logicalCoverageMaxDepth :: Int
     -- ^ Maximum depth for nested types in future expansions
+  , logicalCoveragePassThrough :: [Text]
+    -- ^ Signatures of harness methods that forward a call to the code under
+    --   test (e.g. @doFunctionCall(address,bytes)@). The call they make is
+    --   recorded as a protocol call, with the values the protocol receives.
   }
 
 -- | The state of a fuzzing campaign.
@@ -209,6 +213,8 @@ data WorkerState = WorkerState
     --   revert history. Keyed by canonical signature (e.g. "totalSupply()").
   , logicalCoverage :: !LogicalCoverage
     -- ^ Per-method call success, failure, and revert-reason stats
+  , protocolCallKeys :: !ProtocolCallKeys
+    -- ^ How this worker reports each protocol call it has seen
   }
 
 initialWorkerState :: WorkerState
@@ -224,6 +230,7 @@ initialWorkerState =
               , prioritizedSequences = []
               , sampledFunctions = Map.empty
               , logicalCoverage = emptyLogicalCoverage
+              , protocolCallKeys = Map.empty
               }
 
 defaultTestLimit :: Int
@@ -263,6 +270,16 @@ defaultLogicalCoverageMaxSamples = 20
 
 defaultLogicalCoverageMaxDepth :: Int
 defaultLogicalCoverageMaxDepth = 2
+
+-- | The forwarding helpers of Guardian's fuzzing templates (SentryFuzzLib,
+-- FuzzLib): @fl.doFunctionCall(target, calldata, ...)@ in every overload.
+defaultLogicalCoveragePassThrough :: [Text]
+defaultLogicalCoveragePassThrough =
+  [ "doFunctionCall(address,bytes)"
+  , "doFunctionCall(address,bytes,address)"
+  , "doFunctionCall(address,bytes,uint256)"
+  , "doFunctionCall(address,bytes,address,uint256)"
+  ]
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,
