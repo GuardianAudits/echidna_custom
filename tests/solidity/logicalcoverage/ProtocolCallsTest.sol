@@ -32,13 +32,13 @@ contract ProtocolCallsTest {
 
   // Direct call from the harness: values 0..1999, above 1000 they revert.
   function fuzz_direct(uint256 seed) public {
-    (bool ok, ) = address(target).call(abi.encodeCall(Target.setValue, (seed % 2000)));
+    (bool ok, ) = address(target).call(abi.encodeWithSelector(Target.setValue.selector, seed % 2000));
     ok;
   }
 
   // Through the forwarder: values 0..499, always succeed.
   function fuzz_forward(uint256 seed) public {
-    fl.doFunctionCall(address(target), abi.encodeCall(Target.setValue, (seed % 500)));
+    fl.doFunctionCall(address(target), abi.encodeWithSelector(Target.setValue.selector, seed % 500));
   }
 
   // A view call: not a protocol call.
