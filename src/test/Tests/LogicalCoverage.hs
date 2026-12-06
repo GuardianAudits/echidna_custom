@@ -100,7 +100,7 @@ logicalCoverageTests = testGroup "Logical coverage tests"
           (Just "LogicalCoverageTest")
           cfg
           FuzzWorker
-        let LogicalCoverage methods = st.logicalCoverage
+        let methods = st.logicalCoverage.methods
 
             lookupMethod :: Text -> IO CallStats
             lookupMethod suffix =
