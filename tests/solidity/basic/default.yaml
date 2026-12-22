@@ -158,3 +158,44 @@ symExecMaxExplore: 10
 # Select the SMT solver when using symbolic execution. Valid values are: "cvc5", "z3" and "bitwuzla"
 # only relevant if symExec is true
 symExecSMTSolver: bitwuzla
+# share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null
+cluster: null
+# cluster:
+#   # address of the hub, wss://host:port. ws:// is only allowed on loopback
+#   hub: wss://10.0.0.5:7700
+#   # unique name of this process
+#   shard: a
+#   # file with the shared token. ECHIDNA_CLUSTER_TOKEN is used when unset
+#   tokenFile: null
+#   # the only CA to trust for the hub. The CAs of the system when unset
+#   caFile: null
+#   # import cursor, pool and undelivered breaks. <corpusDir>/cluster when unset
+#   stateDir: null
+#   # no hub, only collect breaks the way a cluster does, into stateDir
+#   isolated: false
+#   # allow ws:// to a hub that is not on loopback
+#   allowInsecure: false
+#   # allow sharing sequences without a proof
+#   allowUnproven: false
+#   # seconds before the first sequence is offered
+#   warmup: 300
+#   # largest share of all calls the minimizer may use
+#   minimizerShare: 0.1
+#   # calls allowed for one minimization
+#   minimizerBudget: 2000
+#   # largest share of all calls spent on replaying imports
+#   importShare: 0.1
+#   # how often a generated sequence starts with an import
+#   poolProbability: 0.5
+#   # uses without a gain for an own handler after which an import is dropped
+#   trialUses: 50
+#   # imports kept at the same time
+#   poolSize: 500
+#   # found sequences waiting to be offered
+#   candidateQueueSize: 1000
+#   # received imports waiting for their replay
+#   importQueueSize: 200
+#   # offers and minimizations in progress at the same time
+#   maxReservations: 4
+#   # seconds between reports to the hub
+#   statsInterval: 30

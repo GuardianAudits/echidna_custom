@@ -6,8 +6,9 @@ import Control.Exception (SomeException, displayException, handle, throwIO, from
 import Control.Monad (unless, when, forM_)
 import Control.Monad.Random (getRandomR)
 import Control.Monad.Reader (runReaderT, liftIO)
-import Data.Aeson (encode)
+import Data.Aeson (FromJSON(..), Value(..), eitherDecodeFileStrict, encode)
 import Data.Aeson.Key qualified as Aeson.Key
+import Data.Aeson.Types (parseEither)
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (toLower)
 import Data.Function ((&))
@@ -29,6 +30,7 @@ import Options.Applicative
 import Paths_echidna (version)
 import System.Console.ANSI (hNowSupportsANSI)
 import System.Directory (createDirectoryIfMissing)
+import System.Environment (getArgs)
 import System.Exit (die, exitWith, exitSuccess, ExitCode(..), exitFailure)
 import System.FilePath ((</>), (<.>))
 import System.IO (hPutStrLn, stderr)
@@ -40,16 +42,20 @@ import EVM.Types (Addr)
 
 import Echidna
 import Echidna.Campaign (isSuccessful)
+import Echidna.Cluster.Client (withClusterAgent)
+import Echidna.Cluster.Launch (Control, LaunchOptions, control, controlParser, launch, launchOptionsParser)
+import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Foundry
 import Echidna.Output.Source
-import Echidna.Solidity (compileContracts)
+import Echidna.Solidity (compileContracts, readCompiled)
 import Echidna.Test (validateTestMode)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
+import Echidna.Types.Coverage (CoverageFileType)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestMode, EchidnaTest(..), TestConf(..), TestType(..), TestState(..))
 import Echidna.UI
@@ -73,18 +79,33 @@ withStrippedExceptions = handle $ \(e :: SomeException) ->
 
 main :: IO ()
 main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
-  opts@Options{..} <- execParser optsParser
+  execParser optsParser >>= \case
+    Control command -> control command >>= exitWith
+    Fuzz opts (Just cluster) -> do
+      args <- getArgs
+      let load path = parseConfig path >>= \c -> adjustForVerificationMode <$> overrideConfig c.econfig opts
+      launch cluster args (NE.toList opts.cliFilePath) opts.cliRpcUrl load >>= exitWith
+    Fuzz opts Nothing -> fuzz opts
+
+fuzz :: Options -> IO ()
+fuzz opts@Options{..} = do
   EConfigWithUsage loadedCfg ks _ <-
     maybe (pure (EConfigWithUsage defaultConfig mempty mempty)) parseConfig cliConfigFilepath
   cfg' <- overrideConfig loadedCfg opts
-  let cfg = adjustForVerificationMode cfg'
+  section <- traverse (\path -> eitherDecodeFileStrict path >>= either die pure) cliClusterSection
+  let cfg = (adjustForVerificationMode cfg') { clusterConf = fromMaybe cfg'.clusterConf section }
+
+  forM_ cfg.clusterConf $ \cluster ->
+    checkCluster cfg cluster >>= either (die . ("cluster: " <>)) pure
 
   printProjectName cfg.projectName
 
   unless cfg.solConf.quiet $
     forM_ ks $ hPutStrLn stderr . ("Warning: unused option: " ++) . Aeson.Key.toString
 
-  buildOutput <- compileContracts cfg.solConf cliFilePath
+  buildOutput <- if cliReuseBuild
+    then readCompiled cfg.solConf (NE.head cliFilePath)
+    else compileContracts cfg.solConf cliFilePath
 
   -- take the seed from config, otherwise generate a new one
   seed <- maybe (getRandomR (0, maxBound)) pure cfg.campaignConf.seed
@@ -92,7 +113,8 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
 
   initialCorpus <- loadInitialCorpus env
   -- start ui and run tests
-  campaignStates <- runReaderT (ui vm dict initialCorpus cliSelectedContract) env
+  campaignStates <- withClusterAgent env $
+    runReaderT (ui vm dict initialCorpus cliSelectedContract) env
 
   tests <- traverse readIORef env.testRefs
 
@@ -177,6 +199,7 @@ data Options = Options
   , cliOutputFormat     :: Maybe OutputFormat
   , cliCorpusDir        :: Maybe FilePath
   , cliCoverageDir      :: Maybe FilePath
+  , cliCoverageFormats  :: Maybe [CoverageFileType]
   , cliCoverageLineHits :: Maybe Bool
   , cliLogicalCoverage  :: Maybe Bool
   , cliLogicalCoverageTopN :: Maybe Int
@@ -220,12 +243,25 @@ data Options = Options
   , cliSymExecTimeout   :: Maybe Int
   , cliSymExecNSolvers  :: Maybe Int
   , cliDisableOnchainSources :: Bool
+  , cliReuseBuild       :: Bool
+  , cliClusterSection   :: Maybe FilePath
   }
 
-optsParser :: ParserInfo Options
-optsParser = info (helper <*> versionOption <*> options) $ fullDesc
+data Command
+  = Fuzz Options (Maybe LaunchOptions)
+  | Control Control
+
+optsParser :: ParserInfo Command
+optsParser = info (helper <*> versionOption <*> command') $ fullDesc
   <> progDesc "EVM property-based testing framework"
   <> header "Echidna"
+
+command' :: Parser Command
+command' = Control <$> controlParser <|> Fuzz <$> options <*> optional launchOptionsParser
+
+formats :: ReadM [CoverageFileType]
+formats = eitherReader $ \s -> if s == "none" then Right [] else
+  traverse (parseEither parseJSON . String) (T.splitOn "," (T.pack s))
 
 bool :: ReadM Bool
 bool = maybeReader (f . map toLower) where
@@ -263,6 +299,9 @@ options = Options . NE.fromList
   <*> optional (option str $ long "coverage-dir"
     <> metavar "PATH"
     <> help "Directory to save coverage reports. Defaults to corpus-dir if not specified.")
+  <*> optional (option formats $ long "coverage-formats"
+    <> metavar "FORMATS"
+    <> help "Coverage reports to write, for example txt,lcov, or none.")
   <*> optional (option bool $ long "coverage-line-hits"
     <> metavar "BOOL"
     <> help "Write coverage_hits.json and expose line hits over MCP.")
@@ -388,6 +427,11 @@ options = Options . NE.fromList
     <> help ("Number of symbolic execution solvers to run in parallel for each task (assuming sym-exec is enabled). Default is " ++ show defaultSymExecNWorkers))
   <*> switch (long "disable-onchain-sources"
     <> help "Disable on-chain coverage reports and fetching of sources from Sourcify and Etherscan.")
+  <*> switch (long "reuse-build"
+    <> help "Read the existing compiler output in crytic-export (and Foundry's out directory) instead of compiling.")
+  <*> optional (option str $ long "cluster-section"
+    <> metavar "FILE"
+    <> help "File with the cluster section, instead of the one in the config file." <> internal)
 
 versionOption :: Parser (a -> a)
 versionOption = infoOption
@@ -429,6 +473,7 @@ overrideConfig config Options{..} = do
     overrideCampaignConf campaignConf = campaignConf
       { corpusDir = cliCorpusDir <|> campaignConf.corpusDir
       , coverageDir = cliCoverageDir <|> campaignConf.coverageDir
+      , coverageFormats = fromMaybe campaignConf.coverageFormats cliCoverageFormats
       , coverageLineHits = fromMaybe campaignConf.coverageLineHits cliCoverageLineHits
       , logicalCoverage = fromMaybe campaignConf.logicalCoverage cliLogicalCoverage
       , logicalCoverageTopN = fromMaybe campaignConf.logicalCoverageTopN cliLogicalCoverageTopN

@@ -22,6 +22,7 @@ import Echidna.SourceAnalysis.Slither (SlitherInfo)
 import Echidna.SourceMapping (CodehashMap)
 import Echidna.Types.Cache
 import Echidna.Types.Campaign (CampaignConf)
+import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
 import Echidna.Types.InterWorker (Bus)
@@ -105,6 +106,8 @@ data EConfig = EConfig
   , txConf :: TxConf
   , uiConf :: UIConf
   , mcpConf :: MCPConf
+  , clusterConf :: Maybe ClusterConf
+    -- ^ Exchange coverage and breaks with other processes; off when absent
 
   , allEvents :: Bool
   , rpcUrl :: Maybe Text
@@ -199,4 +202,9 @@ data Env = Env
   , contractNameCache :: IORef ContractNameCache
   , chainId :: Maybe W256
   , world :: World
+
+  -- | Set when this process is a shard of a cluster.
+  , cluster :: Maybe ClusterEnv
+  -- | Set in a cluster, and for a run whose breaks are compared with one.
+  , breakCollector :: Maybe BreakCollector
   }

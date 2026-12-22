@@ -1,0 +1,232 @@
+{-# LANGUAGE GADTs #-}
+
+-- | Collects the breaks of a shard. Echidna's tests cannot serve for this: a
+-- test is over after its first failure, but a handler that checks many
+-- invariants can break each of them. So every call that fails an assertion is
+-- looked at here, whatever the state of its test, and counts for the break
+-- with its handler and reason. The tests, their shrinking and their output
+-- stay as they are.
+module Echidna.Cluster.Breaks
+  ( newCollector
+  , collectBreak
+  , collectFalsified
+  , acknowledgeBreak
+  , sendAgain
+  , hitTotals
+  , localKey
+  , breakSummary
+  , handlerOf
+  , selectorBytes
+  , minimizeBreak
+  ) where
+
+import Control.Applicative ((<|>))
+import Control.Concurrent.STM
+import Control.DeepSeq (force)
+import Control.Monad (when)
+import Control.Monad.Catch (MonadThrow)
+import Control.Monad.Reader (MonadIO, MonadReader, asks, liftIO, runReaderT)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
+import Data.Sequence ((|>))
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Vector qualified as V
+import UnliftIO.Exception (tryAny)
+
+import EVM.ABI (AbiType(..), AbiValue(..), Event(..), Indexed(..), decodeAbiValue)
+import EVM.Dapp (DappInfo(..))
+import EVM.Types hiding (Env)
+
+import Echidna.ABI (encodeSig, hashSig, signatureCall)
+import Echidna.Cluster.BreakKey
+import Echidna.Cluster.Minimizer
+import Echidna.Events (decodeRevertMsg)
+import Echidna.SymExec.Symbolic (forceBuf, forceWord)
+import Echidna.Test (checkETest)
+import Echidna.Types.Cluster
+import Echidna.Types.Config (Env(..))
+import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..))
+
+-- | The tests are those of all handlers, also of the ones that this shard does
+-- not generate: they can come with a sequence of another shard, or a corpus.
+newCollector :: VM Concrete -> [EchidnaTest] -> ClusterConf -> IO BreakCollector
+newCollector vm tests conf = do
+  known <- newTVarIO mempty
+  pending <- newTVarIO mempty
+  toMinimize <- newTVarIO mempty
+  pendingMinimized <- newTVarIO mempty
+  executed <- newTVarIO 0
+  replayed <- newTVarIO 0
+  pure BreakCollector
+    { shard = conf.shard, initialVm = vm
+    , handlerTests = Map.fromList
+        [ ((addr, selectorBytes (hashSig (encodeSig sig))), test) | test@EchidnaTest { testType = AssertionTest _ sig addr } <- tests ]
+    , anyAssertion = listToMaybe [ test | test <- tests, isAnyAssertion test ]
+    , known, pending, toMinimize, pendingMinimized, executed, replayed }
+
+-- | The one test that looks for assertions in every other call.
+isAnyAssertion :: EchidnaTest -> Bool
+isAnyAssertion test = case test.testType of
+  CallTest name _ -> name == "AssertionFailed(..)"
+  _ -> False
+
+handlerOf :: Tx -> Text
+handlerOf tx = case tx.call of
+  SolCall call -> encodeSig (signatureCall call)
+  SolCalldata bytes -> "calldata " <> T.pack (show (BS.take 4 bytes))
+  SolCreate _ -> "constructor"
+  NoCall -> "wait"
+
+selectorBytes :: FunctionSelector -> ByteString
+selectorBytes (FunctionSelector w) = BS.pack [ fromIntegral (w `div` (256 ^ i)) | i <- [3, 2, 1, 0 :: Int] ]
+
+-- | Look at an executed call; if it failed an assertion, report it or count it.
+collectBreak
+  :: (MonadIO m, MonadReader Env m, MonadThrow m)
+  => BreakCollector
+  -> [Expr Log]  -- ^ Logs of the call from before its revert was undone
+  -> [Tx]        -- ^ The sequence up to this call
+  -> Tx
+  -> VM Concrete -- ^ After the call
+  -> m ()
+collectBreak collector callLogs txs tx vm = case tx.call of
+  NoCall -> pure ()
+  _ -> case Map.lookup (tx.dst, BS.take 4 (forceBuf vm.state.calldata)) collector.handlerTests of
+    Just test -> check' test
+    Nothing -> mapM_ check' collector.anyAssertion
+  where
+  check' test = checkETest test vm >>= \case
+    (BoolValue False, _) -> do
+      dapp <- asks (.dapp)
+      recordBreak collector (failedCall dapp callLogs vm) (assertionHandler test) txs
+    _ -> pure ()
+
+  assertionHandler test = case test.testType of
+    AssertionTest _ sig _ -> encodeSig sig
+    _ -> handlerOf tx
+
+-- | Count a break, and report it if it is new here.
+recordBreak :: MonadIO m => BreakCollector -> FailedCall -> Text -> [Tx] -> m ()
+recordBreak collector failure handler txs = liftIO $ do
+  now <- realToFrac <$> getPOSIXTime
+  atomically $ do
+    let
+      key = breakKey handler failure.reason failure.outcome
+      breakId = T.drop 2 . T.pack . show . keccak' . encodeUtf8 . T.pack $ show (collector.shard, handler, txs)
+      -- the logs are read from the VM here, so that it can be dropped
+      report = BreakReport
+        { breakId, handler, reason = failure.reason, outcome = failure.outcome
+        , logs = force failure.logs, foundAt = now, txs }
+      count k = KnownBreak { report = k.report, hits = k.hits + 1, lastAt = now }
+    known <- readTVar collector.known
+    if key `Map.member` known
+      then writeTVar collector.known $! Map.adjust count key known
+      else do
+        writeTVar collector.known $! Map.insert key KnownBreak { report, hits = 1, lastAt = now } known
+        modifyTVar' collector.pending $ Map.insert breakId report
+
+-- | What this shard tells breaks apart by. Without a reason it goes by what
+-- the call returned; two shards never do that.
+localKey :: BreakReport -> BreakKey
+localKey b = breakKey b.handler b.reason b.outcome
+
+-- | A falsified test that is not about an assertion in a call: these fail once,
+-- and their name says what failed.
+collectFalsified :: MonadIO m => BreakCollector -> VM Concrete -> EchidnaTest -> m ()
+collectFalsified collector vm test = case test.testType of
+  PropertyTest name _ -> report name "the property does not hold"
+  CallTest name _ | not (isAnyAssertion test) -> report name name
+  _ -> pure ()
+  where
+    report name reason =
+      recordBreak collector FailedCall { reason = Just reason, outcome = lastOutcome vm, logs = [] } name test.reproducer
+
+-- | What the failure of a call says about its reason.
+--
+-- A suite emits AssertFail(reason) and then reverts. Echidna restores the state
+-- from before the call, which drops the logs, so they have to be the ones from
+-- before that; hevm keeps those of reverted calls. The last assertion event is
+-- the one that ended the call. Without one, a revert text is the reason.
+failedCall :: DappInfo -> [Expr Log] -> VM Concrete -> FailedCall
+failedCall dapp callLogs vm = FailedCall
+  { reason = listToMaybe (reverse (mapMaybe fst events)) <|> revertText
+  , outcome = lastOutcome vm
+  , logs = map snd events }
+  where
+  events = map describe (reverse callLogs)
+  revertText = case vm.result of
+    Just (VMFailure (Revert (ConcreteBuf bs))) | "\x08\xc3\x79\xa0" `BS.isPrefixOf` bs
+      , AbiTuple vs <- decodeAbiValue (AbiTupleType (V.singleton AbiStringType)) (LBS.fromStrict (BS.drop 4 bs))
+      , [AbiString s] <- V.toList vs -> Just (decodeUtf8Lenient s)
+    _ -> Nothing
+  -- the reason, if this event gives one, and the event as text
+  describe :: Expr Log -> (Maybe Text, Text)
+  describe = \case
+    LogEntry _ bytes topics | topic:_ <- forceWord <$> topics
+      , Just (Event name _ params) <- Map.lookup topic dapp.eventMap ->
+          let types = [ t | (_, t, NotIndexed) <- params ]
+              values = case decodeAbiValue (AbiTupleType (V.fromList types)) (LBS.fromStrict (forceBuf bytes)) of
+                AbiTuple vs -> V.toList vs
+                v -> [v]
+              text = name <> "(" <> T.intercalate ", " (value <$> values) <> ")"
+              isFailure = "Assert" `T.isPrefixOf` name && "Fail" `T.isInfixOf` name
+              reason = case values of { [AbiString s] -> decodeUtf8Lenient s; _ -> text }
+          in (if isFailure then Just reason else Nothing, text)
+    LogEntry _ bytes topics ->
+      (Nothing, "event " <> T.unwords (T.pack . show . forceWord <$> topics) <> " " <> T.pack (show (ByteStringS (forceBuf bytes))))
+    other -> (Nothing, T.pack (show other))
+  value = \case
+    AbiString s -> T.pack (show (decodeUtf8Lenient s))
+    v -> T.pack (show v)
+
+lastOutcome :: VM Concrete -> Text
+lastOutcome vm = case vm.result of
+  Just (VMFailure (Revert (ConcreteBuf bs))) ->
+    fromMaybe ("revert with " <> T.pack (show (BS.length bs)) <> " bytes") (decodeRevertMsg True bs)
+  Just (VMFailure err) -> T.pack (show err)
+  _ -> "no revert"
+
+-- | The break is on the hub's disk, and may be one the hub wants minimized.
+acknowledgeBreak :: BreakCollector -> Text -> Bool -> STM ()
+acknowledgeBreak collector breakId minimize = do
+  waiting <- readTVar collector.pending
+  writeTVar collector.pending (Map.delete breakId waiting)
+  when minimize $ mapM_ (\b -> modifyTVar' collector.toMinimize (|> b)) (Map.lookup breakId waiting)
+
+-- | For a hub that does not know what the last one was told.
+sendAgain :: BreakCollector -> STM ()
+sendAgain collector = do
+  known <- readTVar collector.known
+  writeTVar collector.pending $ Map.fromList [ (k.report.breakId, k.report) | k <- Map.elems known ]
+
+-- | How often each break was hit since this process started.
+hitTotals :: BreakCollector -> STM [BreakHits]
+hitTotals collector = do
+  known <- readTVar collector.known
+  pure [ BreakHits { group = groupId (reportKey k.report), hits = k.hits, lastAt = k.lastAt }
+       | k <- Map.elems known, k.hits > 0 ]
+
+breakSummary :: BreakCollector -> STM Text
+breakSummary collector = do
+  (withReason, without) <- Map.partitionWithKey (\key _ -> knownReason key) <$> readTVar collector.known
+  pure $ "break groups: " <> T.pack (show (Map.size withReason))
+    <> (if null without then "" else ", breaks with unknown reason: " <> T.pack (show (Map.size without)))
+
+-- | Shorten the sequence of a break, so that its last call still does the same.
+-- Returns the replayed calls. A failure is no loss, the full one is stored.
+minimizeBreak :: Env -> ClusterConf -> BreakCollector -> BreakReport -> IO Int
+minimizeBreak env conf collector report = do
+  outcome <- tryAny $ runReaderT
+    (runMinimizer conf.minimizerBudget collector.initialVm report.txs (length report.txs - 1)) env
+  case outcome of
+    Right (Shortened { txs, certificate }, used) -> used <$ atomically
+      (modifyTVar' collector.pendingMinimized $ Map.insert report.breakId (txs, certificate))
+    Right (NotMinimized _, used) -> pure used
+    Left _ -> pure conf.minimizerBudget

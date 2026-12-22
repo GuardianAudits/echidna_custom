@@ -1,0 +1,11 @@
+testMode: assertion
+testLimit: 1000000000
+workers: 8
+corpusDir: corpus-2
+coverageFormats: ["txt"]
+filterBlacklist: false
+filterFunctions: ["Relay.second(uint256)"]
+cluster:
+  warmup: 1
+  minimizerBudget: 50
+  statsInterval: 1

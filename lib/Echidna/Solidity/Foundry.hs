@@ -10,6 +10,7 @@ module Echidna.Solidity.Foundry
   ( Compiler(..)
   , FoundryBuild(..)
   , compilerFromVersion
+  , forgeOut
   , readFoundryBuilds
   , restoreImmutableReferences
   , foundryOutArg

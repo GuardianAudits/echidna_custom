@@ -1,0 +1,138 @@
+{-# LANGUAGE GADTs #-}
+
+-- | What a fuzz worker of a shard does between two looks at its messages:
+-- replay an import, or fuzz.
+module Echidna.Cluster.Worker
+  ( clusterStep
+  , withinShare
+  ) where
+
+import Control.Concurrent.STM
+import Control.Monad (replicateM, void)
+import Control.Monad.Catch (MonadThrow)
+import Control.Monad.Random.Strict (MonadRandom, getRandom)
+import Control.Monad.Reader (MonadIO, MonadReader, ask, asks, liftIO)
+import Control.Monad.State.Strict (MonadState)
+import Data.IORef (newIORef, readIORef)
+import Data.Map.Strict qualified as Map
+import Data.Sequence (Seq(..), (|>))
+import Data.Set qualified as Set
+import Data.Text qualified as T
+
+import EVM.Types (Expr(LitAddr), VM(..), VMType(Concrete))
+import EVM.Types qualified as EVM (Env(..))
+
+import Echidna.Cluster.Breaks (handlerOf)
+import Echidna.Cluster.Points (callCoverage, markKnown)
+import Echidna.Cluster.Pool (PoolEntry(..), admit, choose, markUsed, poolCount)
+import Echidna.Execution (callseqFrom)
+import Echidna.Transaction (genTx)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..))
+import Echidna.Types.Cluster
+import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..))
+import Echidna.Types.Worker (CampaignEvent(..))
+import Echidna.Worker (pushCampaignEvent)
+
+clusterStep
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => ClusterEnv
+  -> m ()          -- ^ Publish the current worker state
+  -> VM Concrete
+  -> m [Tx]        -- ^ The standard generation
+  -> m ()
+clusterStep cluster publishState vm generate =
+  liftIO (atomically $ takeImport cluster) >>= \case
+    Just imported -> replayImport cluster publishState vm imported
+    Nothing -> fuzz
+  where
+  fuzz = do
+    start <- choosePrefix
+    case start of
+      Nothing -> generate >>= void . callseqFrom Generated publishState vm
+      Just (ident, prefix) -> do
+        env <- ask
+        let missing = env.cfg.campaignConf.seqLen - length prefix
+        rest <- replicateM missing (genTx env.world vm.env.contracts)
+        void $ callseqFrom (FromPool ident (length prefix)) publishState vm (prefix ++ rest)
+
+  choosePrefix = do
+    unused <- liftIO $ (== 0) . poolCount <$> readTVarIO cluster.pool
+    if unused then pure Nothing else do
+      useImport <- (< cluster.conf.poolProbability) <$> getRandom
+      if not useImport then pure Nothing else do
+        r <- getRandom
+        liftIO $ atomically $ do
+          pool <- readTVar cluster.pool
+          case choose r pool of
+            Nothing -> pure Nothing
+            Just (ident, entry) -> do
+              writeTVar cluster.pool $! markUsed ident pool
+              pure (Just (ident, entry.txs))
+
+-- | Whether spending @want@ more calls keeps the @used@ ones within their
+-- share of the total.
+withinShare :: Double -> Int -> Int -> Int -> Bool
+withinShare share used total want =
+  fromIntegral (used + want) <= share * fromIntegral total
+
+-- | Take the next import if the import budget allows its replay. Its calls,
+-- and the repeated last one, are charged here, so workers cannot overdraw.
+takeImport :: ClusterEnv -> STM (Maybe ImportedSequence)
+takeImport cluster = readTVar cluster.imports >>= \case
+  Empty -> pure Nothing
+  next :<| rest -> do
+    c <- readTVar cluster.counters
+    let cost = length next.txs + 1
+    if withinShare cluster.conf.importShare c.importCalls (totalCalls c) cost
+      then do
+        writeTVar cluster.imports rest
+        writeTVar cluster.counters c { importCalls = c.importCalls + cost }
+        pure (Just next)
+      else pure Nothing
+
+-- | Run an import through the normal execution path, so that coverage and
+-- assertion checks see it, then admit it to the pool if its last call reached
+-- what the offer promised.
+replayImport
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => ClusterEnv -> m () -> VM Concrete -> ImportedSequence -> m ()
+replayImport cluster publishState vm imported
+  | null imported.txs || not (all deployed imported.txs) =
+      count $ \c -> c { importsInvalid = c.importsInvalid + 1 }
+  | otherwise = do
+      seqLen <- asks (.cfg.campaignConf.seqLen)
+      beforeLastRef <- liftIO $ newIORef Nothing
+      void $ callseqFrom (FromHub beforeLastRef) publishState vm imported.txs
+      reached <- liftIO (readIORef beforeLastRef) >>= \case
+        Just beforeLast -> fst <$> callCoverage beforeLast (last imported.txs)
+        Nothing -> pure mempty
+      -- found elsewhere already, so not to be attributed to a call here
+      env <- ask
+      liftIO $ markKnown env cluster.knownPoints reached
+      let missing = imported.points Set.\\ reached
+      count $ \c -> c { importsReplayed = c.importsReplayed + 1, checkCalls = c.checkCalls + 1 }
+      if | not (Set.null missing) -> reportMismatch missing
+         -- nothing could be generated after it
+         | length imported.txs >= seqLen ->
+             count $ \c -> c { importsInvalid = c.importsInvalid + 1 }
+         | otherwise -> liftIO $ atomically $ modifyTVar' cluster.pool $
+             admit cluster.conf.poolSize imported.number imported.handler imported.txs
+  where
+  count = liftIO . atomically . modifyTVar' cluster.counters
+  deployed tx = case tx.call of
+    NoCall -> True
+    _ -> LitAddr tx.dst `Map.member` vm.env.contracts
+  reportMismatch missing = do
+    env <- ask
+    let detail = T.pack $ "import " <> show imported.number <> " from " <> T.unpack imported.origin
+          <> " (" <> T.unpack (handlerOf (last imported.txs)) <> ") misses " <> show (Set.size missing)
+          <> " of " <> show (Set.size imported.points) <> " promised points, first: " <> show (Set.findMin missing)
+    liftIO $ do
+      atomically $ do
+        modifyTVar' cluster.counters $ \c -> c { importMismatches = c.importMismatches + 1 }
+        modifyTVar' cluster.pendingMismatches (|> MismatchReport
+          { number = imported.number, missing = Set.size missing
+          , promised = Set.size imported.points, detail })
+      pushCampaignEvent env $ Failure $ "WARNING: cluster import mismatch, " <> T.unpack detail
+        <> ". The hosts do not run the same setup, or replays are not deterministic."

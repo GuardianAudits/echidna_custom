@@ -1,6 +1,7 @@
 module Echidna where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
+import Control.Monad (forM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef)
@@ -26,6 +27,8 @@ import EVM.Solidity (BuildOutput(..), Contracts(Contracts), Method(..), Mutabili
 import EVM.Types hiding (Env)
 
 import Echidna.ABI
+import Echidna.Cluster.Breaks (newCollector)
+import Echidna.Cluster.Setup (mkClusterEnv)
 import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Solidity
@@ -33,6 +36,7 @@ import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
+import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
@@ -69,7 +73,11 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
       contracts = Map.elems contractMap
 
   mainContract <- selectMainContract solConf selectedContract contracts
-  tests <- mkTests solConf campaignConf mainContract
+  -- A shard also runs sequences with handlers of other shards, so it watches
+  -- every handler, not only those it generates.
+  let allTests = mkTests solConf { methodFilter = Blacklist [] } campaignConf mainContract
+      isShard = maybe False (not . (.isolated)) cfg.clusterConf
+  tests <- if isShard then allTests else mkTests solConf campaignConf mainContract
   signatureMap <- mkSignatureMap solConf campaignConf mainContract contracts
 
   -- run processors
@@ -81,11 +89,14 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
 
   let world = mkWorld cfg.solConf signatureMap selectedContract slitherInfo contracts
 
-  env <- mkEnv cfg buildOutput tests world (Just slitherInfo)
+  env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
 
   -- deploy contracts
-  vm <- loadSpecified env mainContract contracts
+  vm <- loadSpecified env0 mainContract contracts
+  breakCollector <- forM cfg.clusterConf $ \conf -> allTests >>= \ts -> newCollector vm ts conf
+  cluster <- sequence $ if isShard then mkClusterEnv env0 vm <$> cfg.clusterConf <*> breakCollector else Nothing
   let
+    env = env0 { cluster, breakCollector }
     deployedAddresses = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
     constants = enhanceConstants slitherInfo
                 <> timeConstants
@@ -156,4 +167,6 @@ mkEnv cfg buildOutput tests world slitherInfo = do
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot
              , slitherInfo, useColor
+             , cluster = Nothing
+             , breakCollector = Nothing
              }
