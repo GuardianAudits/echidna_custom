@@ -68,6 +68,7 @@ mkClusterEnv env vm conf collector = do
   nextOfferId <- newTVarIO firstOffer
   knownPoints <- newKnownPoints env
   findings <- newTVarIO mempty
+  attributed <- newTVarIO []
   candidates <- newTVarIO emptyQueue
   delayed <- newTVarIO []
   offered <- newTVarIO mempty

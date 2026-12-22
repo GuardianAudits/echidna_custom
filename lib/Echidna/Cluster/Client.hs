@@ -42,6 +42,7 @@ import Echidna.Cluster.Breaks (acknowledgeBreak, hitTotals, localKey, sendAgain)
 import Echidna.Cluster.Hooks (queueCandidate)
 import Echidna.Cluster.Isolated (withLocalBreaks)
 import Echidna.Cluster.Minimizer (minimizerProven)
+import Echidna.Cluster.PointsLog (withPointsLog)
 import Echidna.Cluster.Pool (ImportId, ImportPool, emptyPool)
 import Echidna.Cluster.Protocol
 import Echidna.Cluster.Queue (emptyQueue, insertBounded, popBest, queueItems, queueSize)
@@ -58,14 +59,16 @@ import Echidna.Worker (pushCampaignEvent)
 withClusterAgent :: Env -> IO a -> IO a
 withClusterAgent env campaign = case env.cluster of
   Nothing | Just conf <- env.cfg.clusterConf, Just collector <- env.breakCollector ->
-              withLocalBreaks env conf collector campaign
+              withPointsLog env (clusterStateDir env.cfg conf) 60 (pure []) $
+                withLocalBreaks env conf collector campaign
           | otherwise -> campaign
   Just cluster -> do
     let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
     build <- buildReference env cluster.initialVm
     forM_ build.stateHash $ \hash -> tryAny $ restoreState stateFile hash cluster
     let save = forM_ build.stateHash $ \hash -> saveState stateFile hash cluster
-    withAsync (saverLoop env save) $ \_ ->
+        finds = atomically $ reverse <$> swapTVar cluster.attributed []
+    withPointsLog env (clusterStateDir env.cfg cluster.conf) 60 finds $ withAsync (saverLoop env save) $ \_ ->
       withAsync (networkLoop env cluster build) $ \_ ->
         withAsync (backgroundLoop env cluster) $ \_ ->
           (campaign <* finish cluster) `finally` tryAny save

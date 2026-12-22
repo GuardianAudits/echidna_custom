@@ -16,9 +16,10 @@ import Data.Aeson (FromJSON, ToJSON, Value(..), eitherDecode, encode, object, (.
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Char8 qualified as BSC
+import Data.ByteString.Lazy.Char8 qualified as LBSC
 import Data.Foldable (toList)
 import Data.IORef
-import Data.List (isSuffixOf)
+import Data.List (isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -53,6 +54,7 @@ import Echidna.Cluster.Hub.Server
 import Echidna.Cluster.Hub.State
 import Echidna.Cluster.Minimizer (findingCalls)
 import Echidna.Cluster.Points (callCoverage, missingPoints)
+import Echidna.Cluster.PointsLog (withPointsLog)
 import Echidna.Cluster.Pool
 import Echidna.Cluster.Protocol
 import Echidna.Cluster.Queue
@@ -234,6 +236,12 @@ hubTests = testGroup "hub"
             , (201, Received 1 (sequenceOf 7 [1])), (202, Received 2 (sequenceOf 8 [1])) ]
       effects @?= [Send 2 (NotWanted 8 Nothing)]
       Map.size st.sequences @?= 1
+  , testCase "declined offers are counted by shard and reason" $ do
+      let (st, _) = run twoShards
+            [ (1, Received 1 (offerOf 7 [1])), (2, Received 2 (offerOf 8 [1])), (3, Received 1 (sequenceOf 7 [1]))
+            , (4, Received 2 (offerOf 9 [1])), (5, Received 2 (offerOf 10 [1])), (6, Received 2 (sequenceOf 11 [1])) ]
+      st.declined @?= Map.fromList
+        [("b", Map.fromList [("reserved by another shard", 1), ("known points", 2), ("nothing new in the sequence", 1)])]
   , testCase "a sequence without a proof is refused" $ do
       let noProof = Sequence
             { offer = 7, handler = "h", points = PointSet (pts [1]), txs = [call "deposit" 1]
@@ -329,11 +337,14 @@ hubTests = testGroup "hub"
 breakOf :: Double -> Text -> Maybe Text -> [Tx] -> ShardMessage
 breakOf foundAt breakId cause txs = Break { breakId, handler = "h", cause, outcome = "Panic(1)", logs = ["Note()"], foundAt, txs }
 
--- | A number in the status.
-number :: Text -> HubState -> Maybe Int
-number name st = case hubStatus 0 st of
+field :: FromJSON a => Text -> Value -> Maybe a
+field name = \case
   Object o -> parseMaybe (.: Key.fromText name) o
   _ -> Nothing
+
+-- | A number in the status.
+number :: Text -> HubState -> Maybe Int
+number name = field name . hubStatus 0
 
 logTests :: TestTree
 logTests = testGroup "hub log"
@@ -620,6 +631,33 @@ shardTests = testGroup "shard"
       offers <- drainCandidates <$> readTVarIO cluster.candidates
       Set.fromList [ (c.target, Set.toList c.points) | c <- offers ] @?= Set.fromList [ (i, Set.toList (Set.fromList p)) | (i, p) <- groups ]
       assertBool "ends with its target" $ all (\c -> length c.txs == c.target + 1) offers
+  , testCase "the log of covered points adds up, and names the call and the import behind a find" $
+      withSystemTempDirectory "points" $ \dir -> do
+        s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+        let cluster = clusterOf env
+            finds = atomically $ swapTVar cluster.attributed []
+            wrote = map (either error id . eitherDecode . LBSC.pack) . lines <$> readFile (dir </> "points.jsonl")
+            points v = maybe [] (\(PointSet ps) -> [ps]) (field "points" v)
+        deployed <- Set.fromList <$> missingPoints env cluster.knownPoints
+        deployed @?= mempty
+        found <- withPointsLog env dir 1 finds $ do
+          worker s $ void $ callseqFrom Generated (pure ()) vm [call "deposit" 99]
+          prepareOffers env
+          threadDelay 2500000
+          worker s $ void $ callseqFrom (FromPool 5 1) (pure ()) vm opened
+          Set.fromList <$> missingPoints env cluster.knownPoints <* prepareOffers env
+        records <- wrote
+        let ofType t = [ v | v <- records, field "type" v == Just (t :: Text) ]
+            covered = concatMap points (ofType "points")
+        -- the last one was written at the end, not at a full interval
+        (length (ofType "start"), length covered) @?= (1, 2)
+        sum (Set.size <$> covered) @?= Set.size (Set.unions covered)
+        last covered @?= found
+        -- both kinds of records have the same points, and the cluster still
+        -- got its candidates
+        Set.unions (concatMap points (ofType "find")) @?= Set.unions covered
+        [ (field "import" v, field "prefix" v, field "index" v) | v <- ofType "find", not (Set.disjoint found (Set.unions (points v))) ] @?= [(Just (Just 5), Just 1, Just (1 :: Int)) :: (Maybe (Maybe Int), Maybe Int, Maybe Int)]
+        assertBool "in order" $ let ats = [ a | v <- ofType "points", Just a <- [field "at" v] ] in ats == sort (ats :: [Double])
   , testCase "waits stay in place and are no foreign calls" $ do
       s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
       let cluster = clusterOf env

@@ -20,6 +20,7 @@ import Data.Maybe (listToMaybe)
 import Data.Sequence ((|>))
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Vector qualified as V
 
 import Echidna.ABI (encodeSig, hashSig, signatureCall)
@@ -50,7 +51,7 @@ finishSequence
   -> [Int] -- ^ Indices of the calls that found something
   -> [Tx]
   -> IO Bool
-finishSequence cluster origin found txs = atomically $ do
+finishSequence cluster origin found txs = getPOSIXTime >>= \now -> atomically $ do
   let
     calls = V.fromList txs
     foundOwn = filter (isOwnCall cluster . (calls V.!)) found
@@ -60,7 +61,11 @@ finishSequence cluster origin found txs = atomically $ do
       _ -> not (null foundOwn)
     fromHub = case origin of FromHub _ -> True; _ -> False
   unless (fromHub || null found) $
-    queueFinding cluster Finding { txs = take (maximum found + 1) txs }
+    queueFinding cluster Finding
+      { txs = take (maximum found + 1) txs
+      , foundAt = realToFrac now
+      , foreignPrefix = case origin of FromPool ident len -> Just (ident, len); _ -> Nothing
+      }
   case origin of
     FromPool ident len ->
       modifyTVar' cluster.pool $

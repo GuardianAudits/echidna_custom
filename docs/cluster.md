@@ -82,6 +82,15 @@ With `isolated: true` in the section (and only `shard` besides it) a shard has
 no hub, but collects its breaks with the same code into the same files in
 `stateDir`. Use it to compare separate runs with a cluster.
 
+## Coverage over time
+
+Every shard, isolated or not, writes `points.jsonl` in its `stateDir`: when it
+started, once a minute the points that are new since the last record (nothing if
+there are none), and in a cluster a `find` for each call that new points were
+attributed to, with the import the sequence started with, if any. The coverage
+of a whole run is the union of the `points` records; the counters in the status
+lines cannot be united.
+
 ## What to look at
 
 The status line of a shard ends with its cluster state:
