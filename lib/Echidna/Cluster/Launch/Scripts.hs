@@ -66,6 +66,47 @@ collectScript = unlines
   , "fi"
   ]
 
+-- | The commit of a checkout. Reads only.
+-- 1: suite directory
+commitScript :: String
+commitScript = unlines
+  [ "cd \"$1\" && export GIT_OPTIONAL_LOCKS=0 && c=$(git rev-parse --verify -q HEAD) || exit 1"
+  , "if [ -n \"$(git status --porcelain --untracked-files=no)\" ]; then echo \"$c with changes\"; else echo \"$c\"; fi"
+  ]
+
+-- | Export a commit of the suite, without touching the checkout: tracked files
+-- come from the commit, and what git ignores (dependencies, build caches) from
+-- the checkout. Submodules are treated in the same way. Prints the commit.
+-- 1: suite directory, 2: commit or name, 3: directory to create
+exportScript :: String
+exportScript = unlines
+  [ "set -e; umask 077; export GIT_OPTIONAL_LOCKS=0"
+  , "top=$(git -C \"$1\" rev-parse --show-toplevel 2>/dev/null) || { echo 'the suite is not a git checkout' >&2; exit 2; }"
+  , "[ \"$(cd \"$top\" && pwd -P)\" = \"$(cd \"$1\" && pwd -P)\" ] || { echo 'the suite is not at the top of its git checkout' >&2; exit 2; }"
+  , "[ -z \"$(git -C \"$1\" status --porcelain --untracked-files=no)\" ] || { echo 'the checkout has uncommitted changes' >&2; exit 2; }"
+  , "c=$(git -C \"$1\" rev-parse --verify -q --end-of-options \"$2^{commit}\") || { echo \"the checkout has no commit $2\" >&2; exit 2; }"
+  , "mkdir \"$3\"; index=$3.index; list=$3.list; trap 'rm -f \"$index\" \"$list\"' EXIT"
+  , "tar -C \"$1\" --exclude=.git --exclude=.env --exclude='.env.*' --exclude=./crytic-export -cf - . | tar -C \"$3\" -xf -"
+  , "export_tree() {"
+  , "  git -C \"$1\" ls-files -z > \"$list\"; git -C \"$1\" ls-files -o --exclude-standard -z >> \"$list\""
+  -- a submodule is listed as well, but is a directory
+  , "  (cd \"$3\" && xargs -0 -r sh -c 'for f; do [ -d \"$f\" ] && [ ! -L \"$f\" ] || rm -f -- \"$f\"; done' sh < \"$list\")"
+  , "  rm -f \"$index\"; GIT_INDEX_FILE=$index git -C \"$1\" read-tree \"$2\""
+  , "  GIT_INDEX_FILE=$index git -C \"$1\" checkout-index -a -f --prefix=\"$3/\""
+  , "  git -C \"$1\" ls-tree -r \"$2\" | awk '$1 == \"160000\" {sub(/^[^\\t]*\\t/, \"\"); print}' > \"$3/.submodules\""
+  , "  while IFS= read -r m; do"
+  -- one that was never checked out was not needed before either
+  , "    [ -e \"$1/$m/.git\" ] || { echo \"warning: the submodule $m is not checked out\" >&2; continue; }"
+  , "    s=$(git -C \"$1\" rev-parse \"$2:$m\")"
+  , "    git -C \"$1/$m\" cat-file -e \"$s^{commit}\" 2>/dev/null || { echo \"the submodule $m does not have commit $s, fetch it first\" >&2; exit 2; }"
+  , "    mkdir -p \"$3/$m\"; (export_tree \"$1/$m\" \"$s\" \"$3/$m\") || exit 2"
+  , "  done < \"$3/.submodules\""
+  , "  rm -f \"$3/.submodules\""
+  , "}"
+  , "export_tree \"$1\" \"$c\" \"$3\""
+  , "echo \"$c\""
+  ]
+
 -- | Runs on the launcher, after the compilation. Prints the bundle's digest.
 -- 1: bundle directory, 2: archive to write
 sealScript :: String
@@ -107,7 +148,7 @@ startScript = unlines
   [ "set -e; umask 077; cd \"$1\""
   , "IFS= read -r t; printf '%s\\n' \"$t\" > token; cat > env"
   , "printf '%s' \"$4\" > run.sh; printf '%s' \"$5\" > section.json; printf '%s\\n' \"$6\" > run-id"
-  , "touch started; sleep 0.01"
+  , "rm -f exit; [ -e started ] || { touch started; sleep 0.01; }"
   , detach "\"$1\"" "\"$2\"" "\"$3\"" ""
   ]
 
@@ -187,6 +228,22 @@ resultsScript = unlines
   [ "cd \"$1\" || exit 5"
   , "{ find suite state -type f -newer started -print0 2>/dev/null; for f in log exit; do [ -f $f ] && printf '%s\\0' $f; done; } | tar -czf - --null -T -"
   ]
+
+-- | Give a shard of the next generation what the last one wrote to its corpus,
+-- and the sequences it has to prove again (from standard input).
+-- 1: old directory, 2: new directory, 3: corpus directory in the suite, or empty
+carryScript :: String
+carryScript = unlines
+  [ "set -e; umask 077; mkdir -p \"$2/state\"; cat > \"$2/state/recheck.json\""
+  , "if [ -n \"$3\" ] && [ -d \"$1/suite/$3\" ]; then"
+  , "  mkdir -p \"$2/suite/$3\"; cp -R \"$1/suite/$3/.\" \"$2/suite/$3/\""
+  , "fi"
+  ]
+
+-- | Remove a copy that was never started.
+-- 1: directory
+discardScript :: String
+discardScript = "[ ! -e \"$1/FILES.sha256\" ] || [ -e \"$1/started\" ] || rm -rf \"$1\""
 
 -- | Run a command if the process of the current directory (in @$1@, unit @$2@)
 -- is alive. A process id alone proves nothing, so its command line has to name

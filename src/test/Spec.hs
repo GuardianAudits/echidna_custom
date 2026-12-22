@@ -13,6 +13,7 @@ import Tests.Foundry (foundryTests)
 import Tests.HitCounts (hitCountTests)
 import Tests.FoundryTestGen (foundryTestGenTests)
 import Tests.Integration (integrationTests)
+import Tests.Launch (launchTests)
 import Tests.LogicalCoverage (logicalCoverageTests)
 import Tests.MCPParse (mcpParseTests)
 import Tests.Onchain (onchainTests)
@@ -51,5 +52,6 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , foundryTestGenTests
            , cheatTests
            , clusterTests
+           , launchTests
            , symbolicTests
            ]

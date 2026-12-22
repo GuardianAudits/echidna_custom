@@ -35,7 +35,7 @@ class Node(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class Cluster(unittest.TestCase):
+class Hosts(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="echidna-launch-")
         self.hosts = os.path.join(self.dir, "hosts")
@@ -52,8 +52,8 @@ class Cluster(unittest.TestCase):
 
     def tearDown(self):
         for run in self.all_runs():
-            if not os.path.exists(os.path.join(self.runs, run, "stopped")):
-                self.control("--cluster-stop", run)
+            # says so if it is stopped already
+            self.control("--cluster-stop", run)
         shutil.rmtree(self.dir)
 
     def script(self, path, body):
@@ -78,16 +78,16 @@ class Cluster(unittest.TestCase):
         with open(self.pool, "w") as f:
             f.write("# name columns\n" + "\n".join(lines) + "\n")
 
-    def launch(self, *extra, prefix="relay-", timeout=200):
+    def launch(self, *extra, file="relay.sol", contract="Relay", prefix="relay-", timeout=200):
         env = dict(os.environ, ECHIDNA_RPC_FALLBACK_URL=SECRET)
         return subprocess.run(
-            [ECHIDNA, "relay.sol", "--contract", "Relay", "--workers", "1", "--cluster-configs", prefix,
+            [ECHIDNA, file, "--contract", contract, "--workers", "1", "--cluster-configs", prefix,
              "--cluster-pool", self.pool, "--cluster-ssh", self.ssh, "--cluster-dir", self.runs,
              "--cluster-claim-cmd", self.claim_cmd, "--cluster-allow-unproven", *extra],
             cwd=self.suite, env=env, capture_output=True, text=True, timeout=timeout)
 
-    def control(self, option, run):
-        return subprocess.run([ECHIDNA, option, run, "--cluster-dir", self.runs],
+    def control(self, option, run, *args):
+        return subprocess.run([ECHIDNA, option, run, "--cluster-dir", self.runs, *args],
                               capture_output=True, text=True, timeout=200)
 
     def all_runs(self):
@@ -128,6 +128,8 @@ class Cluster(unittest.TestCase):
         out = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
         self.assertEqual([l for l in out.split("\n") if self.dir in l], [])
 
+
+class Cluster(Hosts):
     # --- choosing hosts
 
     def test_chooses_the_first_good_hosts(self):

@@ -49,8 +49,9 @@ cluster:
 ```
 
 The first shard to join sets the reference. The hub refuses one with another
-version, fork block, edge coverage setting or initial state, and one that
-cannot hash its initial state. The other keys, with their defaults, are in
+version, build, chain, fork block, edge coverage setting or initial state, and
+one that cannot hash its initial state. A suite on a fork needs `rpcBlock`. The
+other keys, with their defaults, are in
 `tests/solidity/basic/default.yaml`; an example is in `tests/solidity/cluster`.
 
 The token comes from `tokenFile` or `ECHIDNA_CLUSTER_TOKEN`, never from the
@@ -81,6 +82,94 @@ shortest sequence, and it asks one shard for a minimized sequence.
 With `isolated: true` in the section (and only `shard` besides it) a shard has
 no hub, but collects its breaks with the same code into the same files in
 `stateDir`. Use it to compare separate runs with a cluster.
+
+## Starting a cluster on many hosts
+
+`echidna` can do all of the above itself, from a host (the "launcher") that
+reaches the others with `ssh <name>` without a password:
+
+```sh
+echidna test/Fuzz.sol --contract Fuzz --cluster-configs echidna-batch- --cluster-pool pool.txt --cluster-dry-run
+```
+
+Every YAML file that starts with the prefix becomes a shard on a host of its
+own, named after the rest of the file name. The files need no `cluster` keys;
+those they have, except the connection, are kept. All other options go to every
+shard. The pool file has a host per line, the preferred ones first:
+
+```
+con1 workers=6 mem=9G rts=-M8G
+con2 dir=/data/echidna-runs     # default: echidna-runs in the home directory
+```
+
+A host is taken if it is x86-64 Linux, runs no fuzzer and no other cluster, has
+a load below half of its cores, 5 GB of disk and enough free memory: `mem` if
+that is a size, half of it if it is a percentage, and else half of the total. With too few hosts nothing is started. `--cluster-dry-run`
+stops after this check. `--cluster-claim-cmd` names a command to reserve hosts
+with, called as `COMMAND claim HOST` and `COMMAND release HOST`.
+
+The suite is compiled once, on the launcher, and copied with this Echidna to
+the hosts, where the copy is checked. The hub runs on the launcher, on loopback,
+and every shard reaches it through an ssh tunnel. Token and RPC URLs travel over
+standard input into files that only the user can read. RPC URLs in the YAML
+files are copied with the suite.
+
+- Only hosts whose key is in `known_hosts` are used, and that file is not
+  changed. Connect once by hand to a new host.
+- `--cluster-isolated` starts the same shards without a hub, for comparisons.
+- `--cluster-status RUN` shows the state, `--cluster-stop RUN` stops the shards,
+  collects what they wrote in `~/echidna-runs/RUN/results` and releases the
+  hosts. The run goes on when the launcher's terminal is closed.
+- The launcher is no shard, unless it is in the pool and
+  `--cluster-allow-launcher` is given.
+
+## Changing the suite of a running cluster
+
+```sh
+git -C suite pull   # on the launcher, in the checkout the run was started from
+echidna --cluster-sync RUN [--ref COMMIT]
+```
+
+This is the only place to update; shards never fetch anything. Without `--ref`
+it takes the checkout's current commit. It refuses a checkout with uncommitted
+changes. Ignored files, such as installed dependencies, come from the checkout
+as they are, also for an older commit.
+
+Everything is prepared while the old shards go on: the commit is exported,
+compiled and deployed once, the YAML files are checked, and the result is copied
+to all hosts. If any of it fails nothing has changed. Then all shards stop,
+saving their corpus, and start on the new build with it; the time without
+fuzzing is printed. More YAML files take more free hosts, fewer release some.
+
+The new build is a new generation with its own hub in `RUN/g2`, `RUN/g3`, ...;
+the old one stays readable. Coverage does not carry over. The sequences that
+were shared go back to the shard they came from, which has to prove them again
+(`rechecked` and, for those that give nothing any more, `recheckedEmpty` in
+`status.json`). `--cluster-sync RUN --ref OLD` goes back.
+
+If the launcher dies in the middle, remove `RUN/syncing` and sync again.
+`--cluster-pin` at the start protects a run from this command.
+
+### Breaks after a sync
+
+The full sequence of every group is replayed on the new build:
+
+- `open`: the same assertion fails, or the sequence could not be checked
+- `changed`: the last call fails for another reason, which has a group of its own
+- `not reproduced`: the last call does not fail any more. **That is not the same
+  as fixed.** The setup may have changed so that the calls do something else. The
+  status says how the call ends and whether it still executes the statement with
+  the check, as far as the text of the reason tells where that is.
+
+No group is ever removed, and all of them count in the total. A group that was
+gone and fails again is open, and shown first. `history.jsonl` in the directory
+of the run has every state with commit and time.
+
+```sh
+echidna --cluster-note RUN --group 1f2e3d4c5b6a7988 --note "same as L-07"
+```
+
+puts a note next to a group. It changes nothing else.
 
 ## Coverage over time
 
