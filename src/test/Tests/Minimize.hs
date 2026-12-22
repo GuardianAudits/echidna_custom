@@ -1,0 +1,711 @@
+{-# LANGUAGE GADTs #-}
+{-# OPTIONS_GHC -Wno-ambiguous-fields #-}
+
+module Tests.Minimize (minimizeTests) where
+
+import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (modifyMVar_)
+import Control.Exception (bracket, evaluate)
+import Control.Monad (forM_, forever, unless, when)
+import Control.Monad.Reader (ReaderT, runReaderT)
+import Data.Aeson (decode, encode)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (isInfixOf, nub)
+import Data.List.NonEmpty (NonEmpty(..))
+import Data.Map.Strict qualified as Map
+import Data.Primitive.PrimVar (readPrimVar)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import System.Directory (doesFileExist, removePathForcibly)
+import System.IO.Unsafe (unsafePerformIO)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCaseInfo)
+import Test.Tasty.QuickCheck
+  (Gen, choose, counterexample, elements, forAll, frequency, ioProperty, label, property, testProperty, vectorOf, withMaxSuccess, (===))
+
+import EVM.ABI (AbiValue(..))
+import EVM.Dapp (DappInfo(..))
+import EVM.FeeSchedule (FeeSchedule(..))
+import EVM.Fetch qualified as Fetch
+import EVM.Solidity (SolcContract(..))
+import EVM.Types hiding (BlockNumber, Env, GT, LT, TxValue)
+import EVM.Types qualified as EVM
+
+import Common (loadSolTests, solcV, testConfig, withSolcVersion)
+import Echidna ()
+import Echidna.Exec (execTx)
+import Echidna.Minimize
+import Echidna.Minimize.Replay (Outcome(..), newQueries, privateEnv, runTarget)
+import Echidna.Minimize.State
+import Echidna.Solidity (compileContracts)
+import Echidna.Types (emptyAccount)
+import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Coverage (coverageStatsExact)
+import Echidna.Types.Coverage.PointId
+import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
+
+-- * Setup
+
+-- | Compiled and deployed once for all tests. Replays never change it, which
+-- "leaves the campaign alone" checks.
+{-# NOINLINE setup #-}
+setup :: (VM Concrete, Env)
+setup = unsafePerformIO $ do
+  let cfg = testConfig { solConf = testConfig.solConf { allowFFI = True, balanceContract = 1000, disableSlither = True, testMode = "assertion" } }
+  build <- compileContracts cfg.solConf ("minimize/minimize.sol" :| [])
+  (vm, env, _) <- loadSolTests cfg build (Just "MinimizeTarget")
+  pure (vm, env)
+
+vm0 :: VM Concrete
+vm0 = fst setup
+
+env0 :: Env
+env0 = snd setup
+
+harness, user :: Addr
+harness = env0.cfg.solConf.contractAddr
+user = 0x10000
+
+call :: Text -> [AbiValue] -> Tx
+call f args = basicTx f args user harness 100_000_000 (0, 0)
+
+uint :: Integer -> AbiValue
+uint = AbiUInt 256 . fromInteger
+
+waiting :: (W256, W256) -> Tx -> Tx
+waiting d tx = tx { delay = d }
+
+onlyWait :: Tx -> Tx
+onlyWait tx = tx { call = NoCall }
+
+run :: ReaderT Env IO a -> IO a
+run act = runReaderT act env0
+
+names :: [Tx] -> [Text]
+names txs = [ case tx.call of { SolCall (f, _) -> f; NoCall -> "*wait*"; _ -> "?" } | tx <- txs ]
+
+test :: String -> Assertion -> TestTree
+test name act = testCaseInfo name $ if haveSolc then "" <$ act else pure skipped
+
+skipped :: String
+skipped = "SKIPPED: needs solc 0.8.25 or later"
+
+{-# NOINLINE haveSolc #-}
+haveSolc :: Bool
+haveSolc = unsafePerformIO $ do
+  ref <- newIORef False
+  withSolcVersion (Just (>= solcV (0,8,25))) (writeIORef ref True)
+  readIORef ref
+
+minimizeIn :: Env -> Criterion -> [Tx] -> IO MinimizeOutcome
+minimizeIn env criterion txs = runReaderT (minimizeSequenceWith criterion 5000 vm0 txs (length txs - 1)) env
+
+minimizesTo :: Criterion -> [Tx] -> [Text] -> Assertion
+minimizesTo criterion txs expected = do
+  outcome <- minimizeIn env0 criterion txs
+  case outcome of
+    Minimized short cert -> do
+      assertEqual "remaining calls" expected (names short)
+      assertBool "is minimal" cert.onlyMinimal
+      assertEqual "criterion" criterion cert.criterion
+      assertEqual "certificate survives JSON" (Just cert) (decode (encode cert))
+      again <- run $ verifyMinimizedWith criterion vm0 txs (length txs - 1) short
+      case again of
+        Left why -> assertFailure ("independent check: " <> T.unpack why)
+        Right c -> assertEqual "same evidence" (evidence cert) (evidence c)
+    other -> assertFailure (show other)
+  where
+  evidence c = (c.initialStateHash, c.preStateHash, c.postStateHash, c.resultHash, c.logsHash, c.coverageHash, c.preStateDiff)
+
+-- | The checker rejects this shorter sequence, for this reason.
+rejects :: Criterion -> [Tx] -> [Tx] -> String -> Assertion
+rejects criterion full short why =
+  run (verifyMinimizedWith criterion vm0 full (length full - 1) short) >>= saying why
+
+saying :: String -> Either Text a -> Assertion
+saying why = \case
+  Right _ -> assertFailure "was accepted"
+  Left reason -> assertBool (T.unpack reason) (why `isInfixOf` T.unpack reason)
+
+accepted :: Either Text a -> Assertion
+accepted = either (assertFailure . T.unpack) (const $ pure ())
+
+failsWith :: String -> MinimizeOutcome -> Assertion
+failsWith why = \case
+  MinimizeFailed reason -> saying why (Left reason :: Either Text ())
+  other -> assertFailure (show other)
+
+-- * Tests
+
+minimizeTests :: TestTree
+minimizeTests = testGroup "Sequence minimizer"
+  [ removalTests, rejectionTests, outcomeTests, stateTests, mutationTests, forkTests, refusalTests, propertyTests ]
+
+junk :: [Tx]
+junk =
+  [ call "noop" [], call "look" [], call "failing" [uint 3], call "setC" [uint 5]
+  , call "incC" [], call "decC" [], call "say" [uint 1], call "temporary" [uint 4], call "setC" [uint 0] ]
+
+setA, setB :: Integer -> Tx
+setA x = call "setA" [uint x]
+setB x = call "setB" [uint x]
+
+both' :: (Criterion -> Assertion) -> Assertion
+both' = forM_ [TargetResult, StrictState]
+
+removalTests :: TestTree
+removalTests = testGroup "Removes what the target does not need"
+  [ test "junk of every kind" $ both' $ \c ->
+      minimizesTo c (junk ++ [setA 7] ++ junk ++ [setB 9] ++ junk ++ [call "both" []]) ["setA", "setB", "both"]
+  , test "a write the target never reads: only equal state keeps it" $ do
+      let txs = [call "count" [], setA 7, call "value" []]
+      minimizesTo StrictState txs ["count", "setA", "value"]
+      minimizesTo TargetResult txs ["setA", "value"]
+  , test "an overwritten write" $ both' $ \c ->
+      minimizesTo c [setA 1, setA 7, call "value" []] ["setA", "value"]
+  , test "a pair that cancels out" $ both' $ \c ->
+      minimizesTo c [setA 7, call "incC" [], setB 9, call "decC" [], call "both" []] ["setA", "setB", "both"]
+  , test "an overwritten write that was read in between stays" $ both' $ \c ->
+      minimizesTo c [setA 7, call "copyAtoB" [], setA 1, call "look" [], call "look" []]
+        (if c == StrictState then ["setA", "copyAtoB", "setA", "look"] else ["setA", "copyAtoB", "setA", "look"])
+  , test "a later call takes over the work" $ both' $ \c ->
+      minimizesTo c [call "ensure" [], call "noop" [], call "ensure" [], call "counted" []] ["ensure", "counted"]
+  , test "only the delays of calls matter" $ both' $ \c ->
+      minimizesTo c [waiting (60, 1) (call "failing" [uint 1]), waiting (50, 2) (call "noop" []), call "late" []] ["*wait*", "late"]
+  , test "block number from a delay" $
+      minimizesTo TargetResult [waiting (60, 3) (call "say" [uint 1]), call "blockNumber" []] ["*wait*", "blockNumber"]
+  , test "warp sets the time, whatever the delay before it" $
+      both' $ \c -> minimizesTo c [call "noop" [], call "warp" [uint 1600000000], call "late" []] ["warp", "late"]
+  , test "contract creation counts through the nonce" $ do
+      let txs = [call "make" [uint 1], call "forgetChild" [], call "noop" [], call "creates" []]
+      minimizesTo TargetResult txs ["make", "creates"]
+      minimizesTo StrictState txs ["make", "forgetChild", "creates"]
+  , test "sent ether" $
+      minimizesTo TargetResult [call "pay" [AbiAddress 0xaaaa, uint 10], call "count" [], call "balance" []] ["pay", "balance"]
+  , test "transient storage does not outlive a call" $ both' $ \c ->
+      minimizesTo c [call "temporary" [uint 3], call "readTemporary" []] ["readTemporary"]
+  , test "a prank does not outlive a call" $ both' $ \c ->
+      minimizesTo c [call "leavePrank" [], call "askSelf" []] ["askSelf"]
+  , test "cheatcode environment" $
+      minimizesTo TargetResult [call "setX" [AbiString "5"], call "count" [], call "readX" []] ["setX", "readX"]
+  , test "a reverting target" $
+      minimizesTo TargetResult [setA 7, call "count" [], call "reverts" []] ["setA", "reverts"]
+  , test "a failed assertion" $
+      minimizesTo TargetResult [call "count" [], setA 7, setB 7, call "asserts" []] ["setA", "asserts"]
+  , test "a failed assertion with its reason in an event" $
+      minimizesTo TargetResult [call "count" [], setA 7, setB 7, call "breaks" []] ["setA", "breaks"]
+  , test "a call to a destroyed contract does not move time" $ do
+      (_, vm1) <- run $ execTx vm0 (call "bomb" [])
+      dead <- case vm1.tx.subState.selfdestructs of
+        LitAddr d : _ -> pure d
+        _ -> assertFailure "nothing was destroyed"
+      let toDead = waiting (100, 1) (call "noop" []) { dst = dead }
+          txs = [call "bomb" [], toDead, call "late" []]
+      minimizesTo StrictState txs ["bomb", "late"]
+      -- waiting there instead would be wrong
+      let wrong = [call "bomb" [], onlyWait (waiting (100, 1) (call "noop" [])), call "late" []]
+      rejects StrictState txs wrong "BlockTimestamp"
+      rejects TargetResult txs wrong "CallLog #0"
+  , test "calls after the target are ignored" $
+      run (minimizeSequence 1000 vm0 [call "count" [], setA 7, call "value" [], setA 1] 2) >>= \case
+        Minimized short _ -> assertEqual "calls" ["setA", "value"] (names short)
+        other -> assertFailure (show other)
+  , test "joined delays stay within what the campaign generates" $ do
+      let wait = waiting (400_000, 40_000) (call "noop" [])
+          within (tx :: Tx) = fst tx.delay <= env0.cfg.txConf.maxTimeDelay && snd tx.delay <= env0.cfg.txConf.maxBlockDelay
+      both' $ \c -> minimizeIn env0 c [wait, wait, wait, call "blockNumber" []] >>= \case
+        Minimized short _ -> do
+          assertEqual "calls" ["*wait*", "*wait*", "*wait*", "blockNumber"] (names short)
+          assertBool "limits" (all within short)
+        other -> assertFailure (show other)
+  , test "a small budget still gives a proven result" $ do
+      let txs = junk ++ [call "count" [], setA 7, setB 9, call "both" []]
+          minimize n = run (minimizeSequence n vm0 txs (length txs - 1))
+      minimize (4 * length txs) >>= \case
+        Minimized short cert -> do
+          assertBool "not claimed minimal" (not cert.onlyMinimal || names short == ["setA", "setB", "both"])
+          assertBool "within budget" (cert.replayedCalls <= 4 * length txs)
+          assertBool "shorter" (length short < length txs)
+        other -> assertFailure (show other)
+      minimize (4 * length txs - 1) >>= failsWith "budget"
+  ]
+
+-- | End to end: the shorter sequence is wrong, and the checker says why.
+rejectionTests :: TestTree
+rejectionTests = testGroup "The checker rejects a wrong sequence"
+  [ test "a dropped call: log missing" $ bothWays [setA 7, setB 9, call "both" []] [setB 9, call "both" []] "CallLog #0"
+  , test "different log data" $ bothWays [setA 7, call "logs" []] [call "logs" []] "CallLog #0"
+  , test "different log topic" $ bothWays [setA 7, call "topic" []] [call "topic" []] "CallLog #0"
+  , test "different log of a failed assertion, all else equal" $
+      bothWays [setA 7, call "breaks" []] [call "breaks" []] "CallLog #0"
+  , test "different log of a call that reverted inside a successful target" $
+      bothWays [setA 7, call "innerRevert" []] [call "innerRevert" []] "CallLog #0"
+  , test "different return data" $ bothWays [setA 7, call "value" []] [call "value" []] "CallResult"
+  , test "different revert data" $ bothWays [setA 7, call "reverts" []] [call "reverts" []] "CallResult"
+  , test "different result kind" $ do
+      bothWays [setA 7, call "kind" []] [call "kind" []] "CallResult"
+      bothWays [setA 7, call "asserts" []] [call "asserts" []] "CallResult"
+  , test "different coverage only" $ bothWays [setA 7, call "branch" []] [call "branch" []] "CallCoverage"
+  , test "a dropped delay" $ do
+      let full = [waiting (100, 1) (call "noop" []), call "late" []]
+      rejects TargetResult full [call "late" []] "CallLog #0"
+      rejects StrictState full [call "late" []] "BlockTimestamp"
+  , test "waits that are not those of the removed calls, though the target does not care" $ do
+      let full = [waiting (30, 1) (call "noop" []), setA 7, waiting (20, 2) (call "noop" []), call "value" []]
+          wait d = onlyWait (waiting d (call "noop" []))
+          try' short = rejects TargetResult full short "does not wait as long"
+      run (verifyMinimized vm0 full 3 [wait (30, 1), setA 7, wait (10, 1), wait (10, 1), call "value" []]) >>= accepted
+      try' [setA 7, call "value" []]
+      try' [wait (50, 3), setA 7, call "value" []]
+      try' [wait (30, 1), setA 7, wait (20, 3), call "value" []]
+      try' [wait (31, 1), setA 7, wait (20, 2), call "value" []]
+      -- the same call twice: either may be the one that stayed
+      let twice = [setA 7, waiting (5, 5) (call "noop" []), setA 7, call "value" []]
+      run (verifyMinimized vm0 twice 3 [setA 7, wait (5, 5), call "value" []]) >>= accepted
+      run (verifyMinimized vm0 twice 3 [wait (5, 5), setA 7, call "value" []]) >>= accepted
+      rejects TargetResult twice [setA 7, call "value" []] "does not wait as long"
+  , test "a leftover environment variable" $ do
+      let full = [call "setX" [AbiString "5"], call "setX" [AbiString "6"], call "readX" []]
+          short = [call "setX" [AbiString "5"], call "readX" []]
+      rejects TargetResult full short "CallResult"
+      rejects StrictState full short "VmOsEnv"
+  , test "a dropped contract creation" $ bothWays [call "make" [uint 1], call "creates" []] [call "creates" []] "CallLog #0"
+  , test "sent ether" $ bothWays [call "pay" [AbiAddress 0xaaaa, uint 1], call "balance" []] [call "balance" []] "CallResult"
+  , test "state the target does not read" $ do
+      let drops f why = rejects StrictState [f, call "noop" []] [call "noop" []] why
+      drops (call "count" []) "AccStorage slot 0x3"
+      drops (call "make" [uint 1]) "contract"
+      drops (call "pay" [AbiAddress 0xaaaa, uint 1]) "contract 0x000000000000000000000000000000000000aaaa"
+      drops (call "name" []) "VmLabels"
+      drops (call "openFork" []) "fork 1"
+      drops (call "bomb" []) "TxSelfdestructs"
+      -- the target's outcome is the same all the same, and the certificate
+      -- says what is not
+      run (verifyMinimized vm0 [call "count" [], call "noop" []] 1 [call "noop" []]) >>= \case
+        Left why -> assertFailure (T.unpack why)
+        Right cert -> do
+          assertEqual "harness slots listed" 1 cert.preStateDiff.harnessSlots
+          assertEqual "nothing else" (0, 0, 0) (cert.preStateDiff.otherSlots, cert.preStateDiff.otherContracts, cert.preStateDiff.otherFields)
+          assertBool "says so" ("does not mean equal behaviour" `T.isInfixOf` cert.statement)
+  , test "a different target" $ rejects TargetResult [setA 7, call "both" []] [setA 7, call "noop" []] "does not end with the target"
+  , test "a changed argument" $ rejects TargetResult [setA 7, call "noop" []] [setA 8, call "noop" []] "calls removed"
+  , test "a changed order" $ rejects TargetResult [setA 7, setB 1, call "noop" []] [setB 1, setA 7, call "noop" []] "calls removed"
+  , test "a repeated call" $ rejects TargetResult [setA 7, call "noop" []] [setA 7, setA 7, call "noop" []] "calls removed"
+  ]
+  where
+  bothWays full short why = do
+    rejects TargetResult full short why
+    rejects StrictState full short "state before the target"
+
+-- * Faults injected into what the target did
+
+probe :: Tx
+probe = call "probe" []
+
+{-# NOINLINE probed #-}
+probed :: Outcome
+probed = unsafePerformIO $ do
+  env <- privateEnv env0
+  qs <- newQueries
+  (_, before) <- run $ execTx vm0 (setA 7)
+  runTarget env qs before probe
+
+type OutcomeFault = (Field, String, Outcome -> Outcome)
+
+outcomeFaults :: [OutcomeFault]
+outcomeFaults =
+  [ (CallResult, "revert instead of success, same data", withResult failed)
+  , (CallResult, "other return data", withResult (const $ VMSuccess (ConcreteBuf "x")))
+  , (CallResult, "other failure", withResult (const $ VMFailure StackLimitExceeded))
+  , (CallLog, "log dropped", withLogs (drop 1))
+  , (CallLog, "log added", withLogs (\ls -> take 1 ls ++ ls))
+  , (CallLog, "log order", withLogs reverse)
+  , (CallLog, "log data", withLogs (map (\case { LogEntry a _ t -> LogEntry a (ConcreteBuf "x") t; l -> l })))
+  , (CallLog, "log address", withLogs (map (\case { LogEntry _ d t -> LogEntry (Lit 1) d t; l -> l })))
+  , (CallLog, "log topic", withLogs (map (\case { LogEntry a d _ -> LogEntry a d [Lit 5]; l -> l })))
+  , (CallLog, "log topic dropped", withLogs (map (\case { LogEntry a d t -> LogEntry a d (drop 1 t); l -> l })))
+  , (CallObserved, "stale result", withVM (\v -> v { result = Nothing }))
+  , (CallObserved, "calldata", withVM (\v -> v { state = v.state { calldata = mempty } }))
+  , (CallObserved, "call value", withVM (\v -> v { state = v.state { callvalue = Lit 1 } }))
+  , (CallObserved, "code contract", withVM (\v -> v { state = v.state { codeContract = LitAddr 1 } }))
+  , (CallObserved, "self-destructed contract", withVM (\v -> v { tx = v.tx { subState = v.tx.subState { selfdestructs = [LitAddr 1] } } }))
+  , (CallCoverage, "a point less", withCoverage (Set.drop 1))
+  , (CallCoverage, "a point more", withCoverage (\c -> Set.insert (extra c) c))
+  ]
+  where
+  failed = \case { VMSuccess b -> VMFailure (Revert b); r -> r }
+  withResult f (Outcome r l v c g) = Outcome (f r) l v c g
+  withLogs f (Outcome r l v c g) = Outcome r (f l) v c g
+  withVM f (Outcome r l v c g) = Outcome r l (f v) c g
+  withCoverage f (Outcome r l v c g) = Outcome r l v (f c) g
+  extra c = let p = Set.findMin c in CoveragePointId p.unitKind p.unitKey p.slotIx (DepthPoint 63)
+
+outcomeTests :: TestTree
+outcomeTests = testGroup "The checker sees every part of the outcome"
+  [ test (show f <> ": " <> name) $ do
+      assertEqual "unchanged" (Right ()) (compareOutcomes noMask ("full", probed) ("minimized", probed))
+      saying (show f) (compareOutcomes noMask ("full", probed) ("minimized", fault probed))
+  | (f, name, fault) <- outcomeFaults ]
+
+-- * Faults injected into the state
+
+type StateFault = (Field, String, VM Concrete -> VM Concrete)
+
+onBlock :: (Block -> Block) -> VM Concrete -> VM Concrete
+onBlock f v = v { block = f v.block }
+
+onEnv :: (EVM.Env -> EVM.Env) -> VM Concrete -> VM Concrete
+onEnv f v = v { env = f v.env }
+
+onTx :: (TxState -> TxState) -> VM Concrete -> VM Concrete
+onTx f v = v { tx = f v.tx }
+
+onConfig :: (RuntimeConfig -> RuntimeConfig) -> VM Concrete -> VM Concrete
+onConfig f v = v { config = f v.config }
+
+onState :: (FrameState Concrete -> FrameState Concrete) -> VM Concrete -> VM Concrete
+onState f v = v { state = f v.state }
+
+onForks :: (ForkState -> ForkState) -> VM Concrete -> VM Concrete
+onForks f v = v { forks = fmap f v.forks }
+
+onAccount :: Addr -> (Contract -> Contract) -> VM Concrete -> VM Concrete
+onAccount a f = onEnv $ \e -> e { contracts = Map.adjust f (LitAddr a) e.contracts }
+
+putAccount :: Addr -> Contract -> VM Concrete -> VM Concrete
+putAccount a c = onEnv $ \e -> e { contracts = Map.insert (LitAddr a) c e.contracts }
+
+onSlots :: Addr -> (Map.Map W256 W256 -> Map.Map W256 W256) -> VM Concrete -> VM Concrete
+onSlots a f = onAccount a $ \c -> c { storage = case c.storage of { ConcreteStore m -> ConcreteStore (f m); s -> s } }
+
+stateFaults :: [StateFault]
+stateFaults =
+  [ (BlockCoinbase, "coinbase", onBlock $ \b -> b { coinbase = LitAddr 5 })
+  , (BlockTimestamp, "timestamp", onBlock $ \b -> b { timestamp = Lit 5 })
+  , (BlockNumber, "number", onBlock $ \b -> b { number = Lit 5 })
+  , (BlockPrevRandao, "prevrandao", onBlock $ \b -> b { prevRandao = 5 })
+  , (BlockGasLimit, "gas limit", onBlock $ \b -> b { gaslimit = 5 })
+  , (BlockBaseFee, "base fee", onBlock $ \b -> b { baseFee = 5 })
+  , (BlockMaxCodeSize, "max code size", onBlock $ \b -> b { maxCodeSize = 5 })
+  , (BlockSchedule, "fee schedule", onBlock $ \b -> b { schedule = b.schedule { g_sload = 1 } })
+  , (EnvChainId, "chain id", onEnv $ \e -> e { chainId = 5 })
+  , (EnvFreshAddresses, "fresh addresses", onEnv $ \e -> e { freshAddresses = 5 })
+  , (EnvFreshGasVals, "fresh gas values", onEnv $ \e -> e { freshGasVals = 5 })
+  , (TxGasLimit, "gas limit of the transaction", onTx $ \t -> t { gaslimit = 5 })
+  , (TxPriorityFee, "priority fee", onTx $ \t -> t { priorityFee = 5 })
+  , (TxToAddr, "to", onTx $ \t -> t { toAddr = LitAddr 5 })
+  , (TxValue, "value", onTx $ \t -> t { value = Lit 5 })
+  , (TxIsCreate, "creation", onTx $ \t -> t { isCreate = True })
+  , (TxFloorGas, "floor gas", onTx $ \t -> t { txdataFloorGas = 5 })
+  , (TxSelfdestructs, "self-destructed contract", onTx $ \t -> t { subState = t.subState { selfdestructs = [LitAddr harness] } })
+  , (VmAllowFFI, "FFI", onConfig $ \c -> c { allowFFI = not c.allowFFI })
+  , (VmBaseState, "base state", onConfig $ \c -> c { baseState = AbstractBase })
+  , (VmFreshVar, "fresh variables", \v -> v { freshVar = 5 })
+  , (VmExploreDepth, "explore depth", \v -> v { exploreDepth = 5 })
+  , (VmMergeState, "merge state", \v -> v { mergeState = MergeState True 1 })
+  , (VmLabels, "label", \v -> v { labels = Map.singleton 1 "x" })
+  , (VmOsEnv, "environment variable", \v -> v { osEnv = Map.singleton "A" "B" })
+  , (VmExpectedRevert, "expected revert", \v -> v { expectedRevert = Just (ExpectedRevert Nothing 1 False Nothing Nothing) })
+  , (VmCurrentFork, "active fork", \v -> v { currentFork = 1 })
+  , (VmForkUrl, "fork url", onForks $ \f -> f { urlOrAlias = "x" })
+  , (AccCode, "code", onAccount harness $ \c -> c { code = RuntimeCode (ConcreteRuntimeCode "\0") })
+  , (AccNonce, "nonce", onAccount harness $ \c -> c { nonce = fmap (+ 1) c.nonce })
+  , (AccBalance, "balance", onAccount harness $ \c -> c { balance = Lit 1 })
+  , (AccExternal, "external", onAccount harness $ \c -> c { external = True })
+  , (AccCollides, "touched slot of an account without nonce and code", onSlots user (Map.insert 1 0))
+  , (AccOrigStorage, "original storage", onAccount harness $ \c -> c { origStorage = ConcreteStore (Map.singleton 1 1) })
+  , (AccStorage, "one slot", onSlots harness (Map.insert 0 99))
+  , (AccStorage, "one slot lost", onSlots harness (Map.delete 4))
+  , (AccTStorage, "transient slot", onAccount harness $ \c -> c { tStorage = ConcreteStore (Map.singleton 0 1) })
+  ]
+
+sameStates :: Mask -> Baseline -> VM Concrete -> VM Concrete -> Either Text ()
+sameStates mask base a b = compareStates mask base "state" ("full", a) ("minimized", b)
+
+stateTests :: TestTree
+stateTests = testGroup "The checker sees every part of the state" $
+  [ test (show f <> ": " <> name) $ do
+      assertEqual "unchanged" (Right ()) (sameStates noMask NoFork vm0 vm0)
+      saying (show f) (sameStates noMask NoFork vm0 (fault vm0))
+      -- the canonical bytes, which the hashes are of, differ as well
+      assertBool "same bytes" (bytes vm0 /= bytes (fault vm0))
+  | (f, name, fault) <- stateFaults ] ++
+  [ test "entries are sorted, so the comparison cannot skip one" $ do
+      (_, vm1) <- run $ execTx vm0 (call "openFork" [])
+      let ks = map fst (canonicalState NoFork vm1)
+      assertBool "strictly ascending" (and (zipWith (<) ks (drop 1 ks)))
+  , test "a difference inside another fork" $ do
+      (_, vm1) <- run $ execTx vm0 (call "openFork" [])
+      saying "fork 1 contract" $ sameStates noMask NoFork vm1 $
+        onForks (\f -> f { env = f.env { contracts = Map.delete (LitAddr harness) f.env.contracts } }) vm1
+  , test "off a fork, a zero slot is an absent slot" $
+      assertEqual "equal" (Right ()) (sameStates noMask NoFork vm0 (onSlots harness (Map.insert 77 0) vm0))
+  , test "symbolic values are never equal" $ do
+      let v = onBlock (\b -> b { timestamp = Var "t" }) vm0
+      saying "BlockTimestamp" (sameStates noMask NoFork v v)
+      assertEqual "no bytes" Nothing (bytes v)
+      run (initialStateHash v) >>= saying "not concrete"
+  , test "what is left out does not influence the next call" $ do
+      env <- privateEnv env0
+      qs <- newQueries
+      expected <- runTarget env qs vm0 probe
+      forM_ leftOut $ \(name, change) -> do
+        let v = change vm0
+        assertEqual (name <> " is left out") (Right ()) (sameStates noMask NoFork vm0 v)
+        got <- runTarget env qs v probe
+        assertEqual (name <> ": outcome") (Right ()) (compareOutcomes noMask ("clean", expected) ("changed", got))
+        assertEqual (name <> ": state after") (Right ()) (sameStates noMask NoFork expected.after got.after)
+        assertEqual (name <> ": gas") expected.gasBurned got.gasBurned
+  , test "same state as the uninstrumented execution" $ do
+      env <- privateEnv env0
+      qs <- newQueries
+      let go _ [] = pure ()
+          go vm (t : ts) = do
+            (r, plain) <- run $ execTx vm t
+            covered <- runTarget env qs vm t
+            assertEqual "result" (show r) (show covered.result)
+            assertEqual "state" (Right ()) (sameStates noMask NoFork plain covered.after)
+            unless ("VMFailure" `isInfixOf` show r) $ assertEqual "logs" (show (reverse plain.logs)) (show covered.logs)
+            go plain ts
+      go vm0 (junk ++ [call "make" [uint 1], call "pay" [AbiAddress 0xaaaa, uint 1], call "bomb" [], setA 7, probe, call "breaks" []])
+  ]
+  where bytes = serialize . canonicalState NoFork
+
+-- | Fields the comparison ignores, each with a value that would matter if
+-- anything still read it.
+leftOut :: [(String, VM Concrete -> VM Concrete)]
+leftOut =
+  [ ("result", \v -> v { result = Just (VMFailure StackUnderrun) })
+  , ("prank", onState $ \s -> s { overrideCaller = Just (LitAddr 0xbeef) })
+  , ("prank for one call", onState $ \s -> s { overrideCaller = Just (LitAddr 0xbeef), resetCaller = True })
+  , ("static flag", onState $ \s -> s { static = True })
+  , ("stack", onState $ \s -> s { stack = replicate 1024 (Lit 1) })
+  , ("pc and code", onState $ \s -> s { pc = 7, code = RuntimeCode (ConcreteRuntimeCode "\0") })
+  , ("memory", onState $ \s -> s { memory = SymbolicMemory (ConcreteBuf "x"), memorySize = 1 })
+  , ("return data", onState $ \s -> s { returndata = ConcreteBuf "x" })
+  , ("gas left", onState $ \s -> s { gas = 1 })
+  , ("logs", \v -> v { logs = [LogEntry (Lit 1) mempty []] })
+  , ("burned", \v -> v { burned = v.burned + 12345 })
+  , ("gas price", onTx $ \t -> t { gasprice = 5 })
+  , ("origin", onTx $ \t -> t { origin = LitAddr 5 })
+  , ("recording", onTx $ \t -> t { recordingStorageAccesses = True, recordedStorageReads = [(LitAddr harness, 0)], recordedStorageWrites = [(LitAddr harness, 0)] })
+  , ("reversion state", onTx $ \t -> t { txReversion = mempty })
+  , ("warm slots and refunds", onTx $ \t -> t { subState = t.subState
+      { accessedStorageKeys = Set.singleton (LitAddr harness, 0), accessedAddresses = Set.singleton (LitAddr 5)
+      , refunds = [(LitAddr harness, 1000)], touchedAccounts = [LitAddr harness], createdContracts = Set.singleton (LitAddr harness) } })
+  , ("traces on", onConfig $ \c -> c { traceEnabled = not c.traceEnabled })
+  , ("visited paths", \v -> v { pathsVisited = Map.singleton ((LitAddr harness, 0), 0) True })
+  , ("iterations", \v -> v { iterations = Map.singleton (LitAddr harness, 0) (3, []) })
+  , ("constraints", \v -> v { constraints = [PBool False] })
+  , ("visited paths of forks", onForks $ \f -> f { pathsVisited = Map.singleton ((LitAddr harness, 0), 0) True })
+  ]
+
+-- * Mutation tests of the comparison
+
+-- | Every compared field has a fault that nothing else catches: with the field
+-- taken out of the comparison, a test above would fail.
+mutationTests :: TestTree
+mutationTests = testGroup "Taking a field out of the comparison is noticed" $
+  [ test (show f) $ do
+      let
+        outcomes = [ fault | (g, _, fault) <- outcomeFaults, g == f ]
+        states = [ fault | (g, _, fault) <- stateFaults, g == f ]
+        caughtOutcome mask fault = isLeft' (compareOutcomes mask ("", probed) ("", fault probed))
+        caughtState mask fault = isLeft' (sameStates mask NoFork vm0 (fault vm0))
+      when (null outcomes && null states) $ assertFailure "no test covers this field"
+      assertBool "not caught" (all (caughtOutcome noMask) outcomes && all (caughtState noMask) states)
+      assertBool "always caught by another field as well" $
+        any (not . caughtOutcome (maskFields [f])) outcomes || any (not . caughtState (maskFields [f])) states
+  | f <- [minBound .. maxBound] ] ++
+  [ test "whole checker, one part of the outcome ignored" $
+      -- each of these sequences goes wrong in that part only
+      forM_ [ ("value", [CallResult, CallObserved]), ("logs", [CallLog]), ("topic", [CallLog]), ("breaks", [CallLog])
+            , ("innerRevert", [CallLog]), ("branch", [CallCoverage]) ] $ \(f, parts) -> do
+        let full = [setA 5, setA 7, call f []]
+            check mask = checkMinimized mask env0 TargetResult 1 vm0 full 2 [setA 5, call f []]
+        check noMask >>= saying (show (minimum parts))
+        check (maskFields parts) >>= accepted
+  ]
+  where isLeft' = either (const True) (const False)
+
+-- * RPC fork
+
+remoteAddr, noCodeAddr :: Addr
+remoteAddr = 0xfeed
+noCodeAddr = 0xdada
+
+-- | An environment on a fork that never needs the network: everything is in
+-- the cache already.
+forkEnv :: IO Env
+forkEnv = do
+  code <- case [ c.runtimeCode | (n, c) <- Map.toList env0.dapp.solcByName, ":Remote" `T.isSuffixOf` n ] of
+    c : _ -> pure c
+    [] -> assertFailure "Remote not found"
+  session <- Fetch.mkSessionWithoutCache
+  modifyMVar_ session.sharedCache $ \c -> pure c
+    { Fetch.contractCache = Map.singleton remoteAddr (Fetch.RPCContract (ByteStringS code) 1 5)
+    , Fetch.slotCache = Map.fromList [((remoteAddr, 0), 7), ((remoteAddr, 1), 8)] }
+  modifyMVar_ session.failedContracts $ pure . Set.insert noCodeAddr
+  pure env0 { cfg = env0.cfg { rpcUrl = Just "http://127.0.0.1:9", rpcBlock = Just 1 }, fetchSession = session }
+
+remoteLoaded :: Env -> IO Contract
+remoteLoaded env = do
+  (cached, _) <- Fetch.getCacheState env.fetchSession
+  case Map.lookup remoteAddr cached of
+    Just (Just c) -> pure c
+    _ -> assertFailure "not cached"
+
+forkTests :: TestTree
+forkTests = testGroup "RPC fork"
+  [ test "loaded or not makes no difference, zero does" $ do
+      env <- forkEnv
+      base <- readBaseline env
+      cached <- remoteLoaded env
+      let
+        absent = vm0
+        loaded = putAccount remoteAddr cached vm0
+        slot s x = onSlots remoteAddr (Map.insert s x) loaded
+        same = assertEqual "equal" (Right ())
+        cmp = sameStates noMask base
+      same (cmp absent loaded)
+      same (cmp (slot 0 7) loaded)
+      same (cmp absent (slot 0 7))
+      saying "AccStorage slot 0x0" (cmp (slot 0 0) loaded)
+      saying "AccStorage slot 0x0" (cmp (slot 0 0) absent)
+      saying "AccStorage slot 0x0" (cmp (slot 0 0) (slot 0 7))
+      -- slot 5 was never fetched, so nothing is known about it
+      saying "AccStorage slot 0x5" (cmp (slot 5 0) loaded)
+      same (cmp (slot 5 3) (slot 5 3))
+      saying "contract" (cmp absent (putAccount remoteAddr cached { balance = Lit 6 } vm0))
+      -- an empty account put there without asking the fork
+      let touched a = putAccount a emptyAccount vm0
+      saying "contract" (cmp absent (touched remoteAddr))
+      saying "contract" (cmp loaded (touched remoteAddr))
+      same (cmp absent (touched noCodeAddr))
+      -- a slot missing from a contract that is not external is zero
+      same (cmp vm0 (onSlots harness (Map.insert 77 0) vm0))
+  , test "minimizes and proves on a fork" $ do
+      env <- forkEnv
+      let txs = [call "readRemote" [], call "count" [], call "writeRemote" [uint 5], call "readRemote" [], call "remote" []]
+      forM_ [(TargetResult, ["writeRemote", "remote"]), (StrictState, ["count", "writeRemote", "remote"])] $ \(c, expected) ->
+        minimizeIn env c txs >>= \case
+          Minimized short cert -> do
+            assertEqual "calls" expected (names short)
+            assertEqual "queries" ["FetchContract", "FetchSlot"] cert.queries
+            assertEqual "block" (Just 1) cert.forkBlock
+          other -> assertFailure (show other)
+      runReaderT (verifyMinimized vm0 txs 4 [call "remote" []]) env >>= saying "CallResult"
+      -- reading alone leaves nothing behind
+      runReaderT (verifyMinimizedWith StrictState vm0 [call "readRemote" [], call "remote" []] 1 [call "remote" []]) env >>= accepted
+  , test "the initial state hash does not depend on what was loaded" $ do
+      env <- forkEnv
+      cached <- remoteLoaded env
+      let hash v = runReaderT (initialStateHash v) env >>= either (assertFailure . T.unpack) pure
+          loaded = putAccount remoteAddr cached vm0
+      h <- hash vm0
+      assertEqual "hash length" 66 (T.length h)
+      hash loaded >>= assertEqual "contract loaded" h
+      hash (onSlots remoteAddr (Map.insert 0 7) loaded) >>= assertEqual "slot loaded" h
+      changed <- hash (onSlots remoteAddr (Map.insert 0 6) loaded)
+      assertBool "slot changed" (changed /= h)
+  ]
+
+-- * No proof possible
+
+refusalTests :: TestTree
+refusalTests = testGroup "Refuses to certify"
+  [ test "a sequence that is not deterministic" $ do
+      -- the fork's answer changes all the time
+      env <- forkEnv
+      let change = forever $ do
+            threadDelay 20
+            modifyMVar_ env.fetchSession.sharedCache $ \c -> do
+              slots <- evaluate (Map.adjust (+ 1) (remoteAddr, 1) c.slotCache)
+              pure c { Fetch.slotCache = slots }
+      bracket (forkIO change) killThread $ \_ -> do
+        minimizeIn env TargetResult [call "copyRemote" [], call "value" []] >>= notDeterministic
+        -- also when the target does not show it
+        minimizeIn env TargetResult [call "copyRemote" [], call "noop" []] >>= notDeterministic
+        runReaderT (verifyMinimized vm0 [call "copyRemote" [], call "noop" []] 1 [call "noop" []]) env >>= saying "disagree"
+  , test "FFI, without running it" $ do
+      let marker = "minimize-ffi-was-run"
+          command f = call f [AbiString marker]
+          file = "minimize-ffi-was-run"
+      removePathForcibly file
+      minimizeIn env0 TargetResult [command "command", call "value" []] >>= failsWith "FFI"
+      rejects TargetResult [command "command", call "noop" []] [call "noop" []] "FFI"
+      -- only a trial without setA would run the command: not allowed either
+      minimizesTo TargetResult [setA 7, command "commandUnlessA", setA 1, call "noop" []] ["noop"]
+      minimizesTo StrictState [setA 7, command "commandUnlessA", setA 1, call "noop" []] ["setA", "noop"]
+      minimizesTo TargetResult [setA 7, command "commandUnlessA"] ["setA", "commandUnlessA"]
+      doesFileExist file >>= assertBool "the command was run" . not
+  , test "a fork that is not pinned" $ do
+      forked <- forkEnv
+      let env = forked { cfg = forked.cfg { rpcBlock = Nothing } }
+      minimizeIn env TargetResult [call "noop" []] >>= failsWith "not pinned"
+      runReaderT (verifyMinimized vm0 [call "noop" []] 0 [call "noop" []]) env >>= saying "not pinned"
+  , test "a sequence that cannot be executed" $
+      minimizeIn env0 TargetResult [(call "noop" []) { dst = 0x1234567 }] >>= failsWith "failed"
+  , test "a target outside the sequence" $
+      run (minimizeSequence 100 vm0 [call "noop" []] 1) >>= failsWith "outside"
+  , test "leaves the campaign alone" $ do
+      let snapshot = (,,) <$> coverageStatsExact env0.coverageRefInit env0.coverageRefRuntime
+                          <*> readPrimVar env0.coveragePoints <*> (length <$> readIORef env0.corpusRef)
+          branched = [setA 7, call "branch" []]
+      before <- snapshot
+      _ <- minimizeIn env0 TargetResult (junk ++ branched)
+      points <- run $ targetCoverage vm0 branched
+      snapshot >>= assertEqual "coverage and corpus" before
+      -- the same points come out again: having been seen does not matter
+      run (targetCoverage vm0 branched) >>= assertEqual "same points" points
+      other <- run $ targetCoverage vm0 [call "branch" []]
+      assertBool "the branch shows" (not (null points) && Set.fromList other /= Set.fromList points)
+      assertEqual "no duplicates" (length points) (length (nub points))
+  ]
+  where
+  notDeterministic = \case
+    NotDeterministic _ -> pure ()
+    other -> assertFailure (show other)
+
+-- * Random sequences
+
+genCall :: Gen Tx
+genCall = do
+  tx <- frequency
+    [ (3, (`call` []) <$> elements ["noop", "look", "count", "incC", "decC", "copyAtoB", "ensure", "forgetChild"])
+    , (3, (\f x -> call f [uint x]) <$> elements ["setA", "setB", "setC", "failing", "make", "say", "temporary"] <*> elements [0, 7, 9])
+    , (1, (\x -> call "pay" [AbiAddress 0xaaaa, uint x]) <$> choose (0, 600)) ]
+  d <- frequency [(3, pure (0, 0)), (1, elements [(30, 1), (100, 5)])]
+  pure (waiting d tx)
+
+genSequence :: Gen [Tx]
+genSequence = do
+  n <- choose (0, 14)
+  calls <- vectorOf n genCall
+  t <- elements [ "both", "value", "late", "creates", "balance", "counted", "reverts", "kind", "branch", "probe"
+                , "blockNumber", "asserts", "breaks", "innerRevert" ]
+  pure (calls ++ [call t []])
+
+propertyTests :: TestTree
+propertyTests = testGroup "Random sequences"
+  [ testProperty (show criterion <> ": proven, and no single call can go") $ withMaxSuccess 60 $
+      forAll genSequence $ \txs -> counterexample (show (names txs)) $ if not haveSolc then label skipped True else ioProperty $ do
+        let ix = length txs - 1
+        minimizeIn env0 criterion txs >>= \case
+          Minimized short cert -> do
+            verdict <- run $ verifyMinimizedWith criterion vm0 txs ix short
+            oneLess <- mapM (checkMinimized noMask env0 criterion 1 vm0 txs ix) (withoutOne short)
+            pure . counterexample (show (names short)) $
+              case verdict of
+                Left why -> counterexample (T.unpack why) (property False)
+                Right _ | not cert.onlyMinimal -> counterexample "budget ran out" (property False)
+                _ -> length [ () | Right _ <- oneLess ] === 0
+          other -> pure $ counterexample (show other) (property False)
+  | criterion <- [TargetResult, StrictState] ]
+  where
+  -- each call before the target replaced by its delay
+  withoutOne short =
+    [ take i short ++ [onlyWait tx] ++ drop (i + 1) short
+    | (i, tx) <- zip [0 .. length short - 2] short, tx.call /= NoCall ]

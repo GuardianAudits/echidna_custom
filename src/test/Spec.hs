@@ -14,6 +14,7 @@ import Tests.FoundryTestGen (foundryTestGenTests)
 import Tests.Integration (integrationTests)
 import Tests.LogicalCoverage (logicalCoverageTests)
 import Tests.MCPParse (mcpParseTests)
+import Tests.Minimize (minimizeTests)
 import Tests.Onchain (onchainTests)
 import Tests.Optimization (optimizationTests)
 import Tests.Overflow (overflowTests)
@@ -44,6 +45,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , researchTests
            , foundryTests
            , encodingJSONTests
+           , minimizeTests
            , onchainTests
            , mcpParseTests
            , sampleTests
