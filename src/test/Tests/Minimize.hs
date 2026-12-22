@@ -8,6 +8,7 @@ import Control.Exception (SomeException, bracket, try)
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Reader (ReaderT, runReaderT)
 import Data.Aeson (decode, encode)
+import Data.Bits (setBit, (.&.))
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub)
 import Data.List.NonEmpty (NonEmpty(..))
@@ -17,6 +18,7 @@ import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Primitive.PrimArray (primArrayFromList, primArrayToList)
 import Network.Socket qualified as Socket
 import System.Directory (doesFileExist, removePathForcibly)
 import System.IO.Unsafe (unsafePerformIO)
@@ -40,7 +42,7 @@ import Common (loadSolTests, solcV, testConfig, withSolcVersion)
 import Echidna ()
 import Echidna.Exec (execTx)
 import Echidna.Minimize
-import Echidna.Minimize.Replay (Outcome(..), newQueries, privateEnv, runTarget)
+import Echidna.Minimize.Replay (Outcome(..), TouchedPoints(..), coveragePointSet, newQueries, privateEnv, runTarget)
 import Echidna.Minimize.State
 import Echidna.Solidity (compileContracts)
 import Echidna.Types (emptyAccount)
@@ -435,16 +437,21 @@ outcomeFaults =
   , (CallObserved, "call value", withVM (\v -> v { state = v.state { callvalue = Lit 1 } }))
   , (CallObserved, "code contract", withVM (\v -> v { state = v.state { codeContract = LitAddr 1 } }))
   , (CallObserved, "self-destructed contract", withVM (\v -> v { tx = v.tx { subState = v.tx.subState { selfdestructs = [LitAddr 1] } } }))
-  , (CallCoverage, "a point less", withCoverage (Set.drop 1))
-  , (CallCoverage, "a point more", withCoverage (\c -> Set.insert (extra c) c))
+  , (CallCoverage, "a point less", withWord (\w -> w .&. (w - 1)))
+  , (CallCoverage, "a point more", withWord (`setBit` 62))
   ]
   where
   failed = \case { VMSuccess b -> VMFailure (Revert b); r -> r }
   withResult f (Outcome r l v c g) = Outcome (f r) l v c g
   withLogs f (Outcome r l v c g) = Outcome r (f l) v c g
   withVM f (Outcome r l v c g) = Outcome r l (f v) c g
-  withCoverage f (Outcome r l v c g) = Outcome r l v (f c) g
-  extra c = let p = Set.findMin c in CoveragePointId p.unitKind p.unitKey p.slotIx (DepthPoint 63)
+  -- the first word with a point in it
+  withWord f (Outcome r l v (TouchedPoints units) g) =
+    let change (bits, edges) =
+          let ws = primArrayToList bits
+              (zeros, rest) = span (== 0) ws
+          in (primArrayFromList (zeros ++ [ f w | w <- take 1 rest ] ++ drop 1 rest), edges)
+    in Outcome r l v (TouchedPoints (Map.adjust change (fst (Map.findMin units)) units)) g
 
 outcomeTests :: TestTree
 outcomeTests = testGroup "The checker sees every part of the outcome"

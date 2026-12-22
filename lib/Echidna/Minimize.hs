@@ -227,7 +227,7 @@ targetCoverage vm txs = do
       qs <- newQueriesWithFFI
       env' <- privateEnv env
       run <- replayFresh env' qs vm before target
-      pure (Set.toAscList run.outcome.coverage)
+      pure (Set.toAscList (coveragePointSet run.outcome.coverage))
 
 -- | For each wanted coverage point, the first call of the sequence that touches
 -- it, grouped by the index of the call. Points no call touches are left out.
@@ -244,9 +244,10 @@ findingCalls vm0 txs wanted0 = do
       go (vm, wanted, found) (i, tx)
         | Set.null wanted = pure (vm, wanted, found)
         | isReal tx = do
-            outcome <- runTarget env' qs vm tx
-            let new = Set.intersection wanted outcome.coverage
-            pure ( compactVM outcome.after, wanted `Set.difference` new
+            (_, vm') <- execPrivate env' qs vm tx
+            -- what earlier calls covered is not wanted any more
+            new <- coveredOf env' wanted
+            pure ( compactVM vm', wanted `Set.difference` new
                  , if Set.null new then found else (i, Set.toAscList new) : found )
         | otherwise = do
             (_, vm') <- execPrivate env' qs vm tx
@@ -314,7 +315,7 @@ compareOutcomes mask (nameA, a) (nameB, b) =
        | otherwise -> Left $ "outcome of the target call differs: CallCoverage: " <> onlyIn nameA a b <> ", " <> onlyIn nameB b a
   where
   onlyIn name x y =
-    let extra = Set.difference x.coverage y.coverage
+    let extra = Set.difference (coveragePointSet x.coverage) (coveragePointSet y.coverage)
     in T.pack (show (Set.size extra)) <> " points only in " <> name
        <> maybe "" (\p -> " (first: " <> T.pack (show p) <> ")") (Set.lookupMin extra)
 
@@ -396,8 +397,9 @@ checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedT
     both f = (,) <$> f fullRun <*> f shortRun
   (resF, resS) <- both $ bytesOf "the result" . results . (.outcome)
   (logF, logS) <- both $ bytesOf "a log" . logEntries . (.outcome.logs)
-  let covF = coverageBytes fullRun.outcome.coverage
-      covS = coverageBytes shortRun.outcome.coverage
+  let shortPoints = coveragePointSet shortRun.outcome.coverage
+      covF = coverageBytes (coveragePointSet fullRun.outcome.coverage)
+      covS = coverageBytes shortPoints
       keysOf es = map fst es
   same "the result" resF resS (keysOf (results fullRun.outcome))
   same "the logs" logF logS [Key 0 Nothing CallLog 0]
@@ -435,7 +437,7 @@ checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedT
         , resultHash = hashBytes resS
         , logsHash = hashBytes logS
         , coverageHash = hashBytes covS
-        , coveragePoints = Set.size shortRun.outcome.coverage
+        , coveragePoints = Set.size shortPoints
         , fullGas = fullRun.outcome.gasBurned
         , minimizedGas = shortRun.outcome.gasBurned
         , preStateDiff = diff (.before)

@@ -15,28 +15,33 @@ module Echidna.Minimize.Replay
   , execPrivate
   , Outcome(..)
   , runTarget
+  , TouchedPoints(..)
+  , coveragePointSet
+  , coveredOf
   , compactVM
   ) where
 
 import Control.Exception (Exception, throwIO)
-import Control.Monad (forM, unless, when)
+import Control.Monad (filterM, forM, unless, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (runStateT)
 import Data.Bits (testBit)
 import Data.IORef
 import Data.Map qualified as Map
-import Data.Primitive.PrimArray (readPrimArray)
+import Data.Primitive.PrimArray
+  (PrimArray, foldrPrimArray, getSizeofMutablePrimArray, indexPrimArray, readPrimArray, sizeofPrimArray, unsafeFreezePrimArray)
 import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Word (Word64)
 
+import EVM.Solidity (CodeType)
 import EVM.Types hiding (Env)
 
 import Echidna.Events (emptyEvents)
 import Echidna.Exec (clearTxBookkeeping, execTxWithCovObserving, resetTxTransientState)
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Coverage (CovEntry(..), CoverageMap, edgeWords, newCovSlot)
+import Echidna.Types.Coverage (CovEntry(..), CoverageMap, newCovSlot)
 import Echidna.Types.Coverage.PointId
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx)
@@ -116,7 +121,7 @@ data Outcome = Outcome
     -- reverted. Taken before Echidna undoes a reverted transaction, which
     -- drops them: the reason of a failed assertion is often only in a log.
   , after :: VM Concrete
-  , coverage :: Set CoveragePointId
+  , coverage :: TouchedPoints
   , gasBurned :: Word64
   }
 
@@ -128,26 +133,63 @@ runTarget env queries vm tx = do
   emitted <- newIORef []
   (result, after) <- execObserving env' queries (writeIORef emitted . (.logs)) vm tx
   logs <- reverse <$> readIORef emitted
-  coverage <- coveragePointIds =<< (<>) <$> entries env'.coverageRefInit <*> entries env'.coverageRefRuntime
+  coverage <- takeCoverage env'
   pure Outcome { result, logs, after, coverage, gasBurned = after.burned - vm.burned }
-  where
-  entries :: IORef CoverageMap -> IO [CovEntry]
-  entries ref = Map.elems <$> readIORef ref
 
--- | All the bits set in the given entries.
-coveragePointIds :: [CovEntry] -> IO (Set CoveragePointId)
-coveragePointIds entries = fmap (Set.fromList . concat) $ forM entries $ \entry -> do
-  let
-    ids f arr n = fmap concat $ forM [0 .. n - 1] $ \w -> do
-      bits <- readPrimArray arr w :: IO Int
-      pure $ if bits == 0 then [] else [ f w b | b <- [0..63], bits `testBit` b ]
-    point pcOrIx p = CoveragePointId { unitKind = entry.kind, unitKey = entry.key, slotIx = pcOrIx, point = p }
-    bitPoint w b
-      | even w = point (w `div` 2) (DepthPoint b)
-      | otherwise = point (w `div` 2) (ResultPoint b)
-  pcs <- ids bitPoint entry.bits (2 * entry.len)
-  jumps <- maybe (pure []) (\bm -> ids (\w b -> point (64 * w + b) EdgePoint) bm edgeWords) entry.edges
-  pure (pcs ++ jumps)
+-- | The points an execution covered, as the bitmaps it left: words of depth and
+-- result bits, and of edges, for each unit. A call of a large suite covers tens
+-- of thousands of points, and a background replay that builds a set of them for
+-- every call allocates so much that the garbage collector stops the fuzz workers.
+newtype TouchedPoints = TouchedPoints (Map.Map (CodeType, W256) (PrimArray Int, PrimArray Int))
+  deriving (Eq)
+
+-- | Take the bitmaps out of a private environment that nothing uses any more.
+takeCoverage :: Env -> IO TouchedPoints
+takeCoverage env = do
+  entries <- (<>) <$> readEntries env.coverageRefInit <*> readEntries env.coverageRefRuntime
+  units <- forM entries $ \entry -> do
+    bits <- unsafeFreezePrimArray entry.bits
+    edges <- maybe (pure mempty) unsafeFreezePrimArray entry.edges
+    pure ((entry.kind, entry.key), (bits, edges))
+  pure $ TouchedPoints $ Map.fromList [ u | u@(_, (bits, edges)) <- units, covers bits || covers edges ]
+  where
+  readEntries :: IORef CoverageMap -> IO [CovEntry]
+  readEntries ref = Map.elems <$> readIORef ref
+  -- the same points have to mean the same value
+  covers = foldrPrimArray (\word rest -> word /= 0 || rest) False
+
+-- | All the points, which is expensive.
+coveragePointSet :: TouchedPoints -> Set CoveragePointId
+coveragePointSet (TouchedPoints units) = Set.fromList $ concatMap points (Map.toList units)
+  where
+  points ((unitKind, unitKey), (bits, edges)) =
+    [ CoveragePointId { unitKind, unitKey, slotIx = w `div` 2, point = if even w then DepthPoint b else ResultPoint b }
+    | (w, b) <- bitsOf bits ]
+    ++ [ CoveragePointId { unitKind, unitKey, slotIx = 64 * w + b, point = EdgePoint } | (w, b) <- bitsOf edges ]
+  bitsOf arr = go 0
+    where
+    go !w | w >= sizeofPrimArray arr = []
+          | word == 0 = go (w + 1)
+          | otherwise = [ (w, b) | b <- [0 .. 63], word `testBit` b ] ++ go (w + 1)
+      where word = indexPrimArray arr w
+
+-- | Which of these points an environment has covered so far.
+coveredOf :: Env -> Set CoveragePointId -> IO (Set CoveragePointId)
+coveredOf env wanted = do
+  units <- (<>) <$> units' env.coverageRefInit <*> units' env.coverageRefRuntime
+  Set.fromDistinctAscList <$> filterM (reached units) (Set.toAscList wanted)
+  where
+  units' :: IORef CoverageMap -> IO (Map.Map (CodeType, W256) CovEntry)
+  units' ref = Map.fromList . map (\e -> ((e.kind, e.key), e)) . Map.elems <$> readIORef ref
+  reached units p = case Map.lookup (p.unitKind, p.unitKey) units of
+    Nothing -> pure False
+    Just entry -> case p.point of
+      DepthPoint b -> isSet entry.bits (2 * p.slotIx) b
+      ResultPoint b -> isSet entry.bits (2 * p.slotIx + 1) b
+      EdgePoint -> maybe (pure False) (\bm -> isSet bm (p.slotIx `div` 64) (p.slotIx `mod` 64)) entry.edges
+  isSet bm w b = do
+    size <- getSizeofMutablePrimArray bm
+    if w < 0 || w >= size || b < 0 || b > 63 then pure False else (`testBit` b) <$> readPrimArray bm w
 
 -- | Drop what the next transaction resets anyway (see
 -- "Echidna.Minimize.State"), so that a VM can be kept cheaply.

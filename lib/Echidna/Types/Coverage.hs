@@ -11,7 +11,7 @@ import Data.Map qualified as Map
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe)
 import Data.Primitive.PrimArray
-  (MutablePrimArray, PrimArray, freezePrimArray, indexPrimArray, newPrimArray, primArrayFromListN, readPrimArray, setPrimArray)
+  (MutablePrimArray, PrimArray, freezePrimArray, generatePrimArray, indexPrimArray, newPrimArray, primArrayFromListN, readPrimArray, setPrimArray)
 import Data.Primitive.PrimVar (PrimVar, atomicReadInt, fetchAddInt, newPrimVar)
 import Data.Primitive.SmallArray (SmallArray, emptySmallArray)
 import Data.Set qualified as Set
@@ -77,7 +77,7 @@ newCovEntry kind key owner countsEligible edgesOn bytes opIxMap len = do
       bm <- newPrimArray edgeWords
       setPrimArray bm 0 edgeWords 0
       -- pad a short buffer with INVALID, which is never a jump
-      pure (primArrayFromListN len (take len (BS.unpack bs ++ repeat 0xfe)), Just bm)
+      pure (generatePrimArray len (\i -> if i < BS.length bs then BS.index bs i else 0xfe), Just bm)
     _ -> pure (primArrayFromListN 0 [], Nothing)
   pure CovEntry { bits, opIxMap, len, owner, kind, key, countsEligible, code, edges }
 
