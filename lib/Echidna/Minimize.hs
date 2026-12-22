@@ -18,8 +18,10 @@
 -- target call does exactly the same after the full and after the shorter
 -- sequence. Same result kind (success, revert, or the exact failure), same
 -- return or revert data, same logs (address, topics, data, order; also those
--- of frames that reverted), and the same complete set of coverage points. This
--- is established by executing both and comparing bytes; nothing is inferred.
+-- of frames that reverted), if it succeeds the same self-destructed contracts,
+-- and the same complete set of coverage points. This is established by executing
+-- both and comparing bytes; nothing is inferred. Coverage points belong to one
+-- build and its settings: elsewhere the same call may have other ones.
 --
 -- It does /not/ say that the state is the same before or after the target, so
 -- calls made afterwards may behave differently. That includes property and
@@ -31,13 +33,17 @@
 -- transaction. "Echidna.Minimize.State" defines that and gives the reason for
 -- everything it leaves out.
 --
--- Both rest on the EVM interpreter being deterministic, which is checked by
--- replaying the full sequence twice, and on the outside world standing still.
--- So there is no certificate if the sequence runs an FFI command (replays stop
--- before running it) or if the RPC fork is not pinned to a block. Environment variables ('ReadEnv') are constant:
--- nothing in Echidna sets one in its own process. Artifacts ('GetCode') are
--- read from disk and assumed not to be rebuilt during the campaign. The
--- certificate names the kinds of queries that occurred.
+-- Both rest on the EVM interpreter being deterministic and on the outside world
+-- standing still. The full sequence is replayed twice, which finds some
+-- violations but proves neither. In particular, all replays take the answers of
+-- the RPC from the session's cache, so an RPC that answers differently the next
+-- time, or on another host, goes unnoticed: a host that receives a sequence has
+-- to replay it. There is no certificate if the sequence runs an FFI command
+-- (replays stop before running it) or if the RPC fork is not pinned to a block.
+-- Environment variables ('ReadEnv') are constant: nothing in Echidna sets one in
+-- its own process. Artifacts ('GetCode') are read from disk and assumed not to
+-- be rebuilt during the campaign. The certificate names the kinds of queries
+-- that occurred.
 module Echidna.Minimize
   ( Criterion(..)
   , MinimizeOutcome(..)
@@ -153,15 +159,20 @@ data Certificate = Certificate
 statementOf :: Criterion -> (Integer, Integer) -> (Integer, Integer) -> Text
 statementOf criterion (t, b) (t', b') = case criterion of
   TargetResult -> "Executed from the same initial state, the target call has the same result, return or revert data, \
-    \logs (including logs of reverted frames) and complete set of coverage points after the full and after the \
-    \minimized sequence. The state before and after it may differ as listed. Equal outcome of the target does not mean \
+    \logs (including logs of reverted frames), self-destructed contracts (compared if it succeeds) and complete set of \
+    \coverage points after the full and after the minimized sequence. The state before and after it may differ as listed. Equal outcome of the target does not mean \
     \equal behaviour of calls made afterwards, which includes property and optimization tests."
-    <> if (t, b) == (t', b') then "" else
+    <> (if (t, b) == (t', b') then "" else
       " Waiting time was removed as well: before the target, " <> showT t' <> " of " <> showT t <> " seconds and "
-        <> showT b' <> " of " <> showT b <> " blocks pass."
+        <> showT b' <> " of " <> showT b <> " blocks pass.")
+    <> limits
   StrictState -> "Executed from the same initial state, the full and the minimized sequence reach the same state before \
     \the target call, the target call has the same result, return or revert data, logs (including logs of reverted \
-    \frames) and complete set of coverage points, and the state after it is the same."
+    \frames), self-destructed contracts and complete set of coverage points, and the state after it is the same."
+    <> limits
+  where
+  limits = " The coverage points are those of this build and these settings. Equal replays do not prove that execution is \
+    \deterministic, and answers from outside (RPC) were taken from one cache: other answers elsewhere would not have shown."
 
 -- | Shorten the sequence before the target, preserving 'TargetResult'.
 minimizeSequence
