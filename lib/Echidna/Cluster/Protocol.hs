@@ -142,7 +142,9 @@ instance ToJSON PointSet where
         ]
     | ((kind, key), unit) <- Map.toList byUnit ]
     where
-      byUnit = Map.fromListWith (flip (<>)) [ ((p.unitKind, p.unitKey), [p]) | p <- Set.toList points ]
+      -- from the last to the first, so that every point goes to the front of its
+      -- list: a shard's first record has several 100,000 points
+      byUnit = Map.fromListWith (<>) [ ((p.unitKind, p.unitKey), [p]) | p <- Set.toDescList points ]
 
 instance FromJSON PointSet where
   parseJSON v = PointSet . Set.fromList . concat <$> (mapM unit =<< parseJSON @[Value] v)

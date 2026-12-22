@@ -96,6 +96,10 @@ protocolTests :: TestTree
 protocolTests = testGroup "protocol"
   [ testProperty "points survive the wire" $ forAll (Set.fromList <$> listOf genPoint) $ \ps ->
       eitherDecode (encode (PointSet ps)) === Right (PointSet ps)
+  , testCase "the points of a whole suite are encoded in time" $ do
+      let ps = pts [1 .. 200000]
+      size <- timeout 20000000 (let !n = LBSC.length (encode (PointSet ps)) in pure n)
+      assertBool "too slow" (maybe False (> 200000) size)
   , testCase "shard messages survive the wire" $ mapM_ roundTrips
       [ Ready { cursor = 3, credit = 7 }
       , Offer { offer = 1, handler = "deposit(uint256)", points = PointSet (pts [1, 2]) }
