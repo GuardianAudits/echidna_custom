@@ -10,8 +10,8 @@
 -- sources and the same compiler output, in a new directory per run.
 module Echidna.Cluster.Launch where
 
-import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket, onException, throwIO)
+import Control.Concurrent (myThreadId, threadDelay)
+import Control.Exception (AsyncException(UserInterrupt), SomeException, bracket, onException, throwIO, throwTo)
 import Control.Monad (filterM, forM, forM_, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Key qualified as Key
@@ -47,6 +47,7 @@ import Text.Read (readMaybe)
 import UnliftIO.Async (forConcurrently, mapConcurrently_, race_)
 import UnliftIO.Exception (tryAny)
 #ifndef mingw32_HOST_OS
+import System.Posix.Signals (Handler(Catch), installHandler, sigHUP, sigTERM)
 import System.Posix.Files (groupModes, otherModes, setFileCreationMask, unionFileModes)
 #endif
 
@@ -125,7 +126,7 @@ controlParser =
 control :: Control -> IO ExitCode
 control = \case
   Status dir run -> withRun dir run showStatus
-  Stop dir run -> withRun dir run stopRun
+  Stop dir run -> unfinishedStart dir run >>= maybe (withRun dir run stopRun) releaseClaims
   Serve dir -> do
     restrictFiles
     readManifest dir >>= either failure (\m -> ExitSuccess <$ serve dir m)
@@ -152,6 +153,49 @@ data Manifest = Manifest
     -- ^ In place of those in the config, see 'outDirectory'
   , shards :: ![Shard]
   } deriving (Show, Generic, ToJSON, FromJSON)
+
+-- | The hosts of a run from the moment they are claimed, so that a start that
+-- was cut off can be cleaned up. The manifest comes much later.
+data Claims = Claims
+  { run :: !String
+  , ssh :: !FilePath
+  , claimCmd :: !(Maybe FilePath)
+  , hosts :: ![String]
+  } deriving (Show, Generic, ToJSON, FromJSON)
+
+claimsFile :: FilePath
+claimsFile = "claims.json"
+
+-- | What to release if this run never got as far as a manifest.
+unfinishedStart :: Maybe FilePath -> String -> IO (Maybe (FilePath, Claims))
+unfinishedStart dir run
+  | not (plainName run) = pure Nothing
+  | otherwise = do
+      home <- (</> run) <$> runsRoot dir
+      started <- doesFileExist (home </> "run.json")
+      claimed <- doesFileExist (home </> claimsFile)
+      if started || not claimed then pure Nothing else
+        either (const Nothing) (Just . (home,)) <$> eitherDecodeFileStrict (home </> claimsFile)
+
+releaseClaims :: (FilePath, Claims) -> IO ExitCode
+releaseClaims (home, c) = do
+  say $ c.run <> " never started, releasing its hosts"
+  mapConcurrently_ (releaseHost c.ssh c.claimCmd c.run) c.hosts
+  removeFile (home </> claimsFile)
+  pure ExitSuccess
+
+-- | A closed terminal or a kill ends the action like ctrl-c does, so that it
+-- cleans up. Without this the process is gone at once.
+endedBySignals :: IO a -> IO a
+#ifdef mingw32_HOST_OS
+endedBySignals = id
+#else
+endedBySignals action = do
+  me <- myThreadId
+  let install sig = (sig,) <$> installHandler sig (Catch (throwTo me UserInterrupt)) Nothing
+      restore (sig, old) = installHandler sig old Nothing
+  bracket (mapM install [sigHUP, sigTERM]) (mapM_ restore) (const action)
+#endif
 
 -- | How the run was started, to do it again with another build.
 data Recipe = Recipe
@@ -183,7 +227,8 @@ failure :: String -> IO ExitCode
 failure message = ExitFailure 1 <$ hPutStrLn stderr ("cluster: " <> message)
 
 say :: String -> IO ()
-say message = putStrLn ("cluster: " <> message) >> hFlush stdout
+-- Goes on when nobody can read it any more, so that cleaning up does not stop here.
+say message = void $ tryAny $ putStrLn ("cluster: " <> message) >> hFlush stdout
 
 readManifest :: FilePath -> IO (Either String Manifest)
 readManifest dir = do
@@ -457,7 +502,7 @@ launch opts args files rpcUrl loadConfig = do
              <> show (length good) <> " of " <> show (length hosts) <> " can be used. Nothing was started."
          | opts.dryRun -> ExitSuccess <$ say "dry run, nothing was started"
          | otherwise -> do
-             result <- tryAny $ start opts args file configs good rpcUrl
+             result <- tryAny $ endedBySignals $ start opts args file configs good rpcUrl
              either (\e -> failure $ oneLine (show e)) pure result
 
 type PlannedConfig = (FilePath, Text, EConfig)
@@ -519,7 +564,10 @@ start opts args file configs candidates rpcUrl = do
         forM_ shards $ \s -> void $ tryAny $ remote ssh s.host stopScript [s.dir, s.unit, run] ""
         void $ tryAny $ local stopScript [home, hubUnit run 1, run]
         mapConcurrently_ (releaseHost ssh claimCmd run . (.host)) hosts
+        -- another run may have them from now on
+        void $ tryAny $ removeFile (home </> claimsFile)
   manifest <- flip onException giveUp $ do
+    encodeFile (home </> claimsFile) Claims { run, ssh, claimCmd, hosts = map (.host) hosts }
     (bundle, _) <- prepare suite home file configs
     hubPort <- freePort
     ports <- distinctPorts (length hosts) hubPort
@@ -570,7 +618,7 @@ claimHosts ssh claimCmd run wanted = go []
       Left why -> say (h.host <> ": cannot be claimed, " <> why) >> go claimed rest
   claim h = runClaim claimCmd "claim" h.host >>= \case
     Left why -> pure (Left why)
-    Right () -> do
+    Right () -> flip onException (releaseHost ssh claimCmd run h.host) $ do
       r <- tryAny $ remote ssh h.host lockScript [run] ""
       case r of
         Right (ExitSuccess, _, _) -> pure (Right ())

@@ -240,6 +240,53 @@ class Cluster(Hosts):
         self.assertIn("three: cannot start the shard: no start here", r.stderr)
         self.check_released(r, ("one", "two", "three"))
 
+    def start_and_wait_for_the_copy(self):
+        """A start that hangs while it copies the suite, with all hosts claimed."""
+        for h in ("one", "two", "three"):
+            self.host(h)
+            self.script(os.path.join(self.hosts, h, "bin/tar"), "sleep 30; exit 1")
+        self.write_pool("one", "two", "three")
+        launcher = subprocess.Popen(
+            [ECHIDNA, "relay.sol", "--contract", "Relay", "--workers", "1", "--cluster-configs", "relay-",
+             "--cluster-pool", self.pool, "--cluster-ssh", self.ssh, "--cluster-dir", self.runs,
+             "--cluster-claim-cmd", self.claim_cmd],
+            cwd=self.suite, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.eventually("the copy", lambda: "copying to 3 hosts" in launcher.stdout.readline())
+        for h in ("one", "two", "three"):
+            self.assertIn(".echidna-cluster.lock", self.remains(h))
+        return launcher
+
+    def assert_released_once(self):
+        for h in ("one", "two", "three"):
+            self.assertEqual(self.claimed().count("release " + h), 1)
+            self.assertNotIn(".echidna-cluster.lock", self.remains(h))
+
+    def test_a_start_that_is_cut_off_releases_its_hosts(self):
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(sig):
+                launcher = self.start_and_wait_for_the_copy()
+                # nobody reads what it says any more, as after closing the terminal
+                launcher.stdout.close()
+                launcher.stderr.close()
+                launcher.send_signal(sig)
+                self.assertNotEqual(launcher.wait(60), 0)
+                self.assert_released_once()
+            shutil.rmtree(self.hosts + "/one"), shutil.rmtree(self.hosts + "/two"), shutil.rmtree(self.hosts + "/three")
+            os.remove(self.claims)
+
+    def test_a_killed_start_is_cleaned_up_by_a_stop(self):
+        launcher = self.start_and_wait_for_the_copy()
+        launcher.kill()
+        launcher.communicate()
+        [run] = os.listdir(self.runs)
+        r = self.control("--cluster-stop", run)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("never started, releasing its hosts", r.stdout)
+        self.assert_released_once()
+        # somebody else may have the hosts by now
+        self.assertNotEqual(self.control("--cluster-stop", run).returncode, 0)
+        self.assert_released_once()
+
     def test_a_shard_with_another_state_is_missing(self):
         for h in ("one", "two", "three"):
             self.host(h)
