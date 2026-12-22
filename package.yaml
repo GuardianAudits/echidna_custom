@@ -61,6 +61,7 @@ library:
     - html-conduit
     - html-entities
     - crypton-connection
+    - crypton-x509-store
     - crypton-x509-system
     - http-conduit
     - http-client
@@ -69,6 +70,7 @@ library:
     - ListLike
     - mcp-server
     - mustache
+    - network
     - optics
     - optics-core
     - primitive
@@ -92,10 +94,15 @@ library:
     - wai
     - wai-extra
     - warp
+    - websockets
     - wreq
     - word-wrap
     - xml-conduit
     - yaml
+  when:
+    - condition: "!os(windows)"
+      dependencies:
+        - unix
 
 executables:
   echidna:
