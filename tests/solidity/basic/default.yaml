@@ -189,9 +189,9 @@ cluster: null
 #   poolProbability: 0.5
 #   # how often such an import is mixed into a sequence of the corpus, whole and
 #   # in order, instead of being the start
-#   mixProbability: 0.5
-#   # uses without a gain for an own handler after which an import is dropped
-#   trialUses: 50
+#   mixProbability: 1
+#   # sequences that get the same import before it is dropped
+#   importUses: 1
 #   # imports kept at the same time
 #   poolSize: 500
 #   # found sequences waiting to be offered

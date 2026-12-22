@@ -12,7 +12,7 @@ module Echidna.Cluster.Hooks
   ) where
 
 import Control.Concurrent.STM
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Control.Monad.Reader (MonadIO, liftIO)
 import Data.ByteString qualified as BS
 import Data.List (foldl')
@@ -26,7 +26,7 @@ import Data.Vector qualified as V
 
 import Echidna.ABI (encodeSig, hashSig, signatureCall)
 import Echidna.Cluster.Breaks (handlerOf, selectorBytes)
-import Echidna.Cluster.Pool (recordOutcome)
+import Echidna.Cluster.Pool (recordSuccess)
 import Echidna.Cluster.Queue (insertBounded)
 import Echidna.Types.Cluster
 import Echidna.Types.Coverage.PointId (CoveragePointId)
@@ -70,9 +70,7 @@ finishSequence cluster origin found txs = getPOSIXTime >>= \now -> atomically $ 
       , rechecks = False
       }
   case origin of
-    FromPool ident len ->
-      modifyTVar' cluster.pool $
-        recordOutcome cluster.conf.trialUses ident (any (>= len) foundOwn)
+    FromPool _ len -> when (any (>= len) foundOwn) $ modifyTVar' cluster.pool recordSuccess
     _ -> pure ()
   modifyTVar' cluster.counters $ \c -> c
     { sequenceCalls = c.sequenceCalls + length txs

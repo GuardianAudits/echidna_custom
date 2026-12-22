@@ -174,7 +174,7 @@ shardStats env cluster = do
       { counters, coverage, importsWaiting, candidatesWaiting, findingsWaiting
       , totalCalls = Cluster.totalCalls counters
       , foreignShare = Cluster.foreignShare counters
-      , pool = poolCount pool, poolExpired = pool.expired, poolEvicted = pool.evicted
+      , pool = poolCount pool, poolExpired = pool.retired, poolEvicted = pool.evicted
       }
 
 -- | The cluster's part of the status line.
@@ -198,5 +198,5 @@ clusterStatus cluster = atomically $ do
     <> printf ", minimizer: %d ok, %d failed (%.1f%% of calls), %d waiting" c.minimized c.minimizeFailed
          (percent c.minimizerCalls total) (findings + candidates)
     <> printf ", pool: %d" (poolCount pool)
-    <> printf ", drops: %d candidates, %d on trial, %d pool full" c.candidatesDropped pool.expired pool.evicted
+    <> printf ", imports used: %d, paid off: %d, drops: %d candidates, %d pool full" pool.used pool.paidOff c.candidatesDropped pool.evicted
     <> printf ", import mismatches: %d" c.importMismatches

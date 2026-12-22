@@ -25,7 +25,7 @@ import Data.IORef
 import Data.List (isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -162,18 +162,23 @@ queueTests = testGroup "candidate queue"
 
 poolTests :: TestTree
 poolTests = testGroup "import pool"
-  [ testCase "an import without success goes after its trial" $ do
-      let used n p = iterate (recordOutcome 3 1 False . markUsed 1) p !! n
-      poolCount (used 2 one) @?= 1
-      let gone = used 3 one
-      (poolCount gone, gone.expired) @?= (0, 1)
-  , testCase "an import that paid off stays" $ do
-      let paid = recordOutcome 3 1 True (markUsed 1 one)
-      poolCount (iterate (recordOutcome 3 1 False . markUsed 1) paid !! 100) @?= 1
-  , testCase "and is picked more often" $ do
-      let pool = recordOutcome 3 2 True (admit 10 2 "h" [] one)
-          picks = [ fst <$> choose (fromIntegral i / 300) pool | i <- [0 .. 299 :: Int] ]
-      length (filter (== Just 2) picks) @?= 200
+  [ testCase "an import goes with its last use, whether it paid off or not" $ do
+      Just ((ident, entry), pool) <- pure (draw 1 0.5 one)
+      (ident, entry.uses, poolCount pool, pool.used, pool.retired) @?= (1, 0, 0, 1, 1)
+      isNothing (draw 1 0.5 pool) @?= True
+      let twice = [ snd <$> draw 2 0 one, snd <$> draw 2 0 one >>= fmap snd . draw 2 0 ]
+      map (fmap (\p -> (poolCount p, p.used, p.retired))) twice @?= [Just (1, 1, 0), Just (0, 2, 1)]
+      let paid = recordSuccess pool
+      (poolCount paid, paid.paidOff) @?= (0, 1)
+  , testCase "all imports are equally likely" $ do
+      let pool = foldr (\n -> admit 10 n "h" []) emptyPool [1 .. 3]
+          picks = [ fst . fst <$> draw 1 (fromIntegral i / 300) pool | i <- [0 .. 299 :: Int] ]
+      [ length (filter (== Just n) picks) | n <- [1 .. 3] ] @?= [100, 100, 100]
+  , testProperty "an import with waits stays in one piece" $ \seed (n :: Int) (m :: Int) ->
+      let imported = Left <$> [1 .. abs n `mod` 9]; own = Right <$> [1 .. abs m `mod` 99]
+          (mixed, after) = runIdentity $ evalRandT (insertInto imported own) (mkStdGen seed)
+      in (take (length imported) (drop (after - length imported) mixed), rights mixed)
+           === (imported, [1 .. abs m `mod` 99])
   , testProperty "mixing keeps both sequences whole and in order" $ \seed (n :: Int) (m :: Int) ->
       let imported = Left <$> [1 .. abs n `mod` 9]; own = Right <$> [1 .. abs m `mod` 99]
           (mixed, after) = runIdentity $ evalRandT (mixInto imported own) (mkStdGen seed)
@@ -184,9 +189,10 @@ poolTests = testGroup "import pool"
           counts = Map.fromListWith (+) [ (x, 1 :: Int) | x <- mixes ]
       Map.keys counts @?= ["abxy", "axby", "axyb", "xaby", "xayb", "xyab"]
       assertBool (show counts) $ all (\c -> c > 850 && c < 1150) counts
-  , testCase "a full pool drops the most used import without success" $ do
-      let pool = markUsed 2 $ recordOutcome 3 1 True $ admit 2 2 "h" [] one
-          pool' = admit 2 3 "h" [] pool
+  , testCase "a full pool drops the most used import" $ do
+      -- the second one is used, the first one is not
+      Just (_, pool) <- pure (draw 5 0.9 (admit 2 2 "h" [] one))
+      let pool' = admit 2 3 "h" [] pool
       (Map.keys pool'.entries, pool'.evicted) @?= ([1, 3], 1)
   , testCase "shares are caps" $ do
       withinShare 0.1 0 100 10 @?= True
@@ -586,27 +592,21 @@ shardTests = testGroup "shard"
       Map.size <$> readTVarIO cluster.collector.pending >>= (@?= 0)
       tests <- traverse readIORef env.testRefs
       [ getAssertionFunctionName t | t <- tests, didFail t, isAssertionTest t ] @?= ["liquidate"]
-  , testCase "generated sequences start with an import, and it is dropped after its trial" $ do
+  , testCase "a generated sequence takes an import, and takes it away from the others" $ do
       cfg <- shardConfig "b" 1
-      let cfg' = cfg { clusterConf = (\c -> c { poolProbability = 1, trialUses = 3 }) <$> cfg.clusterConf }
-      s@(env, vm, _) <- prepare cfg'
+      s@(env, vm, _) <- prepare cfg { clusterConf = (\c -> c { poolProbability = 1 }) <$> cfg.clusterConf }
       let cluster = clusterOf env
-          stepOnce = clusterStep cluster (pure ()) vm (pure [])
-      -- cover everything this shard can reach, so that nothing pays off
-      atomically $ modifyTVar' cluster.pool (admit 10 1 "h" [call "deposit" 1])
-      worker s $ do
-        stepOnce
-        ncalls <- gets (.ncalls)
-        -- 100 calls and the final check
-        when (ncalls /= 101) $ error (show ncalls)
-      uses <- fmap (.uses) . Map.lookup 1 . (.entries) <$> readTVarIO cluster.pool
-      uses @?= Just 1
-      worker s $ forM_ [1 .. 400 :: Int] $ const stepOnce
-      -- paid off or not, a fresh one that can no longer pay off must go
-      atomically $ writeTVar cluster.pool (admit 10 2 "h" [call "deposit" 1] emptyPool)
-      worker s $ forM_ [1 .. 3 :: Int] $ const stepOnce
-      pool <- readTVarIO cluster.pool
-      (Map.size pool.entries, pool.expired) @?= (0, 1)
+          generated = replicate 100 (call "addNoiseB" 0)
+          counts = (\p -> (poolCount p, p.used, p.retired)) <$> readTVarIO cluster.pool
+      atomically $ forM_ [1, 2] $ \n -> modifyTVar' cluster.pool (admit 10 n "h" [call "deposit" 1])
+      forM_ [(1, 1, 1), (0, 2, 2), (0, 2, 2)] $ \expected -> do
+        worker s $ do
+          before <- gets (.ncalls)
+          clusterStep cluster (pure ()) vm (pure generated)
+          after <- gets (.ncalls)
+          -- 100 calls and the final check, with an import and without
+          when (after - before /= 101) $ error (show (before, after))
+        counts >>= (@?= expected)
   , testCase "an import is mixed whole into a sequence of the corpus" $ do
       cfg <- shardConfig "b" 1
       let cfg' = cfg { clusterConf = (\c -> c { poolProbability = 1, mixProbability = 1 }) <$> cfg.clusterConf }

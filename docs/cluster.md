@@ -192,8 +192,11 @@ The status line of a shard ends with its cluster state:
   first, asks the hub, and minimizes what is wanted, one sequence at a time and
   within `minimizerShare` of all calls. New finds and minimizations take turns,
   and the newest find goes first. `waiting` is its backlog.
+- `imports used`, `paid off`: generated sequences with an import, and those in
+  which an own handler found something new after it. An import is dropped after
+  `importUses` uses (default 1).
 - `drops`: sequences lost because that backlog was full (the oldest goes), and
-  imports that led to nothing in `trialUses` uses.
+  imports lost because the pool was.
 
 A shard keeps fuzzing when the hub is away, and delivers its breaks when it is
 back. Its state is kept in `stateDir` (default: `cluster` in the corpus

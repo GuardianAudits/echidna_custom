@@ -66,8 +66,8 @@ data ClusterConf = ClusterConf
   , mixProbability :: !Double
     -- ^ How often such an import is mixed into a sequence of the corpus,
     -- instead of being the start
-  , trialUses :: !Int
-    -- ^ Uses without a success after which an import is dropped
+  , importUses :: !Int
+    -- ^ Generated sequences that get the same import, then it is dropped
   , poolSize :: !Int
   , candidateQueueSize :: !Int
   , importQueueSize :: !Int
@@ -104,8 +104,8 @@ parseClusterConf = withObject "cluster" $ \o -> do
       <*> o .:? "minimizerBudget" .!= 2000
       <*> o .:? "importShare" .!= 0.1
       <*> o .:? "poolProbability" .!= 0.5
-      <*> o .:? "mixProbability" .!= 0.5
-      <*> o .:? "trialUses" .!= 50
+      <*> o .:? "mixProbability" .!= 1
+      <*> o .:? "importUses" .!= 1
       <*> o .:? "poolSize" .!= 500
       <*> o .:? "candidateQueueSize" .!= 1000
       <*> o .:? "importQueueSize" .!= 200
@@ -118,7 +118,7 @@ parseClusterConf = withObject "cluster" $ \o -> do
     inUnit "poolProbability" conf.poolProbability
     inUnit "mixProbability" conf.mixProbability
     positive "minimizerBudget" conf.minimizerBudget
-    positive "trialUses" conf.trialUses
+    positive "importUses" conf.importUses
     positive "poolSize" conf.poolSize
     positive "candidateQueueSize" conf.candidateQueueSize
     positive "importQueueSize" conf.importQueueSize
@@ -134,7 +134,7 @@ clusterKeys :: [Text]
 clusterKeys =
   [ "isolated", "hub", "shard", "tokenFile", "caFile", "stateDir", "allowInsecure", "allowUnproven"
   , "warmup", "minimizerShare", "minimizerBudget", "importShare", "poolProbability", "mixProbability"
-  , "trialUses", "poolSize", "candidateQueueSize", "importQueueSize", "maxReservations"
+  , "importUses", "poolSize", "candidateQueueSize", "importQueueSize", "maxReservations"
   , "statsInterval" ]
 
 -- | Shard names end up in file names on the hub.

@@ -27,7 +27,7 @@ import EVM.Types qualified as EVM (Env(..))
 import Echidna.Cluster.Breaks (handlerOf)
 import Echidna.Cluster.Hooks (queueFinding)
 import Echidna.Cluster.Points (callCoverage, markKnown)
-import Echidna.Cluster.Pool (PoolEntry(..), admit, choose, markUsed, mixInto, poolCount)
+import Echidna.Cluster.Pool (PoolEntry(..), admit, draw, insertInto, mixInto, poolCount)
 import Echidna.Execution (callseqFrom)
 import Echidna.Mutator.Corpus (selectFromCorpus)
 import Echidna.Transaction (genTx)
@@ -58,7 +58,7 @@ clusterStep cluster publishState vm generate =
         env <- ask
         let seqLen = env.cfg.campaignConf.seqLen
         own <- ownPiece (seqLen - length imported)
-        (start, afterImport) <- mixInto imported own
+        (start, afterImport) <- if any isWait imported then insertInto imported own else mixInto imported own
         rest <- replicateM (seqLen - length start) (genTx env.world vm.env.contracts)
         void $ callseqFrom (FromPool ident afterImport) publishState vm (start ++ rest)
 
@@ -82,11 +82,13 @@ clusterStep cluster publishState vm generate =
         r <- getRandom
         liftIO $ atomically $ do
           pool <- readTVar cluster.pool
-          case choose r pool of
+          case draw cluster.conf.importUses r pool of
             Nothing -> pure Nothing
-            Just (ident, entry) -> do
-              writeTVar cluster.pool $! markUsed ident pool
+            Just ((ident, entry), pool') -> do
+              writeTVar cluster.pool $! pool'
               pure (Just (ident, entry.txs))
+
+  isWait tx = case tx.call of NoCall -> True; _ -> False
 
 -- | Whether spending @want@ more calls keeps the @used@ ones within their
 -- share of the total.
