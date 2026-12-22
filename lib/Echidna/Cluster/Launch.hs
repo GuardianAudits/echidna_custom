@@ -568,13 +568,12 @@ start opts args file configs candidates rpcUrl = do
         void $ tryAny $ removeFile (home </> claimsFile)
   manifest <- flip onException giveUp $ do
     encodeFile (home </> claimsFile) Claims { run, ssh, claimCmd, hosts = map (.host) hosts }
-    (bundle, _) <- prepare suite home file configs
+    (bundle, _, cryticArgs) <- prepare suite home file configs
     hubPort <- freePort
     ports <- distinctPorts (length hosts) hubPort
     let wantedDirs = [ h.dir </> (run <> "-" <> T.unpack name) | (h, (_, name, _)) <- zip hosts configs ]
     say $ "copying to " <> show (length hosts) <> " hosts"
     dirs <- onAll (zip hosts wantedDirs) $ \(h, dir) -> copyTo ssh home bundle h.host dir
-    cryticArgs <- outDirectory home file (map (\(_, _, c) -> c) configs)
     let shards = [ Shard { name, config, host = h.host, dir, unit = "echidna-" <> run <> "-" <> T.unpack name, port, slot = h }
                  | (h, (config, name, _), dir, port) <- zip4' hosts configs dirs ports ]
         recipe = Recipe { suite, file, configs = makeRelative suite prefix, pool, args = passThrough args [file]
@@ -644,8 +643,9 @@ releaseHost ssh claimCmd run host = do
   runClaim claimCmd "release" host >>= either (\why -> say $ host <> ": cannot be released, " <> why) pure
 
 -- | Copy the suite, compile it there, and pack it with the binary. Returns the
--- digest of the bundle.
-prepare :: FilePath -> FilePath -> FilePath -> [PlannedConfig] -> IO (String, BuildOutput)
+-- digest of the bundle, and the arguments for crytic-compile if the hosts need
+-- others than those in the config.
+prepare :: FilePath -> FilePath -> FilePath -> [PlannedConfig] -> IO (String, BuildOutput, Maybe String)
 prepare suite home file configs = do
   let bundle = home </> "bundle"
   exe <- getExecutablePath
@@ -654,14 +654,17 @@ prepare suite home file configs = do
   forM_ (lines links) $ \l -> say $ "warning: this link leads out of the suite and may be broken on the hosts: " <> l
   _ <- orThrow "the copied Echidna does not run" $ local "\"$1/bin/echidna\" --version" [bundle]
   let (_, _, cfg) = case configs of { c:_ -> c; [] -> error "no config files" }
+  cryticArgs <- outDirectory home file (map (\(_, _, c) -> c) configs)
   output <-
     bracket getCurrentDirectory setCurrentDirectory $ \_ -> do
       setCurrentDirectory (bundle </> "suite")
-      output <- compileContracts cfg.solConf (pure file)
+      -- the build the hosts will use, not an old one in the default directory
+      let args = maybe cfg.solConf.cryticArgs words cryticArgs
+      output <- compileContracts (cfg.solConf { cryticArgs = args } :: SolConf) (pure file)
       checkSources (bundle </> "suite") [ path | (path, _) <- Map.elems output.sources.files ]
       pure output
   digest <- dropWhileEnd isSpace <$> orThrow "cannot pack the suite" (local sealScript [bundle, home </> "bundle.tar.gz"])
-  pure (digest, output)
+  pure (digest, output, cryticArgs)
 
 -- | Every source file that the build names is read again on the hosts, so it
 -- has to be in the copy. The list is checked there as well.

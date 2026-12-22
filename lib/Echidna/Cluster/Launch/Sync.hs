@@ -136,12 +136,11 @@ sync loadConfig base m ref = do
         "there are " <> show extra <> " more config files than before, but only " <> show (length good) <> " free hosts"
       pure good
 
-    (bundle, output) <- prepare (new </> "export") new m.recipe.file configs
+    (bundle, output, cryticArgs) <- prepare (new </> "export") new m.recipe.file configs
     removePathForcibly (new </> "export")
     forM_ configs $ \(path, _, cfg) -> case missingHandlers output cfg.solConf.methodFilter of
       [] -> pure ()
       missing -> ioError $ userError $ path <> " names handlers that the suite does not have: " <> T.unpack (T.unwords missing)
-    cryticArgs <- outDirectory new m.recipe.file [ c | (_, _, c) <- configs ]
     environment <- readFile (base </> "env") >>= \s -> length s `seq` pure s
     token <- newToken
     writeFile (new </> "env") environment

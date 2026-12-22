@@ -292,6 +292,8 @@ class Cluster(Hosts):
             self.host(h)
         with open(os.path.join(self.suite, "relay-2-second.yaml"), "a") as f:
             f.write("balanceAddr: 12345\n")
+        # the state of the first shard to connect counts, so this one comes later
+        self.script(os.path.join(self.hosts, "two", "bin/systemd-run"), 'sleep 8; exec /usr/bin/systemd-run "$@"')
         self.write_pool("one", "two", "three")
         r = self.launch("--cluster-start-timeout", "25")
         self.assertNotEqual(r.returncode, 0)
