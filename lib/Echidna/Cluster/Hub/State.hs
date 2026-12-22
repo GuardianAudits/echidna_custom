@@ -233,6 +233,7 @@ step conf now input st0 = case input of
         find (\(_, a, b) -> a /= b)
           [ ("build", ref.buildHash, hello.build.buildHash)
           , ("Echidna version", ref.echidnaVersion, hello.build.echidnaVersion)
+          , ("chain", fromMaybe "none" ref.chainId, fromMaybe "none" hello.build.chainId)
           , ("fork block", tshow ref.forkBlock, tshow hello.build.forkBlock)
           , ("coverageEdges", tshow ref.coverageEdges, tshow hello.build.coverageEdges)
           , ("initial state", fromMaybe "none" ref.stateHash, fromMaybe "none" hello.build.stateHash) ]
