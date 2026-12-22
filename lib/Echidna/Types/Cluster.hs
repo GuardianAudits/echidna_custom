@@ -168,6 +168,8 @@ data Finding = Finding
     -- ^ POSIX time
   , foreignPrefix :: !(Maybe (ImportId, Int))
     -- ^ The import it starts with, and that one's length
+  , rechecks :: !Bool
+    -- ^ Shared before a sync, on another build
   } deriving (Eq, Show)
 
 -- | New points and the call that was the first to reach them, for the record.
@@ -224,7 +226,7 @@ data FailedCall = FailedCall
   { reason :: !(Maybe Text)
   , outcome :: !Text
   , logs :: [Text]
-  } deriving (Eq, Show)
+  } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 -- | How often a shard hit a break. A total since its process started, so that
 -- it can be sent again without being counted twice.
@@ -266,6 +268,10 @@ data Counters = Counters
   , minimizerCalls :: !Int
     -- ^ Replays that attribute points to calls, and minimizations
   , importsReplayed :: !Int
+  , rechecked :: !Int
+    -- ^ Own sequences from another build, replayed to be proven again
+  , recheckedEmpty :: !Int
+    -- ^ Those that gave no points: they fail now, or others gave them already
   , importMismatches :: !Int
   , importsInvalid :: !Int
     -- ^ Imports that call a contract this shard does not have, or that are too
@@ -287,7 +293,7 @@ data Counters = Counters
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 zeroCounters :: Counters
-zeroCounters = Counters 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+zeroCounters = Counters 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 
 -- | Every call this shard executed for fuzzing, replaying and minimizing.
 totalCalls :: Counters -> Int

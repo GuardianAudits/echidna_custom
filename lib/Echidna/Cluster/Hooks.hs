@@ -6,6 +6,7 @@ module Echidna.Cluster.Hooks
   ( finishSequence
   , mkCandidate
   , queueCandidate
+  , queueFinding
   , isOwnCall
   , countShrink
   ) where
@@ -65,6 +66,7 @@ finishSequence cluster origin found txs = getPOSIXTime >>= \now -> atomically $ 
       { txs = take (maximum found + 1) txs
       , foundAt = realToFrac now
       , foreignPrefix = case origin of FromPool ident len -> Just (ident, len); _ -> Nothing
+      , rechecks = False
       }
   case origin of
     FromPool ident len ->

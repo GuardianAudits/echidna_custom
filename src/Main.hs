@@ -44,6 +44,8 @@ import Echidna
 import Echidna.Campaign (isSuccessful)
 import Echidna.Cluster.Client (withClusterAgent)
 import Echidna.Cluster.Launch (Control, LaunchOptions, control, controlParser, launch, launchOptionsParser)
+import Echidna.Cluster.Launch.Sync (SyncCommand, runSync, syncParser)
+import Echidna.Cluster.Replay (replayServer)
 import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
@@ -81,11 +83,20 @@ main :: IO ()
 main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
   execParser optsParser >>= \case
     Control command -> control command >>= exitWith
+    Update command -> runSync loadAs command >>= exitWith
     Fuzz opts (Just cluster) -> do
       args <- getArgs
-      let load path = parseConfig path >>= \c -> adjustForVerificationMode <$> overrideConfig c.econfig opts
-      launch cluster args (NE.toList opts.cliFilePath) opts.cliRpcUrl load >>= exitWith
+      launch cluster args (NE.toList opts.cliFilePath) opts.cliRpcUrl (loadWith opts) >>= exitWith
     Fuzz opts Nothing -> fuzz opts
+
+loadWith :: Options -> FilePath -> IO EConfig
+loadWith opts path = parseConfig path >>= \c -> adjustForVerificationMode <$> overrideConfig c.econfig opts
+
+-- | Load a config as with another command line.
+loadAs :: [String] -> FilePath -> IO EConfig
+loadAs args path = case execParserPure defaultPrefs optsParser args of
+  Success (Fuzz opts _) -> loadWith opts path
+  _ -> die "the command line of the run cannot be read any more"
 
 fuzz :: Options -> IO ()
 fuzz opts@Options{..} = do
@@ -110,6 +121,8 @@ fuzz opts@Options{..} = do
   -- take the seed from config, otherwise generate a new one
   seed <- maybe (getRandomR (0, maxBound)) pure cfg.campaignConf.seed
   (vm, env, dict) <- prepareContract cfg cliFilePath buildOutput cliSelectedContract seed
+
+  forM_ cliClusterReplay $ \dir -> replayServer env dir >> exitSuccess
 
   initialCorpus <- loadInitialCorpus env
   -- start ui and run tests
@@ -245,11 +258,13 @@ data Options = Options
   , cliDisableOnchainSources :: Bool
   , cliReuseBuild       :: Bool
   , cliClusterSection   :: Maybe FilePath
+  , cliClusterReplay    :: Maybe FilePath
   }
 
 data Command
   = Fuzz Options (Maybe LaunchOptions)
   | Control Control
+  | Update SyncCommand
 
 optsParser :: ParserInfo Command
 optsParser = info (helper <*> versionOption <*> command') $ fullDesc
@@ -257,7 +272,7 @@ optsParser = info (helper <*> versionOption <*> command') $ fullDesc
   <> header "Echidna"
 
 command' :: Parser Command
-command' = Control <$> controlParser <|> Fuzz <$> options <*> optional launchOptionsParser
+command' = Control <$> controlParser <|> Update <$> syncParser <|> Fuzz <$> options <*> optional launchOptionsParser
 
 formats :: ReadM [CoverageFileType]
 formats = eitherReader $ \s -> if s == "none" then Right [] else
@@ -432,6 +447,9 @@ options = Options . NE.fromList
   <*> optional (option str $ long "cluster-section"
     <> metavar "FILE"
     <> help "File with the cluster section, instead of the one in the config file." <> internal)
+  <*> optional (option str $ long "cluster-replay"
+    <> metavar "DIR"
+    <> help "Deploy, then replay the breaks of the hub logs named on standard input." <> internal)
 
 versionOption :: Parser (a -> a)
 versionOption = infoOption

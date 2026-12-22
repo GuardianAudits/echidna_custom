@@ -9,6 +9,7 @@ module Echidna.Cluster.Client
   , SavedState(..)
   , saveState
   , restoreState
+  , recheckFile
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -30,7 +31,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
 import Network.WebSockets.Connection.PingPong (defaultPingPongOptions, withPingPong)
-import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FilePath ((</>), (<.>))
 import System.Random (randomIO, randomRIO)
 import System.Timeout (timeout)
@@ -66,6 +67,7 @@ withClusterAgent env campaign = case env.cluster of
     let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
     build <- buildReference env cluster.initialVm
     forM_ build.stateHash $ \hash -> tryAny $ restoreState stateFile hash cluster
+    queueRechecks (clusterStateDir env.cfg cluster.conf </> recheckFile) cluster
     let save = forM_ build.stateHash $ \hash -> saveState stateFile hash cluster
         finds = atomically $ reverse <$> swapTVar cluster.attributed []
     withPointsLog env (clusterStateDir env.cfg cluster.conf) 60 finds $ withAsync (saverLoop env save) $ \_ ->
@@ -355,6 +357,20 @@ restoreState path stateHash cluster = do
         [ (localKey b, KnownBreak { report = b, hits = 0, lastAt = b.foundAt }) | b <- Map.elems saved.breaks ]
       modifyTVar' cluster.collector.pending (<> Map.restrictKeys saved.breaks saved.unsentBreaks)
     _ -> pure ()
+
+-- | Sequences this shard shared before the suite was updated, one list of
+-- calls each. They have to earn their place again.
+recheckFile :: FilePath
+recheckFile = "recheck.json"
+
+queueRechecks :: FilePath -> ClusterEnv -> IO ()
+queueRechecks path cluster = do
+  exists <- doesFileExist path
+  when exists $ do
+    old <- decodeFileStrict' path
+    forM_ old $ \sequences -> atomically $ modifyTVar' cluster.imports (<> Seq.fromList
+      [ ImportedSequence { number = 0, origin = cluster.conf.shard, handler = "", points = mempty, txs } | txs <- sequences ])
+    removeFile path
 
 -- | Write the state regularly.
 saverLoop :: Env -> IO () -> IO ()

@@ -18,11 +18,13 @@ import Data.Map.Strict qualified as Map
 import Data.Sequence (Seq(..), (|>))
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
 
 import EVM.Types (Expr(LitAddr), VM(..), VMType(Concrete))
 import EVM.Types qualified as EVM (Env(..))
 
 import Echidna.Cluster.Breaks (handlerOf)
+import Echidna.Cluster.Hooks (queueFinding)
 import Echidna.Cluster.Points (callCoverage, markKnown)
 import Echidna.Cluster.Pool (PoolEntry(..), admit, choose, markUsed, mixInto, poolCount)
 import Echidna.Execution (callseqFrom)
@@ -115,6 +117,14 @@ replayImport
 replayImport cluster publishState vm imported
   | null imported.txs || not (all deployed imported.txs) =
       count $ \c -> c { importsInvalid = c.importsInvalid + 1 }
+  -- the hub never sends a shard its own: this one is from before a sync, and
+  -- nothing about it counts for the new build until it is proven again
+  | imported.origin == cluster.conf.shard = do
+      ignored <- liftIO $ newIORef Nothing
+      void $ callseqFrom (FromHub ignored) publishState vm imported.txs
+      now <- realToFrac <$> liftIO getPOSIXTime
+      count $ \c -> c { rechecked = c.rechecked + 1 }
+      liftIO $ atomically $ queueFinding cluster Finding { txs = imported.txs, foundAt = now, foreignPrefix = Nothing, rechecks = True }
   | otherwise = do
       seqLen <- asks (.cfg.campaignConf.seqLen)
       beforeLastRef <- liftIO $ newIORef Nothing

@@ -9,6 +9,8 @@
 module Echidna.Cluster.Breaks
   ( newCollector
   , collectBreak
+  , failedAssertion
+  , lastOutcome
   , collectFalsified
   , acknowledgeBreak
   , sendAgain
@@ -96,17 +98,24 @@ collectBreak
   -> Tx
   -> VM Concrete -- ^ After the call
   -> m ()
-collectBreak collector callLogs txs tx vm = case tx.call of
-  NoCall -> pure ()
+collectBreak collector callLogs txs tx vm =
+  failedAssertion collector callLogs tx vm >>= mapM_ (\(handler, failure) -> recordBreak collector failure handler txs)
+
+-- | Whether a call failed an assertion: the handler, and what says why.
+failedAssertion
+  :: (MonadIO m, MonadReader Env m, MonadThrow m)
+  => BreakCollector -> [Expr Log] -> Tx -> VM Concrete -> m (Maybe (Text, FailedCall))
+failedAssertion collector callLogs tx vm = case tx.call of
+  NoCall -> pure Nothing
   _ -> case Map.lookup (tx.dst, BS.take 4 (forceBuf vm.state.calldata)) collector.handlerTests of
     Just test -> check' test
-    Nothing -> mapM_ check' collector.anyAssertion
+    Nothing -> maybe (pure Nothing) check' collector.anyAssertion
   where
   check' test = checkETest test vm >>= \case
     (BoolValue False, _) -> do
       dapp <- asks (.dapp)
-      recordBreak collector (failedCall dapp callLogs vm) (assertionHandler test) txs
-    _ -> pure ()
+      pure $ Just (assertionHandler test, failedCall dapp callLogs vm)
+    _ -> pure Nothing
 
   assertionHandler test = case test.testType of
     AssertionTest _ sig _ -> encodeSig sig
