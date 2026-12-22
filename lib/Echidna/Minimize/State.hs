@@ -405,8 +405,9 @@ logEntries = zipWith one [0..]
     _ -> Nothing
 
 -- | The parts of the finished VM which "Echidna.Test" reads to decide whether
--- a call failed an assertion or destroyed a contract. After a reverted or
--- skipped call, the self-destructed contracts are those of an earlier call.
+-- a call failed an assertion or destroyed a contract. The self-destructed
+-- contracts count only if the call succeeded: a call that reverted destroyed
+-- none, and the list is still the one of the call before it.
 --
 -- Property and optimization tests are not covered: they execute more calls on
 -- the state after the target.
@@ -416,7 +417,9 @@ observedEntries vm = zipWith (\i v -> (Key 0 Nothing CallObserved i, v)) [0..]
   , bufValue 0 vm.state.calldata
   , wordValue vm.state.callvalue
   , addrValue vm.state.codeContract
-  , shown vm.tx.subState.selfdestructs
+  , case vm.result of
+      Just (VMSuccess _) -> shown vm.tx.subState.selfdestructs
+      _ -> Bytes ""
   ]
 
 -- | The entries in which two canonical lists differ, lazily.
