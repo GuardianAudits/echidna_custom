@@ -21,7 +21,8 @@ checkScript = unlines
   , "l=$HOME/.echidna-cluster.lock"
   , "if [ -d \"$l\" ]; then echo \"lock=$(head -c 200 \"$l/run\" 2>/dev/null)\"; fi"
   , "for t in tar gzip sha256sum awk sed find; do command -v $t >/dev/null || echo \"missing=$t\"; done"
-  , "ps -eo comm= | awk '$1 ~ /^(echidna|medusa|hevm|halmos|kontrol|kore-rpc|certora)/ && $1 !~ /-hub$/ {print \"busy=\" $1}' | sort -u"
+  , "own=; [ \"$(cat \"$P/sys/kernel/random/boot_id\")\" = \"$2\" ] && own=$3"
+  , "ps -eo pid=,comm= | awk -v own=\"$own\" '$1 != own && $2 ~ /^(echidna|medusa|hevm|halmos|kontrol|kore-rpc|certora)/ && $2 !~ /-hub$/ {print \"busy=\" $2}' | sort -u"
   , "echo done=1"
   ]
 

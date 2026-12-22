@@ -320,8 +320,9 @@ judge h f = listToMaybe $ concat
 checkHosts :: FilePath -> Bool -> [PoolHost] -> IO [(PoolHost, Either String Facts)]
 checkHosts ssh allowLauncher hosts = do
   self <- (Just . dropWhileEnd isSpace <$> readFile "/proc/sys/kernel/random/boot_id") `orElseIO` Nothing
+  pid <- getCurrentPid
   results <- forConcurrently hosts $ \h -> do
-    r <- timeout 25000000 $ remote ssh h.host checkScript [h.dir] ""
+    r <- timeout 25000000 $ remote ssh h.host checkScript [h.dir, fromMaybe "" self, show pid] ""
     pure $ (h,) $ case r of
       Nothing -> Left "no answer within 25 seconds"
       Just (ExitSuccess, out, _) -> maybe (Left "the check gave no usable answer") Right (parseFacts out)
@@ -343,10 +344,13 @@ oneLine = unwords . words . intercalate " " . filter (not . null) . lines
 
 -- * SSH
 
+-- | A key nobody has checked is refused, and the user's list of keys stays as
+-- it is, whatever the ssh configuration says.
 sshOptions :: [String]
 sshOptions =
   [ "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"
-  , "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4" ]
+  , "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"
+  , "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no" ]
 
 remoteCommand :: FilePath -> String -> String -> [String] -> CreateProcess
 remoteCommand ssh host script args =
