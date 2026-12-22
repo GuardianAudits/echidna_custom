@@ -157,7 +157,22 @@ data Candidate = Candidate
 
 -- | An executed sequence that found something, up to the last call that did.
 -- Which points, and which call reached them first, takes a replay to tell.
-newtype Finding = Finding { txs :: [Tx] }
+data Finding = Finding
+  { txs :: ![Tx]
+  , foundAt :: !Double
+    -- ^ POSIX time
+  , foreignPrefix :: !(Maybe (ImportId, Int))
+    -- ^ The import it starts with, and that one's length
+  } deriving (Eq, Show)
+
+-- | New points and the call that was the first to reach them, for the record.
+data AttributedPoints = AttributedPoints
+  { at :: !Double
+  , imported :: !(Maybe ImportId)
+  , prefix :: !Int
+  , index :: !Int
+  , points :: !(Set CoveragePointId)
+  } deriving (Eq, Show)
 
 -- | A sequence accepted by the hub and sent on to the other shards.
 data ImportedSequence = ImportedSequence
@@ -336,6 +351,8 @@ data ClusterEnv = ClusterEnv
   , knownPoints :: !KnownPoints
   , findings :: !(TVar (Seq Finding))
     -- ^ Waiting for the background thread to attribute their points
+  , attributed :: !(TVar [AttributedPoints])
+    -- ^ Waiting to be written to the log, newest first
   , candidates :: !(TVar (PriorityQueue Candidate))
   , delayed :: !(TVar [(Double, Candidate)])
     -- ^ Points reserved by another shard: offer again after this time, in case

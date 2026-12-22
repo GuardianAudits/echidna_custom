@@ -94,8 +94,12 @@ attribute env cluster finding = do
   missing <- Set.fromList <$> missingPoints env cluster.knownPoints
   found <- runReaderT (findingCalls cluster.initialVm finding.txs missing) env
   markKnown env cluster.knownPoints (Set.fromList (concatMap snd found))
-  forM_ found $ \(ix, points) ->
-    atomically $ queueCandidate cluster $! mkCandidate finding.txs ix points
+  forM_ found $ \(index, points) -> atomically $ do
+    let !attributed = AttributedPoints
+          { at = finding.foundAt, imported = fst <$> finding.foreignPrefix
+          , prefix = maybe 0 snd finding.foreignPrefix, index, points = Set.fromList points }
+    modifyTVar' cluster.attributed (attributed :)
+    queueCandidate cluster $! mkCandidate finding.txs index points
 
 -- | Minimize a candidate and hand the result to the network thread, or give
 -- the reservation back.
