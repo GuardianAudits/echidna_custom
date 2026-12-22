@@ -40,6 +40,8 @@ import EVM.Types (Addr)
 
 import Echidna
 import Echidna.Campaign (isSuccessful)
+import Echidna.Cluster.Client (withClusterAgent)
+import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
@@ -79,6 +81,9 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
   cfg' <- overrideConfig loadedCfg opts
   let cfg = adjustForVerificationMode cfg'
 
+  forM_ cfg.clusterConf $ \cluster ->
+    checkCluster cfg cluster >>= either (die . ("cluster: " <>)) pure
+
   printProjectName cfg.projectName
 
   unless cfg.solConf.quiet $
@@ -92,7 +97,8 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
 
   initialCorpus <- loadInitialCorpus env
   -- start ui and run tests
-  campaignStates <- runReaderT (ui vm dict initialCorpus cliSelectedContract) env
+  campaignStates <- withClusterAgent env $
+    runReaderT (ui vm dict initialCorpus cliSelectedContract) env
 
   tests <- traverse readIORef env.testRefs
 

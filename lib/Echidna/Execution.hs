@@ -13,7 +13,7 @@ import Control.Monad.State.Strict
   (MonadState(..), StateT(..), gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
-import Data.IORef (readIORef, atomicModifyIORef', writeIORef)
+import Data.IORef (newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
 import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
@@ -32,10 +32,12 @@ import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..))
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
+import Echidna.Cluster.Hooks (finishSequence, reportBreak)
 import Echidna.Events (extractEventValues)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Types.Campaign
+import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (coverageStats)
@@ -88,19 +90,47 @@ callseqWithStateFlush
   -> [Tx]
   -> Bool
   -> m (VM Concrete, Bool)
-callseqWithStateFlush publishState vm txSeq isReplaying = do
+callseqWithStateFlush publishState vm txSeq isReplaying =
+  callseqFrom (if isReplaying then StartupCorpus else Generated) publishState vm txSeq
+
+-- | 'callseqWithStateFlush' for a sequence of the given origin. The origin only
+-- matters in a cluster, where it decides who gets credit for new coverage.
+callseqFrom
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => SequenceOrigin
+  -> m ()
+  -> VM Concrete
+  -> [Tx]
+  -> m (VM Concrete, Bool)
+callseqFrom origin publishState vm txSeq = do
   env <- ask
   -- First, we figure out whether we need to execute with or without coverage
   -- optimization and gas info, and pick our execution function appropriately
   let
     conf = env.cfg.campaignConf
     coverageEnabled = conf.coverageEnabled
-    execFunc = if coverageEnabled then execTxOptC else execTx
+    execFunc = case origin of
+      -- keep the state before the last call, to check what that call reaches
+      FromHub beforeLast -> \vmi tx -> liftIO (writeIORef beforeLast (Just vmi)) >> execTxOptC vmi tx
+      _ | coverageEnabled -> execTxOptC
+        | otherwise -> execTx
+    isReplaying = case origin of StartupCorpus -> True; _ -> False
 
   -- Run each call sequentially. This gives us the result of each call
   -- and the new state
   let vm0 = resetTxTransientState vm
-  (results, vm', eventDiffs) <- evalSeq publishState vm0 execFunc txSeq
+  -- in a cluster it matters which calls found something
+  foundRef <- liftIO $ newIORef (0 :: Int, [])
+  let
+    watched vmi tx = do
+      earlier <- gets (.newCoverage)
+      modify' $ \ws -> ws { newCoverage = False }
+      r <- execFunc vmi tx
+      new <- gets (.newCoverage)
+      modify' $ \ws -> ws { newCoverage = earlier || new }
+      liftIO $ modifyIORef' foundRef $ \(ix, found) -> (ix + 1, if new then ix : found else found)
+      pure r
+  (results, vm', eventDiffs) <- evalSeq publishState vm0 (maybe execFunc (const watched) env.cluster) txSeq
 
   -- Update sample stats for any tracked functions. Off the hot path when
   -- no functions are sampled (the common case).
@@ -125,7 +155,12 @@ callseqWithStateFlush publishState vm txSeq isReplaying = do
 
   -- If there is new coverage, add the transaction list to the corpus
   newCoverage <- gets (.newCoverage)
-  when newCoverage $ do
+  intoCorpus <- case env.cluster of
+    Nothing -> pure newCoverage
+    Just cluster -> liftIO $ do
+      (_, found) <- readIORef foundRef
+      finishSequence cluster origin found (fst <$> results)
+  when intoCorpus $ do
     ncallseqs <- gets (.ncallseqs)
     -- Even if this takes a bit of time, this is okay as finding new coverage
     -- is expected to be infrequent in the long term
@@ -343,6 +378,7 @@ updateOpenTest vm reproducer test = do
                            , workerId
                            }
           pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
+          asks (.cluster) >>= mapM_ (\cluster -> reportBreak cluster vm test')
           pure $ Just test'
 
         IntValue value' | value' > value -> do

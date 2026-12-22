@@ -34,6 +34,8 @@ import qualified EVM.Types as EVM
 
 import EVM.ABI (AbiValue)
 import Echidna.ABI (GenDict(..))
+import Echidna.Cluster.Hooks (countShrink)
+import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Exec (execTx)
 import Echidna.Execution (replayCorpus, callseqWithStateFlush, updateTests)
@@ -190,12 +192,15 @@ fuzzerLoop callback vm testLimit bus = do
        | otherwise ->
          callback >> pure TestLimitReached
 
-  fuzz = randseq vm.env.contracts >>= fmap fst . (\txs -> callseqWithStateFlush callback vm txs False)
+  fuzz = asks (.cluster) >>= \case
+    Nothing -> void $ randseq vm.env.contracts >>= \txs -> callseqWithStateFlush callback vm txs False
+    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts)
 
   shrink = do
     wid <- gets (.workerId)
     updateTests $ \test -> do
-      if test.workerId == Just wid then
+      if test.workerId == Just wid then do
+        asks (.cluster) >>= mapM_ (`countShrink` test)
         shrinkTest vm test
       else
         pure Nothing

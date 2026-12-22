@@ -68,6 +68,7 @@ instance FromJSON EConfigWithUsage where
               <*> txConfParser
               <*> (UIConf <$> v ..:? "timeout" <*> formatParser)
               <*> mcpConfParser
+              <*> v ..:? "cluster"
               <*> v ..:? "allEvents" ..!= False
               <*> pure primaryRpcUrl
               <*> pure fallbackRpcUrls

@@ -8,7 +8,7 @@ import Data.List (find, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -26,6 +26,7 @@ import EVM.Solidity (BuildOutput(..), Contracts(Contracts), Method(..), Mutabili
 import EVM.Types hiding (Env)
 
 import Echidna.ABI
+import Echidna.Cluster.Setup (mkClusterEnv)
 import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Solidity
@@ -69,7 +70,10 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
       contracts = Map.elems contractMap
 
   mainContract <- selectMainContract solConf selectedContract contracts
-  tests <- mkTests solConf campaignConf mainContract
+  -- A shard also runs sequences with handlers of other shards, so it watches
+  -- every handler, not only those it generates.
+  let testedConf = if isJust cfg.clusterConf then solConf { methodFilter = Blacklist [] } else solConf
+  tests <- mkTests testedConf campaignConf mainContract
   signatureMap <- mkSignatureMap solConf campaignConf mainContract contracts
 
   -- run processors
@@ -81,11 +85,13 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
 
   let world = mkWorld cfg.solConf signatureMap selectedContract slitherInfo contracts
 
-  env <- mkEnv cfg buildOutput tests world (Just slitherInfo)
+  env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
 
   -- deploy contracts
-  vm <- loadSpecified env mainContract contracts
+  vm <- loadSpecified env0 mainContract contracts
+  cluster <- traverse (mkClusterEnv env0 vm) cfg.clusterConf
   let
+    env = env0 { cluster }
     deployedAddresses = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
     constants = enhanceConstants slitherInfo
                 <> timeConstants
@@ -156,4 +162,5 @@ mkEnv cfg buildOutput tests world slitherInfo = do
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot
              , slitherInfo, useColor
+             , cluster = Nothing
              }

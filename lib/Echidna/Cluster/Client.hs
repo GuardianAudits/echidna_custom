@@ -1,0 +1,342 @@
+{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE RecordWildCards #-}
+
+-- | The shard's network thread. It talks to the hub, reconnects when the hub
+-- goes away, and keeps the import cursor on disk. The workers never wait for
+-- it, and nothing that happens here can stop them.
+module Echidna.Cluster.Client
+  ( withClusterAgent
+  , SavedState(..)
+  , saveState
+  , restoreState
+  ) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM
+import Control.Monad (forM_, forever, unless, void, when)
+import Data.Aeson (FromJSON, ToJSON, decodeFileStrict', encodeFile)
+import Data.Foldable (toList)
+import Data.List (partition)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
+import Data.Sequence (Seq(..), (|>))
+import Data.Sequence qualified as Seq
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import GHC.Clock (getMonotonicTime)
+import GHC.Generics (Generic)
+import Network.WebSockets.Connection.PingPong (defaultPingPongOptions, withPingPong)
+import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
+import System.FilePath ((</>), (<.>))
+import System.Random (randomIO, randomRIO)
+import System.Timeout (timeout)
+import UnliftIO.Async (race_, withAsync)
+import UnliftIO.Exception (Exception, finally, fromException, throwIO, tryAny)
+
+import Echidna.Cluster.Background (backgroundLoop)
+import Echidna.Cluster.Hooks (queueCandidate)
+import Echidna.Cluster.Minimizer (minimizerProven)
+import Echidna.Cluster.Pool (ImportId, ImportPool, emptyPool)
+import Echidna.Cluster.Protocol
+import Echidna.Cluster.Queue (emptyQueue, insertBounded, popBest, queueItems, queueSize)
+import Echidna.Cluster.Setup
+import Echidna.Cluster.Transport
+import Echidna.Types.Cluster hiding (foreignShare, totalCalls)
+import Echidna.Types.Config (Env(..))
+import Echidna.Types.Worker (CampaignEvent(..))
+import Echidna.Worker (pushCampaignEvent)
+
+-- | Run a campaign with the network thread next to it, if there is a cluster.
+-- Afterwards the thread gets a few seconds to deliver what is left.
+withClusterAgent :: Env -> IO a -> IO a
+withClusterAgent env campaign = case env.cluster of
+  Nothing -> campaign
+  Just cluster -> do
+    let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
+    build <- buildReference env cluster.initialVm
+    forM_ build.stateHash $ \hash -> tryAny $ restoreState stateFile hash cluster
+    let save = forM_ build.stateHash $ \hash -> saveState stateFile hash cluster
+    withAsync (saverLoop env save) $ \_ ->
+      withAsync (networkLoop env cluster build) $ \_ ->
+        withAsync (backgroundLoop env cluster) $ \_ ->
+          (campaign <* finish cluster) `finally` tryAny save
+
+-- | Nothing gets minimized any more, so give reservations back, then wait
+-- for the last messages, but not for long.
+finish :: ClusterEnv -> IO ()
+finish cluster = do
+  atomically $ do
+    left <- map fst . queueItems <$> readTVar cluster.wanted
+    writeTVar cluster.wanted emptyQueue
+    running <- readTVar cluster.minimizing
+    forM_ (left ++ Set.toList running) $ \ident ->
+      modifyTVar' cluster.pendingAbandons (Map.insert ident "campaign over")
+    writeTVar cluster.stopping True
+  void $ timeout 5000000 $ atomically $ do
+    connected <- (== Connected) <$> readTVar cluster.hubStatus
+    -- without a connection there is no point in waiting; the network thread
+    -- clears 'stopping' once the last report is out
+    when connected $ readTVar cluster.stopping >>= check . not
+
+-- | A refusal by the hub, as opposed to a network failure.
+newtype RefusedByHub = RefusedByHub Text
+
+instance Show RefusedByHub where
+  show (RefusedByHub why) = "the hub refused this shard: " <> T.unpack why
+
+instance Exception RefusedByHub
+
+networkLoop :: Env -> ClusterEnv -> BuildReference -> IO ()
+networkLoop env cluster build = do
+  salt <- randomIO :: IO Int
+  started <- getPOSIXTime
+  go (T.pack (show started <> "/" <> show salt)) 0
+  where
+  go :: Text -> Int -> IO ()
+  go runId failures = do
+    result <- tryAny $ connectOnce runId
+    wasConnected <- (== Connected) <$> readTVarIO cluster.hubStatus
+    atomically requeueUnanswered
+    let attempt = if wasConnected then 0 else failures
+        backoff = min 60 (2 ^ min 6 attempt) :: Double
+        (status, message, pause) = case result of
+          Left e | Just (RefusedByHub why) <- fromException e -> (Refused why, show e, 60)
+                 | otherwise -> let why = takeWhile (/= '\n') (show e)
+                                in (Disconnected (T.pack why), "no connection to the hub: " <> why, backoff)
+          Right () -> (Disconnected "closed", "the hub closed the connection", backoff)
+    previous <- atomically $ swapTVar cluster.hubStatus status
+    -- one line per change, not one per attempt
+    unless (sameKind previous status) $ say message
+    jitter <- randomRIO (0.75, 1.25)
+    threadDelay (round (pause * jitter * 1000000))
+    go runId (attempt + 1)
+
+  say = pushCampaignEvent env . ServerLog . ("cluster: " <>)
+  sameKind (Disconnected _) (Disconnected _) = True
+  sameKind a b = a == b
+
+  -- answers to these offers will never come
+  requeueUnanswered = do
+    open <- swapTVar cluster.offered mempty
+    forM_ open $ queueCandidate cluster
+
+  connectOnce runId = do
+    token <- loadToken cluster.conf.tokenFile >>= either (throwIO . userError) pure
+    address <- either (throwIO . userError) pure (parseHubAddress cluster.conf.hub)
+    withHubConnection address cluster.conf.caFile $ \conn -> do
+      knownHub <- readTVarIO cluster.hubIdent
+      sendJSON conn Hello
+        { protocol = protocolVersion, token, shard = cluster.conf.shard, runId, build
+        , proven = minimizerProven }
+      timeout 30000000 (receiveJSON conn) >>= \case
+        Nothing -> throwIO $ userError "the hub does not answer"
+        Just (Rejected why) -> throwIO $ RefusedByHub why
+        Just (Welcome hubId) -> do
+          atomically $ do
+            -- another hub numbers its sequences differently
+            unless (knownHub == Just hubId) $ do
+              when (isJust knownHub) $ do
+                writeTVar cluster.imports mempty
+                writeTVar cluster.pool emptyPool
+              writeTVar cluster.cursor 0
+              writeTVar cluster.hubIdent (Just hubId)
+            writeTVar cluster.hubStatus Connected
+          say $ "connected to hub " <> T.unpack hubId
+          talk conn
+        Just other -> throwIO $ userError $ "unexpected answer to the hello: " <> take 100 (show other)
+
+  talk conn = do
+    credit <- newTVarIO 0
+    clock <- newTVarIO =<< getMonotonicTime
+    sent <- newTVarIO (mempty, mempty)
+    let
+      tick = forever $ do
+        threadDelay 500000
+        getMonotonicTime >>= atomically . writeTVar clock
+      receiver = forever $ receiveJSON conn >>= \message -> do
+        now <- getMonotonicTime
+        atomically $ handleMessage cluster now credit message
+      sender statsAt = do
+        next <- atomically $
+          (Right <$> nextMessage cluster clock credit sent) `orElse` (Left <$> statsDue clock statsAt)
+        case next of
+          Right message -> sendJSON conn message >> sender statsAt
+          Left final -> do
+            shardStats env cluster >>= sendJSON conn . Stats
+            when final $ atomically $ writeTVar cluster.stopping False
+            now <- getMonotonicTime
+            sender (now + fromIntegral cluster.conf.statsInterval)
+    withPingPong defaultPingPongOptions conn $ \_ ->
+      race_ tick $ race_ receiver (sender 0)
+
+  -- the last report goes out when everything else is delivered
+  statsDue clock statsAt = readTVar cluster.stopping >>= \case
+    True -> do
+      delivered <- (&&) <$> (null <$> readTVar cluster.pendingSequences)
+                        <*> (null <$> readTVar cluster.pendingBreaks)
+      check delivered
+      pure True
+    False -> do
+      now <- readTVar clock
+      check (now >= statsAt)
+      pure False
+
+-- | The next thing to tell the hub, most important first; retries when there
+-- is nothing. The sets hold what was sent on this connection already.
+nextMessage
+  :: ClusterEnv -> TVar Double -> TVar Int -> TVar (Set Text, Set OfferId) -> STM ShardMessage
+nextMessage cluster clock credit sent =
+  breakToSend `orElse` sequenceToSend `orElse` abandonToSend `orElse` mismatchToSend
+    `orElse` readyToSend `orElse` offerToSend
+  where
+  breakToSend = do
+    (breaks, sequences) <- readTVar sent
+    pending <- readTVar cluster.pendingBreaks
+    case Map.lookupMin (Map.withoutKeys pending breaks) of
+      Nothing -> retry
+      Just (ident, b) -> do
+        writeTVar sent (Set.insert ident breaks, sequences)
+        pure (breakMessage b)
+
+  sequenceToSend = do
+    (breaks, sequences) <- readTVar sent
+    pending <- readTVar cluster.pendingSequences
+    case Map.lookupMin (Map.withoutKeys pending sequences) of
+      Nothing -> retry
+      Just (ident, s) -> do
+        writeTVar sent (breaks, Set.insert ident sequences)
+        pure Sequence { offer = ident, handler = s.handler, points = PointSet s.points
+                      , txs = s.txs, certificate = s.certificate }
+
+  -- if this one gets lost, the reservation simply expires
+  abandonToSend = readTVar cluster.pendingAbandons >>= \pending ->
+    case Map.minViewWithKey pending of
+      Nothing -> retry
+      Just ((ident, reason), rest) -> do
+        writeTVar cluster.pendingAbandons rest
+        pure Abandon { offer = ident, reason }
+
+  mismatchToSend = readTVar cluster.pendingMismatches >>= \case
+    Empty -> retry
+    report :<| rest -> writeTVar cluster.pendingMismatches rest >> pure Mismatch { report }
+
+  -- ask for more imports once half of the queue is free
+  readyToSend = do
+    open <- readTVar credit
+    waiting <- Seq.length <$> readTVar cluster.imports
+    let free = cluster.conf.importQueueSize - waiting
+    check (open == 0 && free > 0 && 2 * free >= cluster.conf.importQueueSize)
+    writeTVar credit free
+    cursor <- readTVar cluster.cursor
+    pure Ready { cursor, credit = free }
+
+  offerToSend = do
+    stopping <- readTVar cluster.stopping
+    now <- readTVar clock
+    check (not stopping && now >= cluster.startedAt + fromIntegral cluster.conf.warmup)
+    (due, later) <- partition ((<= now) . fst) <$> readTVar cluster.delayed
+    unless (null due) $ do
+      writeTVar cluster.delayed later
+      forM_ due $ queueCandidate cluster . snd
+    offered <- Map.size <$> readTVar cluster.offered
+    wanted <- queueSize <$> readTVar cluster.wanted
+    minimizing <- Set.size <$> readTVar cluster.minimizing
+    unsent <- Map.size <$> readTVar cluster.pendingSequences
+    check (offered + wanted + minimizing + unsent < cluster.conf.maxReservations)
+    queue <- readTVar cluster.candidates
+    case popBest queue of
+      Nothing -> retry
+      Just (c, rest) -> do
+        writeTVar cluster.candidates rest
+        ident <- readTVar cluster.nextOfferId
+        writeTVar cluster.nextOfferId (ident + 1)
+        modifyTVar' cluster.offered (Map.insert ident c)
+        pure Offer { offer = ident, handler = c.handler, points = PointSet c.points }
+
+handleMessage :: ClusterEnv -> Double -> TVar Int -> HubMessage -> STM ()
+handleMessage cluster now credit = \case
+  -- there are never more than 'maxReservations' of them
+  Wanted { offer, wanted } -> takeOffer offer >>= mapM_ (\c ->
+    modifyTVar' cluster.wanted (fst . insertBounded maxBound (fromIntegral wanted) (offer, c)))
+  NotWanted { offer, retryAfter } -> do
+    modifyTVar' cluster.pendingSequences (Map.delete offer)
+    candidate <- takeOffer offer
+    case (candidate, retryAfter) of
+      (Just c, Just seconds) -> do
+        waiting <- readTVar cluster.delayed
+        if length waiting < cluster.conf.candidateQueueSize
+          then writeTVar cluster.delayed ((now + fromIntegral seconds, c) : waiting)
+          else modifyTVar' cluster.counters $ \n -> n { candidatesDropped = n.candidatesDropped + 1 }
+      _ -> pure ()
+  Accepted { offer } -> do
+    pending <- readTVar cluster.pendingSequences
+    when (offer `Map.member` pending) $ do
+      writeTVar cluster.pendingSequences (Map.delete offer pending)
+      modifyTVar' cluster.counters $ \n -> n { accepted = n.accepted + 1 }
+  BreakAck { breakId } -> modifyTVar' cluster.pendingBreaks (Map.delete breakId)
+  Import { number, origin, handler, points = PointSet points, txs } -> do
+    modifyTVar' credit (max 0 . subtract 1)
+    cursor <- readTVar cluster.cursor
+    when (number > cursor) $ do
+      writeTVar cluster.cursor number
+      modifyTVar' cluster.imports (|> ImportedSequence { number, origin, handler, points, txs })
+  -- only expected in answer to the hello
+  Welcome {} -> pure ()
+  Rejected {} -> pure ()
+  where
+    takeOffer offer = do
+      open <- readTVar cluster.offered
+      writeTVar cluster.offered (Map.delete offer open)
+      pure (Map.lookup offer open)
+
+-- * State on disk
+
+-- | What a restarted shard needs to go on. The cursor and the imports up to it
+-- are written together, so a crash can only repeat imports, not lose them.
+data SavedState = SavedState
+  { stateHash :: !Text
+    -- ^ Useless for any other build
+  , hub :: !(Maybe Text)
+  , cursor :: !ImportId
+  , imports :: ![ImportedSequence]
+  , pool :: !ImportPool
+  , breaks :: !(Map Text BreakReport)
+  } deriving (Eq, Show, Generic, ToJSON, FromJSON)
+
+saveState :: FilePath -> Text -> ClusterEnv -> IO ()
+saveState path stateHash cluster = do
+  saved <- atomically $ do
+    hub <- readTVar cluster.hubIdent
+    cursor <- readTVar cluster.cursor
+    imports <- toList <$> readTVar cluster.imports
+    pool <- readTVar cluster.pool
+    breaks <- readTVar cluster.pendingBreaks
+    pure SavedState {..}
+  encodeFile (path <.> "tmp") saved
+  renameFile (path <.> "tmp") path
+
+restoreState :: FilePath -> Text -> ClusterEnv -> IO ()
+restoreState path stateHash cluster = do
+  exists <- doesFileExist path
+  when exists $ decodeFileStrict' @SavedState path >>= \case
+    Just saved | saved.stateHash == stateHash -> atomically $ do
+      writeTVar cluster.hubIdent saved.hub
+      writeTVar cluster.cursor saved.cursor
+      writeTVar cluster.imports (Seq.fromList saved.imports)
+      writeTVar cluster.pool saved.pool
+      modifyTVar' cluster.pendingBreaks (<> saved.breaks)
+    _ -> pure ()
+
+-- | Write the state regularly.
+saverLoop :: Env -> IO () -> IO ()
+saverLoop env save = do
+  forM_ env.cluster $ tryAny . createDirectoryIfMissing True . clusterStateDir env.cfg . (.conf)
+  forever $ do
+    threadDelay 5000000
+    tryAny save >>= \case
+      Left e -> pushCampaignEvent env $ Failure $ "cluster: cannot save the import cursor: " <> show e
+      Right () -> pure ()
