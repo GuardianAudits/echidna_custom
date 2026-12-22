@@ -239,6 +239,10 @@ removalTests = testGroup "Removes what the target does not need"
   , test "a call that only undoes its own delay" $ do
       let now = case vm0.block.timestamp of { Lit t -> toInteger t; _ -> 0 }
       minimizesTo TargetResult [setA 7, waiting (100, 1) (call "warp" [uint now]), call "valueAndTime" []] ["setA", "valueAndTime"]
+  , test "calls that can only go one after the other" $ both' $ \c ->
+      -- cleanC is needed because of setC, and cleanCounter because of cleanC
+      minimizesTo c [call "setC" [uint 1], setA 7, call "cleanC" [], setB 9, call "cleanCounter" [], call "make" [uint 1], call "clean" []]
+        ["setA", "setB", "make", "clean"]
   , test "a wait that can only go once a later call is gone" $ do
       -- settle needs the first wait, and is itself only needed because of setC
       let txs = [call "setC" [uint 1], waiting (50, 1) (call "noop" []), waiting (200, 1) (call "settle" [uint 225]), setA 7, call "finish" [uint 150]]

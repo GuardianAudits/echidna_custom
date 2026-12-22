@@ -97,6 +97,9 @@ contract MinimizeTarget {
     function blockNumber() public view returns (uint256) { return block.number; }
     function blockTime() public view returns (uint256) { return block.timestamp; }
     function valueAndTime() public view returns (uint256, uint256) { return (a, block.timestamp); }
+    function cleanC() public { c = 0; counter = 1; }
+    function cleanCounter() public { counter = 0; }
+    function clean() public { if (a == 7 && b == 9 && c == 0 && counter == 0 && child != address(0)) emit Reached(1, 1); }
     // c is 1 if called too early
     function settle(uint256 delay) public { c = block.timestamp < start + delay ? 1 : 0; }
     function finish(uint256 delay) public {
