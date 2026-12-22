@@ -64,6 +64,7 @@ import Echidna.Cluster.Worker (clusterStep, withinShare)
 import Echidna.Config (parseConfig)
 import Echidna.Exec (execTx)
 import Echidna.Execution (callseqFrom)
+import Echidna.Minimize (verifyMinimized)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
@@ -397,12 +398,12 @@ configTests = testGroup "configuration"
       decodes ["token" .= ("secret" :: Text)] @?= False
       decodes ["wamrup" .= (1 :: Int)] @?= False
       decodes ["importShare" .= (1.5 :: Double)] @?= False
-  , testCase "the placeholder minimizer needs allowUnproven" $ do
+  , testCase "a build that proves needs no allowUnproven" $ do
       cfg <- shardConfig "a" 1
       withToken $ \tokenFile -> do
         let verdict change = either (const False) (const True) <$> checkCluster cfg (change (base cfg) { tokenFile = Just tokenFile })
         verdict id >>= (@?= True)
-        verdict (\c -> c { allowUnproven = False }) >>= (@?= False)
+        verdict (\c -> c { allowUnproven = False }) >>= (@?= True)
         verdict (\c -> c { hub = "ws://10.0.0.1:7700" }) >>= (@?= False)
         verdict (\c -> c { hub = "ws://10.0.0.1:7700", allowInsecure = True }) >>= (@?= True)
         verdict (\c -> c { hub = "wss://10.0.0.1:7700" }) >>= (@?= True)
@@ -581,7 +582,8 @@ shardTests = testGroup "shard"
       pool <- readTVarIO cluster.pool
       (Map.size pool.entries, pool.expired) @?= (0, 1)
   , testCase "imports and minimizations stay within their share of the calls" $ do
-      s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+      cfg <- shardConfig "b" 1
+      s@(env, vm, _) <- prepare cfg { clusterConf = (\c -> c { minimizerBudget = 200 }) <$> cfg.clusterConf }
       let cluster = clusterOf env
           generate = pure (replicate 100 (call "addNoiseB" 0))
           stepOnce = clusterStep cluster (pure ()) vm generate
@@ -599,7 +601,7 @@ shardTests = testGroup "shard"
           c' <- readTVarIO cluster.counters
           -- a minimization may start only when its whole budget fits into the
           -- share, an attribution when its calls do
-          let needed = if c'.minimized > c.minimized then c.minimizerCalls + 200 else c'.minimizerCalls
+          let needed = if c'.minimized > c.minimized then c.minimizerCalls + cluster.conf.minimizerBudget else c'.minimizerCalls
           when (c'.minimized > c.minimized || c'.minimizerCalls > c.minimizerCalls) $
             assertBool "minimizer" $ fromIntegral needed <= (0.1 * fromIntegral (C.totalCalls c) :: Double)
         liftIO $ modifyIORef' shares ((c.importCalls, C.totalCalls c) :)
@@ -610,6 +612,21 @@ shardTests = testGroup "shard"
       c.minimized @?= 3
       Map.size <$> readTVarIO cluster.pendingSequences >>= (@?= 3)
       Set.size <$> readTVarIO cluster.minimizing >>= (@?= 0)
+  , testCase "what goes to the hub is short and proven" $ do
+      (env, vm, _) <- shardConfig "a" 1 >>= prepare
+      let cluster = clusterOf env
+          noisy = [call "addNoiseA" 0, call "deposit" 99, call "resetNoiseA" 0, call "addNoiseA" 1, call "borrow" 74998]
+          candidate = Candidate { txs = noisy, target = 4, points = pts [1], handler = "borrow(uint256)" }
+      atomically $ do
+        modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (7, candidate))
+        modifyTVar' cluster.counters $ \c -> c { checkCalls = 1000000 }
+      backgroundStep env cluster >>= (@?= True)
+      [(7, sent)] <- Map.toList <$> readTVarIO cluster.pendingSequences
+      sent.txs @?= opened
+      certificateCriterion sent.certificate @?= Just "TargetResult"
+      runReaderT (verifyMinimized vm noisy 4 sent.txs) env >>= either (assertFailure . T.unpack) (const $ pure ())
+      used <- (.minimizerCalls) <$> readTVarIO cluster.counters
+      assertBool "counts its calls" $ used > 10 && used <= cluster.conf.minimizerBudget
   , testCase "each call gets the points it is the first to reach" $ do
       s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env
@@ -789,17 +806,21 @@ breakTests = testGroup "breaks"
             (l, st) <- openRecords path "" >>= either assertFailure pure
             closeLog l
             pure $ fmap (\g -> (g.key, g.reports, sum g.hits, isJust g.minimized)) st.breaks
-          section c = c { stateDir = Just (dir </> "one"), statsInterval = 1, minimizerBudget = 1, minimizerShare = 1 }
+          section c = c { stateDir = Just (dir </> "one"), statsInterval = 1, minimizerBudget = 100, minimizerShare = 1 }
+          -- calls that pay for the minimizations
+          afford env = atomically $ do
+            modifyTVar' (collectorOf env).executed (+ 100000)
+            forM_ env.cluster $ \c -> modifyTVar' c.counters $ \n -> n { checkCalls = n.checkCalls + 100000 }
       testHub (dir </> "hub") id $ \port -> do
         writeFile (dir </> "token") (T.unpack token0)
         withBreaks (\c -> (section c) { hub = "ws://127.0.0.1:" <> T.pack (show port), tokenFile = Just (dir </> "token"), stateDir = Just (dir </> "two") }) $
           \(env, _, _) execute -> withClusterAgent env $ do
-            campaign execute
+            campaign execute >> afford env
             eventually "minimized" $ (== 4) . length . filter (".json" `isSuffixOf`) <$> listDirectory (dir </> "hub/breaks/minimized")
       withBreaks (\c -> (section c) { isolated = True }) $ \(env, _, _) execute -> do
         assertBool "no cluster" $ not (isJust env.cluster)
         withClusterAgent env $ do
-          campaign execute
+          campaign execute >> afford env
           eventually "minimized" $ (== 4) . length . filter (".json" `isSuffixOf`) <$> listDirectory (dir </> "one/breaks/minimized")
       [connected, alone] <- mapM groups files
       connected @?= alone
@@ -831,7 +852,7 @@ testHub dir change action = do
   port <- newEmptyMVar
   let options = change (defaultHubOptions dir token0)
         { port = 0, statusInterval = 0.2, logLine = const (pure ())
-        , conf = HubConf { reservationTimeout = 600, allowUnproven = True } }
+        , conf = HubConf { reservationTimeout = 600, allowUnproven = False } }
   Async.withAsync (runHub options (putMVar port)) $ \hub -> do
     p <- Async.race (Async.wait hub) (takeMVar port) >>= either (const $ assertFailure "the hub stopped") pure
     action p
