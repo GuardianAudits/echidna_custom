@@ -18,8 +18,10 @@
 -- target call does exactly the same after the full and after the shorter
 -- sequence. Same result kind (success, revert, or the exact failure), same
 -- return or revert data, same logs (address, topics, data, order; also those
--- of frames that reverted), and the same complete set of coverage points. This
--- is established by executing both and comparing bytes; nothing is inferred.
+-- of frames that reverted), if it succeeds the same self-destructed contracts,
+-- and the same complete set of coverage points. This is established by executing
+-- both and comparing bytes; nothing is inferred. Coverage points belong to one
+-- build and its settings: elsewhere the same call may have other ones.
 --
 -- It does /not/ say that the state is the same before or after the target, so
 -- calls made afterwards may behave differently. That includes property and
@@ -31,13 +33,17 @@
 -- transaction. "Echidna.Minimize.State" defines that and gives the reason for
 -- everything it leaves out.
 --
--- Both rest on the EVM interpreter being deterministic, which is checked by
--- replaying the full sequence twice, and on the outside world standing still.
--- So there is no certificate if the sequence runs an FFI command (replays stop
--- before running it) or if the RPC fork is not pinned to a block. Environment variables ('ReadEnv') are constant:
--- nothing in Echidna sets one in its own process. Artifacts ('GetCode') are
--- read from disk and assumed not to be rebuilt during the campaign. The
--- certificate names the kinds of queries that occurred.
+-- Both rest on the EVM interpreter being deterministic and on the outside world
+-- standing still. The full sequence is replayed twice, which finds some
+-- violations but proves neither. In particular, all replays take the answers of
+-- the RPC from the session's cache, so an RPC that answers differently the next
+-- time, or on another host, goes unnoticed: a host that receives a sequence has
+-- to replay it. There is no certificate if the sequence runs an FFI command
+-- (replays stop before running it) or if the RPC fork is not pinned to a block.
+-- Environment variables ('ReadEnv') are constant: nothing in Echidna sets one in
+-- its own process. Artifacts ('GetCode') are read from disk and assumed not to
+-- be rebuilt during the campaign. The certificate names the kinds of queries
+-- that occurred.
 module Echidna.Minimize
   ( Criterion(..)
   , MinimizeOutcome(..)
@@ -53,8 +59,10 @@ module Echidna.Minimize
     -- * For tests and measurements
   , SearchReport(..)
   , minimizeWithReport
+  , minimizeInterrupted
   , Mask
   , checkMinimized
+  , checkInterrupted
   , compareStates
   , compareOutcomes
   ) where
@@ -133,8 +141,8 @@ data Certificate = Certificate
     -- ^ seconds and blocks that pass before the target's own delay
   , fullSequenceHash, minimizedSequenceHash :: Text -- ^ of the JSON, delays included
   , initialStateHash :: Maybe Text
-    -- ^ as 'Echidna.Minimize.initialStateHash'; 'Nothing' if the RPC did not
-    -- answer in time for it
+    -- ^ as 'Echidna.Minimize.initialStateHash'; 'Nothing' if it depends on fork
+    -- values that are not known. Only 'StrictState' asks the RPC for them.
   , preStateHash, postStateHash :: Maybe Text
     -- ^ before and after the target. Only for 'StrictState': the states are
     -- not compared otherwise, and hashing them costs as much as many replays.
@@ -153,15 +161,20 @@ data Certificate = Certificate
 statementOf :: Criterion -> (Integer, Integer) -> (Integer, Integer) -> Text
 statementOf criterion (t, b) (t', b') = case criterion of
   TargetResult -> "Executed from the same initial state, the target call has the same result, return or revert data, \
-    \logs (including logs of reverted frames) and complete set of coverage points after the full and after the \
-    \minimized sequence. The state before and after it may differ as listed. Equal outcome of the target does not mean \
+    \logs (including logs of reverted frames), self-destructed contracts (compared if it succeeds) and complete set of \
+    \coverage points after the full and after the minimized sequence. The state before and after it may differ as listed. Equal outcome of the target does not mean \
     \equal behaviour of calls made afterwards, which includes property and optimization tests."
-    <> if (t, b) == (t', b') then "" else
+    <> (if (t, b) == (t', b') then "" else
       " Waiting time was removed as well: before the target, " <> showT t' <> " of " <> showT t <> " seconds and "
-        <> showT b' <> " of " <> showT b <> " blocks pass."
+        <> showT b' <> " of " <> showT b <> " blocks pass.")
+    <> limits
   StrictState -> "Executed from the same initial state, the full and the minimized sequence reach the same state before \
     \the target call, the target call has the same result, return or revert data, logs (including logs of reverted \
-    \frames) and complete set of coverage points, and the state after it is the same."
+    \frames), self-destructed contracts and complete set of coverage points, and the state after it is the same."
+    <> limits
+  where
+  limits = " The coverage points are those of this build and these settings. Equal replays do not prove that execution is \
+    \deterministic, and answers from outside (RPC) were taken from one cache: other answers elsewhere would not have shown."
 
 -- | Shorten the sequence before the target, preserving 'TargetResult'.
 minimizeSequence
@@ -254,12 +267,10 @@ initialStateHash vm = do
       base <- readBaseline env
       pure $ maybe (Left "the initial state is not concrete") (Right . hashBytes) (serialize (canonicalState base vm))
 
--- | How long to wait for fork values that a comparison of states needs, and
--- how long if only the hash of the initial state needs them. They are fetched
--- once per campaign.
-strictSeconds, initialSeconds :: Int
+-- | How long to wait for fork values that a comparison or the hash of a state
+-- needs. They are fetched once per campaign.
+strictSeconds :: Int
 strictSeconds = 120
-initialSeconds = 3
 
 showT :: Show a => a -> Text
 showT = T.pack . show
@@ -323,15 +334,22 @@ checkMinimized
   :: Mask -> Env -> Criterion
   -> Int -- ^ how often to replay the full sequence
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
-checkMinimized mask env0 criterion fullRuns vm txs ix short =
-  newIORef (0, 0) >>= \times -> checkTimed times mask env0 criterion fullRuns vm txs ix short
+checkMinimized = checkInterrupted (pure ())
+
+-- | Runs an action before every replay of the full sequence but the first, so
+-- that a test can change what the replays see.
+checkInterrupted
+  :: IO () -> Mask -> Env -> Criterion -> Int
+  -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
+checkInterrupted between mask env0 criterion fullRuns vm txs ix short =
+  newIORef (0, 0) >>= \times -> checkTimed times between mask env0 criterion fullRuns vm txs ix short
 
 -- | Also adds up the seconds spent on replays with their comparison, and on
 -- the rest: hashing and describing the states.
 checkTimed
-  :: IORef (Double, Double) -> Mask -> Env -> Criterion -> Int
+  :: IORef (Double, Double) -> IO () -> Mask -> Env -> Criterion -> Int
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
-checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
+checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
   started <- liftIO getMonotonicTime
   (full, target) <- ExceptT . pure $ splitTarget txs ix
   shortInit <- case splitLast short of
@@ -342,7 +360,9 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   ExceptT . pure $ pinned env0
   env <- liftIO $ privateEnv env0
   qs <- liftIO newQueries
-  runs <- liftIO $ mapM (const $ replayFresh env qs vm full target) [1 .. max 1 fullRuns]
+  runs <- liftIO . forM [1 .. max 1 fullRuns] $ \n -> do
+    when (n > 1) between
+    replayFresh env qs vm full target
   shortRun <- liftIO $ replayFresh env qs vm shortInit target
   seen <- liftIO $ readQueries qs
   let
@@ -382,9 +402,10 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   same "the result" resF resS (keysOf (results fullRun.outcome))
   same "the logs" logF logS [Key 0 Nothing CallLog 0]
   same "the coverage" covF covS [coverageKey]
-  -- With 'TargetResult', the verdict is in. What follows describes the states.
+  -- With 'TargetResult', the verdict is in. What follows describes the states,
+  -- with what is known about the fork by now: nothing is fetched for it.
   judged <- liftIO getMonotonicTime
-  initialKnown <- resolve (if strict then strictSeconds else initialSeconds) [vm]
+  initialKnown <- resolve (if strict then strictSeconds else 0) [vm]
   described <- liftIO $ readBaseline env
   let known = if strict then base else described
       canonical = canonicalState known
@@ -540,7 +561,14 @@ data SearchReport = SearchReport
 minimizeWithReport
   :: (MonadIO m, MonadThrow m, MonadReader Env m)
   => Criterion -> Int -> VM Concrete -> [Tx] -> Int -> m (MinimizeOutcome, Maybe SearchReport)
-minimizeWithReport criterion budget vm txs ix = do
+minimizeWithReport = minimizeInterrupted (pure ())
+
+-- | Runs an action between the two replays of the full sequence, so that a test
+-- can change what they see.
+minimizeInterrupted
+  :: (MonadIO m, MonadThrow m, MonadReader Env m)
+  => IO () -> Criterion -> Int -> VM Concrete -> [Tx] -> Int -> m (MinimizeOutcome, Maybe SearchReport)
+minimizeInterrupted between criterion budget vm txs ix = do
   env <- ask
   liftIO $ either ((, Nothing) . MinimizeFailed) id <$> guardedText "a replay failed" (run env)
   where
@@ -564,7 +592,7 @@ minimizeWithReport criterion budget vm txs ix = do
         outcome <- runTarget env qs (V.last line.states) target
         pure (line, outcome)
     (line, outcome) <- liftIO replayFull
-    (line', outcome') <- liftIO replayFull
+    (line', outcome') <- liftIO (between >> replayFull)
     replayed <- liftIO getMonotonicTime
     when (criterion == StrictState) . void . liftIO $
       resolveBaseline env strictSeconds [V.last line.states, outcome.after]
@@ -591,7 +619,7 @@ minimizeWithReport criterion budget vm txs ix = do
             , replaySeconds = replayed - started, searchSeconds = searched - replayed, checkSeconds, describeSeconds }
           firstProven _ [] = throwError "no sequence passed the final check, not even the full one"
           firstProven n ((_, (s, complete)) : rest) =
-            liftIO (checkTimed times noMask env0 criterion 1 vm txs ix s) >>= \case
+            liftIO (checkTimed times (pure ()) noMask env0 criterion 1 vm txs ix s) >>= \case
               Left why | null rest -> throwError $ "the final check rejected the full sequence: " <> why
                        | otherwise -> firstProven (n + fullReal + realCalls s) rest
               Right cert -> do
