@@ -4,6 +4,7 @@ import Control.Concurrent.STM (TChan)
 import Data.Aeson (FromJSON(..), withText)
 import Data.Aeson.Key (Key)
 import Data.IORef (IORef, atomicModifyIORef', readIORef, writeIORef)
+import Data.Map (Map)
 import Data.Primitive.PrimVar (PrimVar)
 import Data.Set (Set)
 import Data.Text (Text)
@@ -16,7 +17,7 @@ import GHC.Exts (RealWorld)
 import EVM.Dapp (DappInfo)
 import EVM.Fetch qualified as Fetch
 import EVM.Solidity (SourceCache)
-import EVM.Types (Addr, W256)
+import EVM.Types (Addr, Contract, W256)
 
 import Echidna.SourceAnalysis.Slither (SlitherInfo)
 import Echidna.SourceMapping (CodehashMap)
@@ -159,6 +160,11 @@ initialCorpusReplayComplete ref = do
     InitialCorpusReplayComplete -> True
     InitialCorpusReplayIncomplete _ -> False
 
+-- | Contracts of the fork, as hevm needs them, with the answer of the RPC they
+-- were made from. Decoding the code of one makes millions of objects, so every
+-- sequence that touches a contract has to share it.
+type ForkContracts = IORef (Map Addr (Fetch.RPCContract, Contract))
+
 data Env = Env
   { cfg :: EConfig
   , dapp :: DappInfo
@@ -199,6 +205,7 @@ data Env = Env
   , slitherInfo :: Maybe SlitherInfo
   , codehashMap :: CodehashMap
   , fetchSession :: Fetch.Session
+  , forkContracts :: ForkContracts
   , contractNameCache :: IORef ContractNameCache
   , chainId :: Maybe W256
   , world :: World

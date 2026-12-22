@@ -234,7 +234,7 @@ resolveBaseline env seconds vms = case env.cfg.rpcUrl of
         , looksEmpty c, not (Map.member a base.contracts), not (Set.member a base.codeless) ]
     if null missingSlots && null missingAccounts then pure True else
       fmap isJust . timeout (seconds * 1_000_000) $ do
-        pooledForConcurrentlyN_ 8 missingAccounts $ \a -> safeFetchContractFrom session block urls a
+        pooledForConcurrentlyN_ 8 missingAccounts $ \a -> safeFetchContractFrom env.forkContracts session block urls a
         pooledForConcurrentlyN_ 8 missingSlots $ \(a, s) -> safeFetchSlotFrom session block urls a s
   where
   forkContracts :: ForkState -> Map (Expr EAddr) Contract

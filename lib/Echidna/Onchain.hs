@@ -21,6 +21,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.UTF8 qualified as UTF8
 import Data.Char (ord)
 import Data.List (elemIndex)
+import Data.IORef (atomicModifyIORef', readIORef)
 import Data.Map qualified as Map
 import Data.Maybe (isJust, fromJust, fromMaybe)
 import Data.Sequence (Seq)
@@ -56,7 +57,7 @@ import Echidna.Onchain.Types (SourceData(..))
 import Echidna.Output.Source (saveCoverages)
 import Echidna.SymExec.Symbolic (forceBuf)
 import Echidna.Types.Campaign (CampaignConf(..))
-import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Config (Env(..), EConfig(..), ForkContracts)
 
 saveRpcCache :: Env -> IO ()
 saveRpcCache env = do
@@ -93,14 +94,23 @@ etherscanApiKey = do
   val <- lookupEnv "ETHERSCAN_API_KEY"
   pure (Text.pack <$> val)
 
-safeFetchContractFrom :: EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> IO (EVM.Fetch.FetchResult Contract)
-safeFetchContractFrom session rpcBlock rpcUrls addr =
+safeFetchContractFrom :: ForkContracts -> EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> IO (EVM.Fetch.FetchResult Contract)
+safeFetchContractFrom built session rpcBlock rpcUrls addr =
   fetchWithFallbacks rpcUrls $ \rpcUrl -> do
     res <- EVM.Fetch.fetchContractWithSession defaultConfig session rpcBlock rpcUrl addr
-    pure $ case res of
-      EVM.Fetch.FetchSuccess c status -> EVM.Fetch.FetchSuccess (EVM.Fetch.makeContractFromRPC c) status
-      EVM.Fetch.FetchFailure status -> EVM.Fetch.FetchFailure status
-      EVM.Fetch.FetchError e -> EVM.Fetch.FetchError e
+    case res of
+      EVM.Fetch.FetchSuccess c status -> (`EVM.Fetch.FetchSuccess` status) <$> share c
+      EVM.Fetch.FetchFailure status -> pure $ EVM.Fetch.FetchFailure status
+      EVM.Fetch.FetchError e -> pure $ EVM.Fetch.FetchError e
+  where
+  share c = do
+    known <- Map.lookup addr <$> readIORef built
+    case known of
+      Just (c', contract) | c'.code == c.code, c'.nonce == c.nonce, c'.balance == c.balance -> pure contract
+      _ -> do
+        let contract = EVM.Fetch.makeContractFromRPC c
+        atomicModifyIORef' built $ \m -> (Map.insert addr (c, contract) m, ())
+        pure contract
 
 safeFetchSlotFrom :: EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> W256 -> IO (EVM.Fetch.FetchResult W256)
 safeFetchSlotFrom session rpcBlock rpcUrls addr slot =

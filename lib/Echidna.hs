@@ -156,13 +156,14 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coverageSlots <- V.generateM (getNWorkers cfg.campaignConf + 1) newCovSlot
   let deploymentSlot = V.last coverageSlots
   testRefs <- traverse newIORef tests
+  forkContracts <- newIORef mempty
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
   contractNameCache <- newIORef mempty
   useColor <- hNowSupportsANSI stdout
   -- TODO put in real path
   let dapp = dappInfo "/" buildOutput
       sourceCache = buildOutput.sources
-  pure $ Env { cfg, dapp, sourceCache, codehashMap, fetchSession, contractNameCache
+  pure $ Env { cfg, dapp, sourceCache, codehashMap, fetchSession, forkContracts, contractNameCache
              , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, initialCorpusReplayRef, testRefs, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot

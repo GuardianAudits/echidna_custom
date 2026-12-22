@@ -140,7 +140,8 @@ execTxWith executeTx tx = do
             fromEVM (continuation emptyAccount)
           urls -> do
             session <- asks (.fetchSession)
-            ret <- liftIO $ safeFetchContractFrom session rpcBlock urls addr
+            built <- asks (.forkContracts)
+            ret <- liftIO $ safeFetchContractFrom built session rpcBlock urls addr
             case ret of
               EVM.Fetch.FetchSuccess contract _ -> do
                 fromEVM (continuation contract)

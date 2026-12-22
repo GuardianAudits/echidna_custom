@@ -4,12 +4,12 @@
 module Tests.Minimize (minimizeTests) where
 
 import Control.Concurrent.MVar (modifyMVar_)
-import Control.Exception (SomeException, bracket, try)
+import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Reader (ReaderT, runReaderT)
 import Data.Aeson (decode, encode)
 import Data.Bits (setBit, (.&.))
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (mkWeakIORef, newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
@@ -22,6 +22,8 @@ import Data.Primitive.PrimArray (primArrayFromList, primArrayToList)
 import Network.Socket qualified as Socket
 import System.Directory (doesFileExist, removePathForcibly)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Mem (performMajorGC)
+import System.Mem.Weak (deRefWeak)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
@@ -42,12 +44,14 @@ import Common (loadSolTests, solcV, testConfig, withSolcVersion)
 import Echidna ()
 import Echidna.Exec (execTx)
 import Echidna.Minimize
-import Echidna.Minimize.Replay (Outcome(..), TouchedPoints(..), coveragePointSet, newQueries, privateEnv, runTarget)
+import Echidna.Minimize.Replay (Outcome(..), TouchedPoints(..), compactVM, coveragePointSet, newQueries, privateEnv, runTarget)
 import Echidna.Minimize.State
+import Echidna.Onchain (safeFetchContractFrom)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types (emptyAccount)
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage (coverageStatsExact)
+import Echidna.Types.Coverage.Atomic (ptrEq)
 import Echidna.Types.Coverage.PointId
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
@@ -165,7 +169,7 @@ destroyed = do
 
 minimizeTests :: TestTree
 minimizeTests = testGroup "Sequence minimizer"
-  [ removalTests, rejectionTests, outcomeTests, stateTests, mutationTests, forkTests, refusalTests, propertyTests ]
+  [ removalTests, rejectionTests, outcomeTests, stateTests, mutationTests, forkTests, memoryTests, refusalTests, propertyTests ]
 
 junk :: [Tx]
 junk =
@@ -668,9 +672,39 @@ remoteLoaded env = do
     Just (Just c) -> pure c
     _ -> assertFailure "not cached"
 
+memoryTests :: TestTree
+memoryTests = testGroup "memory"
+  [ test "a compacted state does not keep the memory of the call before it" $ do
+      marker <- newIORef []
+      weak <- mkWeakIORef marker (pure ())
+      -- alive as long as anything still refers to the stack of the old state
+      kept <- newIORef $! (vm0 { state = vm0.state { stack = unsafePerformIO (readIORef marker) } } :: VM Concrete)
+      let alive = performMajorGC >> isJust <$> deRefWeak weak
+      alive >>= assertBool "the old state keeps its stack"
+      old <- readIORef kept
+      writeIORef kept $! compactVM old
+      alive >>= assertBool "the compacted one does not" . not
+      vm <- readIORef kept
+      assertEqual "still the same state" vm0.env.chainId vm.env.chainId
+  ]
+
 forkTests :: TestTree
 forkTests = testGroup "RPC fork"
-  [ test "loaded or not makes no difference, zero does" $ do
+  [ test "a contract is decoded once, and again when the fork says something else" $ do
+      env <- forkEnv
+      let fetched = safeFetchContractFrom env.forkContracts env.fetchSession (Fetch.BlockNumber 1) ["http://127.0.0.1:9"] remoteAddr >>= \case
+            Fetch.FetchSuccess c _ -> evaluate c
+            _ -> assertFailure "not fetched"
+      first <- fetched
+      second <- fetched
+      assertBool "shared" (ptrEq first second)
+      modifyMVar_ env.fetchSession.sharedCache $ \c -> pure c
+        { Fetch.contractCache = (\r -> r { Fetch.balance = 6 }) <$> c.contractCache }
+      changed <- fetched
+      assertEqual "the new balance" (Lit 6) changed.balance
+      assertEqual "the old one" (Lit 5) first.balance
+      assertEqual "the same code" first.code changed.code
+  , test "loaded or not makes no difference, zero does" $ do
       env <- forkEnv
       base <- readBaseline env
       cached <- remoteLoaded env
