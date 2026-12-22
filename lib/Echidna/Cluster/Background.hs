@@ -94,6 +94,8 @@ attribute env cluster finding = do
   missing <- Set.fromList <$> missingPoints env cluster.knownPoints
   found <- runReaderT (findingCalls cluster.initialVm finding.txs missing) env
   markKnown env cluster.knownPoints (Set.fromList (concatMap snd found))
+  when (finding.rechecks && null found) $ atomically $
+    modifyTVar' cluster.counters $ \c -> c { recheckedEmpty = c.recheckedEmpty + 1 }
   forM_ found $ \(index, points) -> atomically $ do
     let !attributed = AttributedPoints
           { at = finding.foundAt, imported = fst <$> finding.foreignPrefix

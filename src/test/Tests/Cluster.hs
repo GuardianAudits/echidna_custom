@@ -14,6 +14,7 @@ import Control.Monad.Reader (MonadIO(..), ReaderT, runReaderT)
 import Control.Monad.State.Strict (StateT, evalStateT, gets)
 import Data.Aeson (FromJSON, ToJSON, Value(..), eitherDecode, encode, object, (.:), (.=))
 import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as LBSC
@@ -45,8 +46,9 @@ import Echidna.ABI (GenDict)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Cluster.Background (backgroundStep)
 import Echidna.Cluster.BreakKey
-import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary)
+import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary, handlerOf)
 import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent)
+import Echidna.Cluster.History
 import Echidna.Cluster.Hooks (isOwnCall)
 import Echidna.Cluster.Hub.Files (openRecords)
 import Echidna.Cluster.Hub.Log
@@ -58,6 +60,7 @@ import Echidna.Cluster.PointsLog (withPointsLog)
 import Echidna.Cluster.Pool
 import Echidna.Cluster.Protocol
 import Echidna.Cluster.Queue
+import Echidna.Cluster.Replay
 import Echidna.Cluster.Setup (buildReference, checkCluster)
 import Echidna.Cluster.Transport
 import Echidna.Cluster.Worker (clusterStep, withinShare)
@@ -68,7 +71,7 @@ import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Cluster qualified as C
-import Echidna.Types.Cluster (BreakHits(..), Candidate(..), ClusterConf(..), ClusterEnv(..), Counters(..), Finding(..), HubStatus(..), ImportedSequence(..), MismatchReport(..), SequenceOrigin(..))
+import Echidna.Types.Cluster (BreakHits(..), BreakReport(..), Candidate(..), ClusterConf(..), ClusterEnv(..), Counters(..), Finding(..), HubStatus(..), ImportedSequence(..), MismatchReport(..), SequenceOrigin(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Coverage.PointId
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
@@ -825,6 +828,66 @@ breakTests = testGroup "breaks"
       after <- state
       Map.keys after.breaks @?= Map.keys before.breaks
       ([ sum g.hits | g <- Map.elems before.breaks ], [ sum g.hits | g <- Map.elems after.breaks ]) @?= ([1, 1], [2, 2])
+  , testCase "a replay tells whether the check is still reached" $ withBreaks id $ \(env, _, _) _ -> do
+      let replay tx reason = replayBreak env (collectorOf env) BreakReport
+            { breakId = "1", handler = handlerOf tx, reason, outcome = "", logs = [], txs = [call "check" 9, tx], foundAt = 0 }
+          verdict = either (error . T.unpack) (\r -> (r.failure >>= (.reason), r.outcome, r.reachedCheck))
+      (\(failing, _, _) -> failing) . verdict <$> replay (call "check" 1) (Just "INV-02: fees") >>= (@?= Just "INV-02: fees")
+      verdict <$> replay (call "never" 1) (Just "INV-08: never") >>= (@?= (Nothing, "no revert", Just True))
+      verdict <$> replay (call "never" 1) (Just "INV-07: always") >>= (@?= (Nothing, "no revert", Just False))
+      verdict <$> replay (call "never" 1) (Just "Invalid: 3!=4, reason: INV-08: never") >>= (@?= (Nothing, "no revert", Just True))
+      verdict <$> replay (call "never" 1) Nothing >>= (@?= (Nothing, "no revert", Nothing))
+      verdict <$> replay (call "never" 1) (Just "a text that is nowhere") >>= (@?= (Nothing, "no revert", Nothing))
+      gone <- replay (call "never" 1) { dst = 0xdead } (Just "INV-08: never")
+      gone @?= Left "a contract that it calls is not deployed any more"
+  , testCase "the lines of a check" $ do
+      let source = BSC.unlines
+            [ "string constant A_01 = \"A-01: first\";"       -- 1
+            , "// A_01 is explained here"
+            , "fl.t(ok, A_01);"                                 -- 3
+            , "if (big)"
+            , "  fl.eq("                                        -- 5
+            , "    a, // the one side"
+            , "    b,"
+            , "    string(abi.encodePacked(TAG, \"both sides are equal\"))"
+            , "  );"                                            -- 9
+            , "fl.t(x, string(abi.encodePacked(\"value is \", s)));" ]
+          at = fmap (map snd) . checkLines [("a.sol", source)]
+      at "A-01: first" @?= Just [3]
+      at "Invalid: 5!=6, reason: X | both sides are equal" @?= Just [5 .. 9]
+      at "value is 12" @?= Nothing    -- too short to be sure
+      at "something else entirely" @?= Nothing
+  , testCase "what becomes of breaks on another build" $ do
+      let stored name reason = StoredBreak
+            { break' = BreakReport { breakId = name, handler = "h()", reason = Just reason, outcome = "", logs = [], txs = [call0 "h"], foundAt = 0 }
+            , shard = "a", run = "r" }
+          old = [ LogHub "g1", LogReference build0, LogBreak (stored "1" "A-01: a"), LogBreak (stored "2" "A-01: a")
+                , LogBreak (stored "3" "B-01: b"), LogBreak (stored "4" "C-01: c") , LogBreak (stored "5" "D-01: d") ]
+          replayed failure = Right BreakReplay { failure, outcome = "no revert", reachedCheck = Just True }
+          failing reason = replayed (Just C.FailedCall { reason = Just reason, outcome = "x", logs = [] })
+          carried = carryOver "g2" build0 { buildHash = "0xc" } "c0ffee" 5
+            (Map.fromList [("1", replayed Nothing), ("2", failing "A-01: a"), ("3", failing "B-02: other"), ("4", replayed Nothing)]) old
+          after = foldl (flip applyRecord) (emptyHub "g2") carried.records
+          number reason = groupId (breakKey "h()" (Just reason) "")
+          states entries = Map.fromList [ (e.group, (e.state, e.linked)) | e@StateSet {} <- entries ]
+      Map.size after.breaks @?= 5
+      states carried.entries @?= Map.fromList
+        [ (number "A-01: a", (Open, Nothing))    -- one of its breaks is enough
+        , (number "B-01: b", (Changed, Just (number "B-02: other")))
+        , (number "B-02: other", (Open, Just (number "B-01: b")))
+        , (number "C-01: c", (NotReproduced, Nothing))
+        , (number "D-01: d", (Open, Nothing)) ]  -- not checked
+      -- the groups as --cluster-status gets them
+      let shown hits entries = case annotate entries (object ["breaks" .= [object ["group" .= number r, "reports" .= (1 :: Int), "hits" .= (h :: Int)] | (r, h) <- hits]]) of
+            Object o | Just (Array gs) <- KeyMap.lookup "breaks" o ->
+              [ (field' "group" g, field' "state" g, field' "failed_again" g) | g <- foldr (:) [] gs ]
+            _ -> []
+          field' name = \case Object g -> KeyMap.lookup name g; _ -> Nothing
+          note = Note { group = number "D-01: d", note = "seen", by = "me", at = 6 }
+          line r state again = (Just (String (number r)), Just (String state), Just (Bool again))
+      shown [("C-01: c", 1), ("D-01: d", 1)] (carried.entries <> [note]) @?= [line "D-01: d" "open" False, line "C-01: c" "not reproduced" False]
+      -- a group that was gone and fails again is open, and the first one
+      shown [("D-01: d", 1), ("C-01: c", 2)] carried.entries @?= [line "C-01: c" "open" True, line "D-01: d" "open" False]
   , testCase "a shard without a cluster section collects nothing" $ do
       (env, _, _) <- prepareFile "cluster/breaks.sol" testConfig { solConf = (testConfig.solConf) { testMode = "assertion", disableSlither = True } }
       assertBool "no collector" $ not (isJust env.breakCollector)

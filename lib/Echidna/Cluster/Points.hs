@@ -5,6 +5,7 @@ module Echidna.Cluster.Points
   , missingPoints
   , markKnown
   , callCoverage
+  , isolatedCall
   ) where
 
 import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
@@ -23,7 +24,7 @@ import Data.Set qualified as Set
 
 import EVM.Types (VM, VMType(Concrete))
 
-import Echidna.Exec (clearTxBookkeeping, execTxWithCov, resetTxTransientState)
+import Echidna.Exec (clearTxBookkeeping, execTxWithCovObserving, resetTxTransientState)
 import Echidna.Types.Cluster (Bitmap, KnownPoints(..))
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Coverage (CovEntry(..), CoverageMap, edgeWords, newCovSlot)
@@ -116,6 +117,19 @@ callCoverage
   :: (MonadIO m, MonadThrow m, MonadReader Env m)
   => VM Concrete -> Tx -> m (Set CoveragePointId, VM Concrete)
 callCoverage vm tx = do
+  (env, vm') <- isolatedCall (const (pure ())) vm tx
+  points <- liftIO $ do
+    entries <- (++) <$> (Map.elems <$> readIORef env.coverageRefInit) <*> (Map.elems <$> readIORef env.coverageRefRuntime)
+    sets <- forM entries (entryPoints Nothing)
+    pure $! Set.fromList (concat sets)
+  pure (points, vm')
+
+-- | Execute one call, shown like in 'execTxWithCovObserving', and return an
+-- environment that has the coverage of this call only.
+isolatedCall
+  :: (MonadIO m, MonadThrow m, MonadReader Env m)
+  => (VM Concrete -> IO ()) -> VM Concrete -> Tx -> m (Env, VM Concrete)
+isolatedCall observe vm tx = do
   env <- ask
   slot <- liftIO $ newCovSlot 0
   coverageRefInit <- liftIO $ newIORef mempty
@@ -123,9 +137,5 @@ callCoverage vm tx = do
   coveragePoints <- liftIO $ newPrimVar 0
   coverageEdgePoints <- liftIO $ newPrimVar 0
   let emptyEnv = env { coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, hitCountBudget = 0 }
-  (_, vm') <- runReaderT (runStateT (execTxWithCov slot tx) (resetTxTransientState vm)) emptyEnv
-  points <- liftIO $ do
-    entries <- (++) <$> (Map.elems <$> readIORef coverageRefInit) <*> (Map.elems <$> readIORef coverageRefRuntime)
-    sets <- forM entries (entryPoints Nothing)
-    pure $! Set.fromList (concat sets)
-  pure (points, clearTxBookkeeping vm')
+  (_, vm') <- runReaderT (runStateT (execTxWithCovObserving observe slot tx) (resetTxTransientState vm)) emptyEnv
+  pure (emptyEnv, clearTxBookkeeping vm')
