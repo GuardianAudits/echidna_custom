@@ -7,7 +7,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async qualified as Async
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (forM, forM_, replicateM, unless, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom, RandT, StdGen, evalRandT, mkStdGen)
 import Control.Monad.Reader (MonadIO(..), ReaderT, runReaderT)
@@ -17,7 +17,9 @@ import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as LBSC
+import Data.Either (isLeft, lefts, rights)
 import Data.Foldable (toList)
+import Data.Functor.Identity (runIdentity)
 import Data.IORef
 import Data.List (isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
@@ -169,6 +171,16 @@ poolTests = testGroup "import pool"
       let pool = recordOutcome 3 2 True (admit 10 2 "h" [] one)
           picks = [ fst <$> choose (fromIntegral i / 300) pool | i <- [0 .. 299 :: Int] ]
       length (filter (== Just 2) picks) @?= 200
+  , testProperty "mixing keeps both sequences whole and in order" $ \seed (n :: Int) (m :: Int) ->
+      let imported = Left <$> [1 .. abs n `mod` 9]; own = Right <$> [1 .. abs m `mod` 99]
+          (mixed, after) = runIdentity $ evalRandT (mixInto imported own) (mkStdGen seed)
+      in (lefts mixed, rights mixed, lefts (drop after mixed), null imported || isLeft (mixed !! (after - 1)))
+           === ([1 .. abs n `mod` 9], [1 .. abs m `mod` 99], [], True)
+  , testCase "mixing reaches every order-preserving way equally often" $ do
+      let mixes = runIdentity $ evalRandT (replicateM 6000 (fst <$> mixInto "ab" "xy")) (mkStdGen 1)
+          counts = Map.fromListWith (+) [ (x, 1 :: Int) | x <- mixes ]
+      Map.keys counts @?= ["abxy", "axby", "axyb", "xaby", "xayb", "xyab"]
+      assertBool (show counts) $ all (\c -> c > 850 && c < 1150) counts
   , testCase "a full pool drops the most used import without success" $ do
       let pool = markUsed 2 $ recordOutcome 3 1 True $ admit 2 2 "h" [] one
           pool' = admit 2 3 "h" [] pool
@@ -592,6 +604,27 @@ shardTests = testGroup "shard"
       worker s $ forM_ [1 .. 3 :: Int] $ const stepOnce
       pool <- readTVarIO cluster.pool
       (Map.size pool.entries, pool.expired) @?= (0, 1)
+  , testCase "an import is mixed whole into a sequence of the corpus" $ do
+      cfg <- shardConfig "b" 1
+      let cfg' = cfg { clusterConf = (\c -> c { poolProbability = 1, mixProbability = 1 }) <$> cfg.clusterConf }
+      s@(env, vm, _) <- prepare cfg'
+      let cluster = clusterOf env
+          own = [ call "addNoiseB" (7000 + i) | i <- [1 .. 20] ]
+          imported = [call "deposit" 7101, call "deposit" 7102]
+      writeIORef env.corpusRef (Set.singleton (1, own))
+      atomically $ modifyTVar' cluster.pool (admit 10 1 "h" imported)
+      worker s $ clusterStep cluster (pure ()) vm (error "must not generate")
+      -- the first run finds something, which shows what was executed
+      found <- toList <$> readTVarIO cluster.findings
+      case found of
+        [f] | Just (1, after) <- f.foreignPrefix -> do
+          let start = take after f.txs
+          filter (`elem` imported) start @?= imported
+          drop (after - 1) start @?= drop 1 imported
+          let ownCalls = filter (`notElem` imported) start
+          assertBool "own calls come first and in between" $ not (null ownCalls)
+          ownCalls @?= take (length ownCalls) own
+        _ -> assertFailure "expected one find with the import in it"
   , testCase "imports and minimizations stay within their share of the calls" $ do
       cfg <- shardConfig "b" 1
       s@(env, vm, _) <- prepare cfg { clusterConf = (\c -> c { minimizerBudget = 200 }) <$> cfg.clusterConf }

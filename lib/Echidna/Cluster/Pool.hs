@@ -1,7 +1,7 @@
 {-# LANGUAGE DeriveAnyClass #-}
 
--- | The import pool: verified sequences from other shards that serve as the
--- start of generated sequences. An import is on trial until one of this
+-- | The import pool: verified sequences from other shards that generated
+-- sequences start with, or have mixed into an own sequence. An import is on trial until one of this
 -- shard's own handlers finds something new after it.
 module Echidna.Cluster.Pool
   ( ImportId
@@ -13,9 +13,12 @@ module Echidna.Cluster.Pool
   , markUsed
   , recordOutcome
   , poolCount
+  , mixInto
   ) where
 
+import Control.Monad.Random.Strict (MonadRandom, getRandomR)
 import Data.Aeson (FromJSON, ToJSON)
+import Data.Bifunctor (first)
 import Data.List (minimumBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -32,7 +35,7 @@ data PoolEntry = PoolEntry
   { txs :: ![Tx]
   , handler :: !Text
   , uses :: !Int
-    -- ^ Times a generated sequence started with it
+    -- ^ Times a generated sequence contained it
   , successes :: !Int
     -- ^ Times an own handler found something new after it
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
@@ -82,7 +85,7 @@ markUsed :: ImportId -> ImportPool -> ImportPool
 markUsed ident pool =
   pool { entries = Map.adjust (\e -> e { uses = e.uses + 1 }) ident pool.entries }
 
--- | Account for a finished sequence that started with the import. It is
+-- | Account for a finished sequence that contained the import. It is
 -- dropped once it was used @trialUses@ times without a single success.
 recordOutcome :: Int -> ImportId -> Bool -> ImportPool -> ImportPool
 recordOutcome trialUses ident paidOff pool = case Map.lookup ident pool.entries of
@@ -93,3 +96,18 @@ recordOutcome trialUses ident paidOff pool = case Map.lookup ident pool.entries 
     | e.successes == 0 && e.uses >= trialUses ->
         pool { entries = Map.delete ident pool.entries, expired = pool.expired + 1 }
     | otherwise -> pool
+
+-- | Spread a whole import over an own sequence, every order-preserving way being
+-- equally likely. Neither loses a call or changes its order: a deposit stays
+-- before the borrow that needs it. Also returns the position after the last
+-- call of the import.
+mixInto :: MonadRandom m => [a] -> [a] -> m ([a], Int)
+mixInto imported own = go 0 (length imported) (length own) imported own
+  where
+  go n _ _ [] ys = pure (ys, n)
+  go n a _ xs [] = pure (xs, n + a)
+  go n a b (x:xs) (y:ys) = do
+    r <- getRandomR (1, a + b)
+    if r <= a
+      then first (x :) <$> go (n + 1) (a - 1) b xs (y:ys)
+      else first (y :) <$> go (n + 1) a (b - 1) (x:xs) ys

@@ -185,8 +185,11 @@ cluster: null
 #   minimizerBudget: 2000
 #   # largest share of all calls spent on replaying imports
 #   importShare: 0.1
-#   # how often a generated sequence starts with an import
+#   # how often a generated sequence contains an import
 #   poolProbability: 0.5
+#   # how often such an import is mixed into a sequence of the corpus, whole and
+#   # in order, instead of being the start
+#   mixProbability: 0.5
 #   # uses without a gain for an own handler after which an import is dropped
 #   trialUses: 50
 #   # imports kept at the same time

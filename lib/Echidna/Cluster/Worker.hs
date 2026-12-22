@@ -10,7 +10,7 @@ module Echidna.Cluster.Worker
 import Control.Concurrent.STM
 import Control.Monad (replicateM, void)
 import Control.Monad.Catch (MonadThrow)
-import Control.Monad.Random.Strict (MonadRandom, getRandom)
+import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR)
 import Control.Monad.Reader (MonadIO, MonadReader, ask, asks, liftIO)
 import Control.Monad.State.Strict (MonadState)
 import Data.IORef (newIORef, readIORef)
@@ -24,8 +24,9 @@ import EVM.Types qualified as EVM (Env(..))
 
 import Echidna.Cluster.Breaks (handlerOf)
 import Echidna.Cluster.Points (callCoverage, markKnown)
-import Echidna.Cluster.Pool (PoolEntry(..), admit, choose, markUsed, poolCount)
+import Echidna.Cluster.Pool (PoolEntry(..), admit, choose, markUsed, mixInto, poolCount)
 import Echidna.Execution (callseqFrom)
+import Echidna.Mutator.Corpus (selectFromCorpus)
 import Echidna.Transaction (genTx)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..))
 import Echidna.Types.Cluster
@@ -47,16 +48,30 @@ clusterStep cluster publishState vm generate =
     Nothing -> fuzz
   where
   fuzz = do
-    start <- choosePrefix
-    case start of
+    chosen <- chooseImport
+    case chosen of
       Nothing -> generate >>= void . callseqFrom Generated publishState vm
-      Just (ident, prefix) -> do
+      Just (ident, imported) -> do
         env <- ask
-        let missing = env.cfg.campaignConf.seqLen - length prefix
-        rest <- replicateM missing (genTx env.world vm.env.contracts)
-        void $ callseqFrom (FromPool ident (length prefix)) publishState vm (prefix ++ rest)
+        let seqLen = env.cfg.campaignConf.seqLen
+        own <- ownPiece (seqLen - length imported)
+        (start, afterImport) <- mixInto imported own
+        rest <- replicateM (seqLen - length start) (genTx env.world vm.env.contracts)
+        void $ callseqFrom (FromPool ident afterImport) publishState vm (start ++ rest)
 
-  choosePrefix = do
+  -- What to mix an import into: nothing, so that the sequence starts with the
+  -- import, or the first calls of a sequence of the corpus. The import itself is
+  -- never cut. The standard mutators would always lose its last call, the one it
+  -- was minimized for.
+  ownPiece room = do
+    corpus <- asks (.corpusRef) >>= liftIO . readIORef
+    mix <- (< cluster.conf.mixProbability) <$> getRandom
+    if not mix || null corpus then pure [] else do
+      txs <- selectFromCorpus corpus
+      n <- getRandomR (1, max 1 (length txs))
+      pure $ take (min room n) txs
+
+  chooseImport = do
     unused <- liftIO $ (== 0) . poolCount <$> readTVarIO cluster.pool
     if unused then pure Nothing else do
       useImport <- (< cluster.conf.poolProbability) <$> getRandom

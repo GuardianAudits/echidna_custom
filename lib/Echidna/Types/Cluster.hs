@@ -62,7 +62,10 @@ data ClusterConf = ClusterConf
   , importShare :: !Double
     -- ^ Largest share of all calls spent on replaying imports
   , poolProbability :: !Double
-    -- ^ How often a generated sequence starts with an import
+    -- ^ How often a generated sequence contains an import
+  , mixProbability :: !Double
+    -- ^ How often such an import is mixed into a sequence of the corpus,
+    -- instead of being the start
   , trialUses :: !Int
     -- ^ Uses without a success after which an import is dropped
   , poolSize :: !Int
@@ -101,6 +104,7 @@ parseClusterConf = withObject "cluster" $ \o -> do
       <*> o .:? "minimizerBudget" .!= 2000
       <*> o .:? "importShare" .!= 0.1
       <*> o .:? "poolProbability" .!= 0.5
+      <*> o .:? "mixProbability" .!= 0.5
       <*> o .:? "trialUses" .!= 50
       <*> o .:? "poolSize" .!= 500
       <*> o .:? "candidateQueueSize" .!= 1000
@@ -112,6 +116,7 @@ parseClusterConf = withObject "cluster" $ \o -> do
     inUnit "minimizerShare" conf.minimizerShare
     inUnit "importShare" conf.importShare
     inUnit "poolProbability" conf.poolProbability
+    inUnit "mixProbability" conf.mixProbability
     positive "minimizerBudget" conf.minimizerBudget
     positive "trialUses" conf.trialUses
     positive "poolSize" conf.poolSize
@@ -128,7 +133,7 @@ parseClusterConf = withObject "cluster" $ \o -> do
 clusterKeys :: [Text]
 clusterKeys =
   [ "isolated", "hub", "shard", "tokenFile", "caFile", "stateDir", "allowInsecure", "allowUnproven"
-  , "warmup", "minimizerShare", "minimizerBudget", "importShare", "poolProbability"
+  , "warmup", "minimizerShare", "minimizerBudget", "importShare", "poolProbability", "mixProbability"
   , "trialUses", "poolSize", "candidateQueueSize", "importQueueSize", "maxReservations"
   , "statsInterval" ]
 
@@ -243,7 +248,8 @@ data MismatchReport = MismatchReport
 data SequenceOrigin
   = Generated
   | FromPool !ImportId !Int
-    -- ^ Generated, starting with this import of the given length
+    -- ^ Generated, with this import in it; the calls after the import start at
+    -- the given position
   | StartupCorpus
   | FromHub !(IORef (Maybe (VM Concrete)))
     -- ^ First replay of an import; receives the state before the last call
