@@ -97,6 +97,12 @@ contract MinimizeTarget {
     function blockNumber() public view returns (uint256) { return block.number; }
     function blockTime() public view returns (uint256) { return block.timestamp; }
     function valueAndTime() public view returns (uint256, uint256) { return (a, block.timestamp); }
+    // c is 1 if called too early
+    function settle(uint256 delay) public { c = block.timestamp < start + delay ? 1 : 0; }
+    function finish(uint256 delay) public {
+        uint256 passed = block.timestamp - start;
+        if (a == 7 && c == 0 && passed >= delay && (passed / 100) % 2 == 0) emit Reached(1, 1);
+    }
     function creates() public { emit Reached(uint160(address(new Child(1))), 0); }
     function balance() public view returns (uint256) { return address(this).balance; }
     function readTemporary() public returns (uint256 x) { assembly { x := tload(0) } }
