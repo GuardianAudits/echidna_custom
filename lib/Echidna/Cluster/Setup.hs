@@ -19,6 +19,7 @@ import Control.Monad.Reader (runReaderT)
 import Data.ByteString qualified as BS
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -105,6 +106,10 @@ checkCluster cfg conf = do
     if not cfg.campaignConf.coverageEnabled
       then Left "a cluster shares coverage, so coverage must be on"
       else Right ()
+    -- without a block every host would read the values of another moment
+    if isJust cfg.rpcUrl && isNothing cfg.rpcBlock
+      then Left "a cluster on a fork needs a fixed block, set rpcBlock"
+      else Right ()
     if not minimizerProven && not conf.allowUnproven
       then Left $ "this build has only a placeholder for the sequence minimizer, which proves nothing. "
         <> "Set cluster.allowUnproven: true to share unproven sequences anyway"
@@ -147,6 +152,7 @@ buildReference env vm = do
     , buildHash = T.pack . show . keccak' . encodeUtf8 . T.pack $ show
         [ (hash, show kind, Map.toList c.immutableReferences)
         | (hash, (kind, c)) <- Map.toList env.dapp.solcByHash ]
+    , chainId = T.pack . show <$> env.chainId
     , forkBlock = env.cfg.rpcBlock
     , echidnaVersion = T.pack (showVersion version)
     , coverageEdges = env.cfg.campaignConf.coverageEdges

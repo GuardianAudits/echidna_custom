@@ -15,7 +15,6 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
-import Control.Exception (catch, SomeException)
 import Control.Monad (when, forM_)
 import Data.Bits (xor)
 import Data.ByteString qualified as BS
@@ -43,6 +42,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.X509 (getSystemCertificateStore)
 import Text.Read (readMaybe)
+import UnliftIO.Exception (catchAny)
 
 import EVM (bytecode)
 import EVM.Effects (defaultConfig)
@@ -131,9 +131,9 @@ fetchWithFallbacks urls action = go 1_000_000
 
     tryUrls [] errors _failedCount = pure $ Left errors
     tryUrls (rpcUrl:rest) errors failedCount = do
-      result <- catch
-        (action rpcUrl)
-        (\(e :: SomeException) -> pure $ EVM.Fetch.FetchError (Text.pack $ show e))
+      -- only what the fetch itself throws: a timeout or a kill from outside says
+      -- nothing about this endpoint, and has to end the whole fetch
+      result <- action rpcUrl `catchAny` \e -> pure $ EVM.Fetch.FetchError (Text.pack $ show e)
       case result of
         EVM.Fetch.FetchError reason -> do
           cooldown <- coolRpcUrl rpcUrl reason
@@ -305,8 +305,7 @@ buildSolcContract runtimeCode sd = do
 -- | Safe wrapper for makeSrcMaps to prevent crashes
 makeSrcMapsSafe :: Text.Text -> IO (Seq SrcMap)
 makeSrcMapsSafe txt =
-  catch (pure $ fromMaybe mempty $! makeSrcMaps txt)
-        (\(_ :: SomeException) -> pure mempty)
+  (pure $ fromMaybe mempty $! makeSrcMaps txt) `catchAny` const (pure mempty)
 
 
 saveCoverageReport :: Env -> Int -> IO ()

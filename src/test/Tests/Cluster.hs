@@ -184,7 +184,7 @@ hubConf = HubConf { reservationTimeout = 100, allowUnproven = False }
 
 build0 :: BuildReference
 build0 = BuildReference
-  { stateHash = Just (T.replicate 64 "a"), buildHash = "0xb", forkBlock = Just 10, echidnaVersion = "1", coverageEdges = True }
+  { stateHash = Just (T.replicate 64 "a"), buildHash = "0xb", chainId = Just "0x1", forkBlock = Just 10, echidnaVersion = "1", coverageEdges = True }
 
 helloFrom :: Text -> Hello
 helloFrom shard = helloWith shard token0 build0
@@ -271,10 +271,12 @@ hubTests = testGroup "hub"
       let refused change = refusal $ snd $ run twoShards [(1, Joined 3 (helloWith "c" token0 (change build0)))]
       refused id @?= Nothing
       refused (\b -> b { forkBlock = Just 11 }) @?= Just "fork block differs: the cluster has Just 10, this shard Just 11"
+      refused (\b -> b { chainId = Just "0x2" } :: BuildReference) @?= Just "chain differs: the cluster has 0x1, this shard 0x2"
+      refused (\b -> b { chainId = Nothing } :: BuildReference) @?= Just "chain differs: the cluster has 0x1, this shard none"
       assertBool "state" $ isJust $ refused (\b -> b { stateHash = Just (T.replicate 64 "b") })
       assertBool "build" $ isJust $ refused (\b -> b { buildHash = "0xc" })
       assertBool "version" $ isJust $ refused (\b -> b { echidnaVersion = "2" })
-      assertBool "edges" $ isJust $ refused (\b -> BuildReference b.stateHash b.buildHash b.forkBlock b.echidnaVersion False)
+      assertBool "edges" $ isJust $ refused (\b -> BuildReference b.stateHash b.buildHash b.chainId b.forkBlock b.echidnaVersion False)
   , testCase "a shard without a valid state hash is never matched, not even the first" $ do
       forM_ [Nothing, Just "", Just "0x0"] $ \stateHash -> do
         let hello = helloWith "c" token0 build0 { stateHash }
@@ -407,6 +409,11 @@ configTests = testGroup "configuration"
         verdict (\c -> c { hub = "ws://10.0.0.1:7700" }) >>= (@?= False)
         verdict (\c -> c { hub = "ws://10.0.0.1:7700", allowInsecure = True }) >>= (@?= True)
         verdict (\c -> c { hub = "wss://10.0.0.1:7700" }) >>= (@?= True)
+        -- a fork without a fixed block differs from host to host
+        let forked rpcBlock = either (const False) (const True) <$>
+              checkCluster cfg { rpcUrl = Just "http://127.0.0.1:1", rpcBlock } (base cfg) { tokenFile = Just tokenFile }
+        forked Nothing >>= (@?= False)
+        forked (Just 1) >>= (@?= True)
   ]
   where
     decodes extra = case eitherDecode @ClusterConf (encode (object (["hub" .= ("ws://127.0.0.1:1" :: Text), "shard" .= ("a" :: Text)] <> extra))) of

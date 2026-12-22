@@ -40,6 +40,7 @@ data BuildReference = BuildReference
     -- and such a shard is refused: nothing is known to match it.
   , buildHash :: !Text
     -- ^ Digest of all compiled code: equal builds have equal coverage points
+  , chainId :: !(Maybe Text)
   , forkBlock :: !(Maybe Word64)
   , echidnaVersion :: !Text
   , coverageEdges :: !Bool
