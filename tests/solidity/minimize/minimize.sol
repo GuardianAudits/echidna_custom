@@ -95,6 +95,8 @@ contract MinimizeTarget {
     function innerRevert() public { try this.breaks() {} catch {} }
     function late() public { if (block.timestamp >= start + 100) emit Reached(1, 1); }
     function blockNumber() public view returns (uint256) { return block.number; }
+    function blockTime() public view returns (uint256) { return block.timestamp; }
+    function valueAndTime() public view returns (uint256, uint256) { return (a, block.timestamp); }
     function creates() public { emit Reached(uint160(address(new Child(1))), 0); }
     function balance() public view returns (uint256) { return address(this).balance; }
     function readTemporary() public returns (uint256 x) { assembly { x := tload(0) } }

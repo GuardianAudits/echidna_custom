@@ -10,25 +10,28 @@ module Echidna.Minimize.Search
   , SearchResult(..)
   , realCalls
   , isReal
+  , joinWaits
   , toSequence
+  , Wait
+  , appliedDelay
   ) where
 
-import Control.Monad (foldM)
+import Control.Monad (foldM, void)
 import Data.IORef
+import Data.List (sortBy)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 
-import EVM.Types (VM(..), VMType(..))
+import EVM.Types (VM(..), VMType(..), W256)
 
 import Echidna.Minimize.Replay
 import Echidna.Minimize.State
 import Echidna.Transaction (hasSelfdestructed)
-import Echidna.Types.Config (Env)
-import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), catNoCalls, isUselessNoCall)
+import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 
 -- | What a shorter sequence has to preserve.
 data Goal
@@ -44,8 +47,13 @@ data Limits = Limits
 -- the state before the target. Removed calls are kept as 'NoCall's.
 data Line = Line
   { items :: !(Vector Tx)
+  , applied :: !(Vector Wait)
+    -- ^ the delay each item really applied in the full sequence
   , states :: !(Vector (VM Concrete))
   }
+
+-- | Seconds and blocks, as in 'Tx'
+type Wait = (W256, W256)
 
 isReal :: Tx -> Bool
 isReal tx = tx.call /= NoCall
@@ -56,15 +64,18 @@ realCalls = length . filter isReal
 realIndices :: Line -> [Int]
 realIndices line = [ i | (i, tx) <- zip [0..] (V.toList line.items), isReal tx ]
 
--- | The sequence to share: empty delays dropped, and neighbouring ones joined
--- as long as the campaign could generate the sum itself.
-toSequence :: TxConf -> Line -> Tx -> [Tx]
-toSequence conf line target = join' (filter (not . isUselessNoCall) (V.toList line.items)) ++ [target]
-  where
-  join' (a : b : rest)
-    | [ab] <- catNoCalls [a, b], fst ab.delay <= conf.maxTimeDelay, snd ab.delay <= conf.maxBlockDelay = join' (ab : rest)
-    | otherwise = a : join' (b : rest)
-  join' txs = txs
+waitIndices :: Line -> [Int]
+waitIndices line = [ i | (i, tx) <- zip [0..] (V.toList line.items), not (isReal tx), tx.delay /= (0, 0) ]
+
+-- | The delay a call really applies. A call to a contract that destroyed itself
+-- in the call before returns before the clock moves.
+appliedDelay :: VM Concrete -> Tx -> Wait
+appliedDelay before tx = if hasSelfdestructed before tx.dst then (0, 0) else tx.delay
+
+-- | Only the wait in place of a call. The sender, which cannot destroy itself,
+-- takes the place of the destination, so that the wait is never skipped.
+waitFor :: Wait -> Tx -> Tx
+waitFor wait tx = tx { call = NoCall, dst = tx.src, gas = 0, gasprice = 0, value = 0, delay = wait }
 
 step :: Env -> Queries -> Limits -> VM Concrete -> Tx -> IO (VM Concrete)
 step env queries limits vm tx = do
@@ -74,17 +85,37 @@ step env queries limits vm tx = do
 replayLine :: Env -> Queries -> Limits -> VM Concrete -> [Tx] -> IO Line
 replayLine env queries limits vm txs = do
   states <- foldM (\acc tx -> (: acc) <$> step env queries limits (head' acc) tx) [compactVM vm] txs
-  pure Line { items = V.fromList txs, states = V.fromList (reverse states) }
+  let states' = V.fromList (reverse states)
+  pure Line { items = V.fromList txs, applied = V.zipWith appliedDelay states' (V.fromList txs), states = states' }
   where head' = \case { x : _ -> x; [] -> vm }
 
--- | The delay a call really applied. A call to a contract that destroyed
--- itself in the call before returns before the clock moves. The sender, which
--- cannot destroy itself, takes the place of the destination so that the wait
--- is not skipped in the same way.
-delayOnly :: VM Concrete -> Tx -> Tx
-delayOnly before tx =
-  tx { call = NoCall, dst = tx.src, gas = 0, gasprice = 0, value = 0
-     , delay = if hasSelfdestructed before tx.dst then (0, 0) else tx.delay }
+-- | Join neighbouring waits into as few as the campaign could generate itself:
+-- none is longer than its limits. The state after them stays the same.
+joinWaits :: TxConf -> Env -> Queries -> Limits -> Line -> IO Line
+joinWaits conf env queries limits line = do
+  rows <- go (zip3 (V.toList line.items) (V.toList line.applied) (V.toList line.states))
+  pure Line { items = V.fromList [ tx | (tx, _, _) <- rows ], applied = V.fromList [ w | (_, w, _) <- rows ]
+            , states = V.fromList ([ vm | (_, _, vm) <- rows ] ++ [V.last line.states]) }
+  where
+  go [] = pure []
+  go rows@(row@(tx, _, vm) : rest)
+    | isReal tx = (row :) <$> go rest
+    | otherwise = do
+        let (waits, rest') = span (\(t, _, _) -> not (isReal t)) rows
+            total = foldr (plus . (\(_, w, _) -> w)) (0, 0) waits
+        (++) <$> chunks tx vm total <*> go rest'
+  plus (a, b) (c, d) = (a + c, b + d)
+  chunks tx vm (t, b)
+    | (t, b) == (0, 0) = pure []
+    | part == (0, 0) = pure [(waitFor (t, b) tx, (t, b), vm)] -- the campaign allows no waiting at all
+    | otherwise = do
+        vm' <- step env queries limits vm (waitFor part tx)
+        ((waitFor part tx, part, vm) :) <$> chunks tx vm' (t - fst part, b - snd part)
+    where part = (min t conf.maxTimeDelay, min b conf.maxBlockDelay)
+
+-- | The sequence to share. For a line that went through 'joinWaits'.
+toSequence :: Line -> Tx -> [Tx]
+toSequence line target = V.toList line.items ++ [target]
 
 sameState :: Baseline -> VM Concrete -> VM Concrete -> Bool
 sameState base a b = null (differences noMask (canonicalState base a) (canonicalState base b))
@@ -95,11 +126,10 @@ sameState base a b = null (differences noMask (canonicalState base a) (canonical
 dropUnneeded :: Env -> Queries -> Limits -> Line -> IO Line
 dropUnneeded env queries limits line = do
   base <- readBaseline env
-  items <- V.iforM line.items $ \i tx ->
-    if not (isReal tx) then pure tx else do
-      let before = line.states V.! i
-          wait = delayOnly before tx
-      vm <- step env queries limits before wait
+  items <- V.iforM line.items $ \i tx -> do
+    let wait = waitFor (line.applied V.! i) tx
+    if not (isReal tx) then pure wait else do
+      vm <- step env queries limits (line.states V.! i) wait
       pure $ if sameState base vm (line.states V.! (i + 1)) then wait else tx
   pure line { items }
 
@@ -109,18 +139,26 @@ data Trial
   | Rejected [Difference]
   | OutOfBudget
 
--- | Replay without the given calls, from the first removed one on. Stops early
+-- | What remains of a removed item
+data Removal = KeepWait | DropWait
+  deriving Eq
+
+-- | Replay without the given items, from the first removed one on. Stops early
 -- when the state is the known one again: what follows is then known too.
-attempt :: Env -> Queries -> Limits -> Goal -> Tx -> Line -> Set Int -> IO Trial
+attempt :: Env -> Queries -> Limits -> Goal -> Tx -> Line -> Map Int Removal -> IO Trial
 attempt env queries limits goal target line gone = go lo (line.states V.! lo) []
   where
   n = V.length line.items
-  lo = Set.findMin gone
-  hi = Set.findMax gone
-  itemAt p | p `Set.member` gone = delayOnly (line.states V.! p) (line.items V.! p)
+  lo = fst (Map.findMin gone)
+  hi = fst (Map.findMax gone)
+  waitAt p = case Map.lookup p gone of
+    Just DropWait -> (0, 0)
+    _ -> line.applied V.! p
+  itemAt p | p `Map.member` gone = waitFor (waitAt p) (line.items V.! p)
            | otherwise = line.items V.! p
   accept p new = Line
     { items = V.imap (\i _ -> itemAt i) line.items
+    , applied = V.imap (\i _ -> waitAt i) line.applied
     , states = V.concat [V.take (lo + 1) line.states, V.fromList (reverse new), V.drop (p + 1) line.states] }
   go p vm new = do
     base <- readBaseline env
@@ -141,16 +179,18 @@ attempt env queries limits goal target line gone = go lo (line.states V.! lo) []
 data SearchResult = SearchResult
   { line :: Line
   , complete :: Bool
-    -- ^ every single remaining call was tried, and none can be removed
+    -- ^ every single remaining call was tried, and none can be removed. For an
+    -- equal outcome: also with its wait, and also every single remaining wait.
   , blockers :: Map Int [Key]
     -- ^ for each remaining call, how the state before the target differs
     -- without it (only for 'SameState')
   }
 
--- | Remove groups of calls, halving on failure, then single calls until a
--- complete pass removes none. The runner is given each trial, and turns an
--- exception into 'Nothing': without a call it needs, a later one may fail in
--- ways the campaign never sees.
+-- | Remove groups of calls, halving on failure, then, for an equal outcome,
+-- groups of waits, then single ones of both until a complete pass removes
+-- none. The runner is given each trial, and turns an exception into 'Nothing':
+-- without a call it needs, a later one may fail in ways the campaign never
+-- sees.
 searchSmaller
   :: Env -> Queries -> Limits -> (forall a. IO a -> IO (Maybe a)) -> Goal -> Tx -> Line -> IO SearchResult
 searchSmaller env queries limits guarded goal target line0 = do
@@ -172,37 +212,71 @@ searchSmaller env queries limits guarded goal target line0 = do
           pure True
         Just OutOfBudget -> writeIORef stop True >> pure False
         Just (Rejected ds) -> do
-          case Set.toList gone of
-            [i] -> modifyIORef' tested (Set.insert i) >> modifyIORef' blockers (Map.insert i (map (.key) ds))
+          case Map.keys gone of
+            [i] -> modifyIORef' blockers (Map.insert i (map (.key) ds))
             _ -> pure ()
           pure False
-        Nothing -> do
-          case Set.toList gone of
-            [i] -> modifyIORef' tested (Set.insert i)
-            _ -> pure ()
-          pure False
-    whileRunning act = readIORef stop >>= \case { True -> pure (); False -> act }
-    group [] = pure ()
-    group is = whileRunning $ do
-      ok <- try (Set.fromList is)
+        Nothing -> pure False
+    running act = readIORef stop >>= \case { True -> pure False; False -> act }
+    group how is = if null is then pure () else void . running $ do
+      ok <- try (Map.fromList [ (i, how) | i <- is ])
       if ok || length is == 1 then pure () else do
         let (early, late) = splitAt (length is `div` 2) is
         -- later calls first: fewer calls to replay
-        group late
-        group early
-    singles = whileRunning $ do
+        group how late
+        group how early
+      pure ok
+    -- a call without its wait first: that is the most it can lose
+    ways line i
+      | not dropsWaits = [KeepWait]
+      | isReal (line.items V.! i), line.applied V.! i /= (0, 0) = [DropWait, KeepWait]
+      | otherwise = [DropWait]
+    anyOf [] = pure False
+    anyOf (act : acts) = running act >>= \case { True -> pure True; False -> anyOf acts }
+    singles = do
       line <- readIORef current
       done <- readIORef tested
-      case filter (`Set.notMember` done) (reverse (realIndices line)) of
+      let left = realIndices line ++ (if dropsWaits then waitIndices line else [])
+      case filter (`Set.notMember` done) (sortBy (flip compare) left) of
         [] -> pure ()
-        i : _ -> try (Set.singleton i) >> singles
-  group (likely base)
-  singles
+        i : _ -> void . running $ do
+          gone <- anyOf [ try (Map.singleton i how) | how <- ways line i ]
+          stopped <- readIORef stop
+          if gone || stopped then pure () else modifyIORef' tested (Set.insert i)
+          singles
+          pure gone
+    -- Whether waits changed: they are not the ones that were tried then. Only
+    -- happens after another call was removed.
+    joined = do
+      line <- readIORef current
+      line' <- joinWaits conf env queries limits line
+      writeIORef current line'
+      writeIORef tested Set.empty
+      let waits l = [ (l.items V.! i).delay | i <- waitIndices l ]
+      pure (waits line' /= waits line)
+    untilJoined = do
+      singles
+      stopped <- readIORef stop
+      again <- if stopped then False <$ joined else joined
+      if again then untilJoined else pure ()
+  if dropsWaits then do
+    everything <- try (Map.fromList [ (i, DropWait) | i <- realIndices line0 ++ waitIndices line0 ])
+    if everything then void joined else do
+      group KeepWait (likely base)
+      _ <- joined
+      waits <- waitIndices <$> readIORef current
+      group DropWait waits
+      untilJoined
+  else do
+    group KeepWait (likely base)
+    singles
   line <- readIORef current
   complete <- not <$> readIORef stop
   bs <- readIORef blockers
-  pure SearchResult { line, complete, blockers = Map.restrictKeys bs (Set.fromList (realIndices line)) }
+  pure SearchResult { line, complete, blockers = if dropsWaits then mempty else Map.restrictKeys bs (Set.fromList (realIndices line)) }
   where
+  conf = env.cfg.txConf
+  dropsWaits = case goal of { SameOutcome _ -> True; SameState -> False }
   real = realIndices line0
   -- Calls worth removing in groups. For an equal outcome that is any call. For
   -- an equal state, those of whose writes nothing is left at the end.

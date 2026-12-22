@@ -212,14 +212,38 @@ removalTests = testGroup "Removes what the target does not need"
       run (minimizeSequence 1000 vm0 [call "count" [], setA 7, call "value" [], setA 1] 2) >>= \case
         Minimized short _ -> assertEqual "calls" ["setA", "value"] (names short)
         other -> assertFailure (show other)
-  , test "joined delays stay within what the campaign generates" $ do
+  , test "joined waits stay within what the campaign generates" $ do
       let wait = waiting (400_000, 40_000) (call "noop" [])
-          within (tx :: Tx) = fst tx.delay <= env0.cfg.txConf.maxTimeDelay && snd tx.delay <= env0.cfg.txConf.maxBlockDelay
       both' $ \c -> minimizeIn env0 c [wait, wait, wait, call "blockNumber" []] >>= \case
-        Minimized short _ -> do
-          assertEqual "calls" ["*wait*", "*wait*", "*wait*", "blockNumber"] (names short)
-          assertBool "limits" (all within short)
+        Minimized short _ ->
+          assertEqual "waits" [(604_800, 60_480), (595_200, 59_520), (0, 0)] [ tx.delay | tx <- short ]
         other -> assertFailure (show other)
+  , test "waits the target does not need, but not for equal state" $ do
+      let txs = [waiting (30, 1) (call "noop" []), waiting (5, 1) (setA 7), waiting (20, 2) (call "noop" []), call "value" []]
+      minimizesTo StrictState txs ["*wait*", "setA", "*wait*", "value"]
+      minimizesTo TargetResult txs ["setA", "value"]
+      minimizeIn env0 TargetResult txs >>= \case
+        Minimized short cert -> do
+          assertEqual "the kept call's own delay" [(5, 1), (0, 0)] [ tx.delay | tx <- short ]
+          assertEqual "time" ((55, 4), (5, 1)) (cert.fullWait, cert.minimizedWait)
+          assertBool "says so" ("5 of 55 seconds and 1 of 4 blocks" `T.isInfixOf` cert.statement)
+        other -> assertFailure (show other)
+  , test "only the waits the target needs stay, where they were" $ do
+      let env = env0 { cfg = env0.cfg { txConf = env0.cfg.txConf { maxTimeDelay = 60, maxBlockDelay = 60 } } }
+          wait = waiting (60, 1) (call "noop" [])
+      minimizeIn env TargetResult [wait, setB 9, wait, wait, setA 7, wait, call "late" []] >>= \case
+        Minimized short cert -> do
+          assertEqual "calls" ["*wait*", "*wait*", "late"] (names short)
+          assertBool "minimal" cert.onlyMinimal
+        other -> assertFailure (show other)
+  , test "a call that only undoes its own delay" $ do
+      let now = case vm0.block.timestamp of { Lit t -> toInteger t; _ -> 0 }
+      minimizesTo TargetResult [setA 7, waiting (100, 1) (call "warp" [uint now]), call "valueAndTime" []] ["setA", "valueAndTime"]
+  , test "a call that is needed keeps the waits around it apart" $ do
+      -- the warp undoes the first wait, so only the second one counts
+      let wait = waiting (60, 1) (call "noop" [])
+      minimizesTo TargetResult [wait, wait, call "warp" [uint 1], waiting (100, 1) (call "noop" []), call "blockTime" []]
+        ["warp", "*wait*", "blockTime"]
   , test "a small budget still gives a proven result" $ do
       let txs = junk ++ [call "count" [], setA 7, setB 9, call "both" []]
           minimize n = run (minimizeSequence n vm0 txs (length txs - 1))
@@ -252,20 +276,43 @@ rejectionTests = testGroup "The checker rejects a wrong sequence"
       let full = [waiting (100, 1) (call "noop" []), call "late" []]
       rejects TargetResult full [call "late" []] "CallLog #0"
       rejects StrictState full [call "late" []] "BlockTimestamp"
-  , test "waits that are not those of the removed calls, though the target does not care" $ do
-      let full = [waiting (30, 1) (call "noop" []), setA 7, waiting (20, 2) (call "noop" []), call "value" []]
-          wait d = onlyWait (waiting d (call "noop" []))
-          try' short = rejects TargetResult full short "does not wait as long"
-      run (verifyMinimized vm0 full 3 [wait (30, 1), setA 7, wait (10, 1), wait (10, 1), call "value" []]) >>= accepted
-      try' [setA 7, call "value" []]
-      try' [wait (50, 3), setA 7, call "value" []]
-      try' [wait (30, 1), setA 7, wait (20, 3), call "value" []]
-      try' [wait (31, 1), setA 7, wait (20, 2), call "value" []]
-      -- the same call twice: either may be the one that stayed
-      let twice = [setA 7, waiting (5, 5) (call "noop" []), setA 7, call "value" []]
-      run (verifyMinimized vm0 twice 3 [setA 7, wait (5, 5), call "value" []]) >>= accepted
-      run (verifyMinimized vm0 twice 3 [wait (5, 5), setA 7, call "value" []]) >>= accepted
-      rejects TargetResult twice [setA 7, call "value" []] "does not wait as long"
+  , testGroup "waits that were not removed there, though the target does not care" $
+      let
+        full = [waiting (30, 1) (call "noop" []), setA 7, waiting (20, 2) (call "noop" []), call "value" []]
+        wait d = onlyWait (waiting d (call "noop" []))
+        no name short why = test name $ rejects TargetResult full short why
+        elsewhere = "waits longer or elsewhere"
+      in
+      [ no "more time than was removed" [wait (31, 1), setA 7, call "value" []] elsewhere
+      , no "more blocks but not more time" [setA 7, wait (20, 3), call "value" []] elsewhere
+      , no "more time but not more blocks" [setA 7, wait (21, 2), call "value" []] elsewhere
+      , no "more in several waits" [wait (20, 0), wait (20, 0), setA 7, call "value" []] elsewhere
+      , no "the right total at the wrong place" [wait (50, 3), setA 7, call "value" []] elsewhere
+      , no "moved behind the call" [setA 7, wait (30, 1), wait (20, 2), call "value" []] elsewhere
+      , test "above the limit of the campaign" $ do
+          let long = replicate 2 (waiting (400_000, 1) (call "noop" [])) ++ [call "value" []]
+          rejects TargetResult long [wait (800_000, 2), call "value" []] "longer than the campaign generates"
+          let blocks = replicate 2 (waiting (1, 40_000) (call "noop" [])) ++ [call "value" []]
+          rejects TargetResult blocks [wait (2, 80_000), call "value" []] "longer than the campaign generates"
+      , test "less is fine for an equal outcome only" $ do
+          let ok short = run (verifyMinimized vm0 full 3 short) >>= accepted
+          ok [setA 7, call "value" []]
+          ok [wait (30, 1), setA 7, wait (10, 1), wait (10, 1), call "value" []]
+          ok [wait (30, 0), setA 7, wait (0, 2), call "value" []]
+          rejects StrictState full [wait (30, 1), setA 7, wait (20, 1), call "value" []] "BlockNumber"
+      , test "a repeated call: either may be the one that stayed" $ do
+          let twice = [setA 7, waiting (5, 5) (call "noop" []), setA 7, call "value" []]
+          run (verifyMinimized vm0 twice 3 [setA 7, wait (5, 5), call "value" []]) >>= accepted
+          run (verifyMinimized vm0 twice 3 [wait (5, 5), setA 7, call "value" []]) >>= accepted
+          rejects TargetResult twice [setA 7, wait (5, 5), setA 7, wait (1, 1), call "value" []] elsewhere
+      , test "a call that was skipped did not wait" $ do
+          (_, vm1) <- run $ execTx vm0 (call "bomb" [])
+          dead <- case vm1.tx.subState.selfdestructs of
+            LitAddr d : _ -> pure d
+            _ -> assertFailure "nothing was destroyed"
+          let toDead = waiting (9, 9) (call "noop" []) { dst = dead }
+          rejects TargetResult [call "bomb" [], toDead, setA 7, call "value" []] [wait (9, 9), setA 7, call "value" []] elsewhere
+      ]
   , test "a leftover environment variable" $ do
       let full = [call "setX" [AbiString "5"], call "setX" [AbiString "6"], call "readX" []]
           short = [call "setX" [AbiString "5"], call "readX" []]
@@ -290,9 +337,10 @@ rejectionTests = testGroup "The checker rejects a wrong sequence"
           assertEqual "nothing else" (0, 0, 0) (cert.preStateDiff.otherSlots, cert.preStateDiff.otherContracts, cert.preStateDiff.otherFields)
           assertBool "says so" ("does not mean equal behaviour" `T.isInfixOf` cert.statement)
   , test "a different target" $ rejects TargetResult [setA 7, call "both" []] [setA 7, call "noop" []] "does not end with the target"
-  , test "a changed argument" $ rejects TargetResult [setA 7, call "noop" []] [setA 8, call "noop" []] "calls removed"
-  , test "a changed order" $ rejects TargetResult [setA 7, setB 1, call "noop" []] [setB 1, setA 7, call "noop" []] "calls removed"
-  , test "a repeated call" $ rejects TargetResult [setA 7, call "noop" []] [setA 7, setA 7, call "noop" []] "calls removed"
+  , test "a changed argument" $ rejects TargetResult [setA 7, call "noop" []] [setA 8, call "noop" []] "is not the full one with calls removed"
+  , test "a changed order" $ rejects TargetResult [setA 7, setB 1, call "noop" []] [setB 1, setA 7, call "noop" []] "is not the full one with calls removed"
+  , test "a repeated call" $ rejects TargetResult [setA 7, call "noop" []] [setA 7, setA 7, call "noop" []] "is not the full one with calls removed"
+  , test "a call from elsewhere" $ rejects TargetResult [setA 7, call "noop" []] [call "look" [], call "noop" []] "is not the full one with calls removed"
   ]
   where
   bothWays full short why = do
@@ -584,6 +632,8 @@ forkTests = testGroup "RPC fork"
       saying "contract" (cmp absent (touched remoteAddr))
       saying "contract" (cmp loaded (touched remoteAddr))
       same (cmp absent (touched noCodeAddr))
+      -- the fork was never asked about this one
+      saying "contract" (cmp absent (touched 0xbabe))
       -- a slot missing from a contract that is not external is zero
       same (cmp vm0 (onSlots harness (Map.insert 77 0) vm0))
   , test "minimizes and proves on a fork" $ do
@@ -650,6 +700,21 @@ refusalTests = testGroup "Refuses to certify"
       minimizeIn env0 TargetResult [(call "noop" []) { dst = 0x1234567 }] >>= failsWith "failed"
   , test "a target outside the sequence" $
       run (minimizeSequence 100 vm0 [call "noop" []] 1) >>= failsWith "outside"
+  , test "finds the call that first touches a point" $ do
+      let txs = [call "noop" [], waiting (1, 1) (call "branch" []), setA 7, onlyWait (call "noop" []), call "branch" [], call "branch" [], call "value" []]
+          pointsAt i = Set.fromList <$> run (targetCoverage vm0 (take (i + 1) txs))
+      wanted <- pointsAt 4
+      first <- pointsAt 1
+      setting <- pointsAt 2
+      found <- run $ findingCalls vm0 txs wanted
+      let new = wanted `Set.difference` first `Set.difference` setting
+      assertBool "the branch adds points" (not (Set.null new))
+      assertEqual "all of them, once" (Set.toAscList wanted) (Set.toAscList (Set.fromList (concatMap snd found)))
+      assertEqual "no point twice" (Set.size wanted) (length (concatMap snd found))
+      assertEqual "at the first call that branches" (Just (Set.toAscList new)) (lookup 4 found)
+      assertBool "not at a later or idle call" (all ((`elem` [0, 1, 2, 4]) . fst) found)
+      run (findingCalls vm0 txs mempty) >>= assertEqual "nothing wanted" []
+      run (findingCalls vm0 [call "branch" []] new) >>= assertEqual "never touched" []
   , test "leaves the campaign alone" $ do
       let snapshot = (,,) <$> coverageStatsExact env0.coverageRefInit env0.coverageRefRuntime
                           <*> readPrimVar env0.coveragePoints <*> (length <$> readIORef env0.corpusRef)
@@ -696,7 +761,7 @@ propertyTests = testGroup "Random sequences"
         minimizeIn env0 criterion txs >>= \case
           Minimized short cert -> do
             verdict <- run $ verifyMinimizedWith criterion vm0 txs ix short
-            oneLess <- mapM (checkMinimized noMask env0 criterion 1 vm0 txs ix) (withoutOne short)
+            oneLess <- mapM (checkMinimized noMask env0 criterion 1 vm0 txs ix) (withoutOne criterion short)
             pure . counterexample (show (names short)) $
               case verdict of
                 Left why -> counterexample (T.unpack why) (property False)
@@ -705,7 +770,8 @@ propertyTests = testGroup "Random sequences"
           other -> pure $ counterexample (show other) (property False)
   | criterion <- [TargetResult, StrictState] ]
   where
-  -- each call before the target replaced by its delay
-  withoutOne short =
-    [ take i short ++ [onlyWait tx] ++ drop (i + 1) short
-    | (i, tx) <- zip [0 .. length short - 2] short, tx.call /= NoCall ]
+  -- without one call before the target, or, for an equal outcome, one wait
+  withoutOne criterion short = concat
+    [ [ take i short ++ [onlyWait tx] ++ drop (i + 1) short | tx.call /= NoCall ]
+      ++ [ take i short ++ drop (i + 1) short | criterion == TargetResult ]
+    | (i, tx) <- zip [0 .. length short - 2] short ]

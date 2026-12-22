@@ -4,10 +4,13 @@
 --
 -- Echidna's corpus keeps whole sequences although few of their calls matter.
 -- Given an initial VM, a sequence and a target call in it, 'minimizeSequence'
--- removes calls before the target (never changing arguments, senders or
--- values; the delay of a removed call stays, as a 'NoCall'), and returns the
+-- removes calls before the target and returns the
 -- shorter sequence with a 'Certificate' only if fresh replays of both
 -- sequences agree.
+--
+-- Arguments, senders, values and delays of the calls that stay never change. A
+-- removed call leaves its delay behind as a 'NoCall'. With 'TargetResult' these
+-- waits are removed too if the target does not need them.
 --
 -- == What a certificate says
 --
@@ -45,6 +48,7 @@ module Echidna.Minimize
   , verifyMinimized
   , verifyMinimizedWith
   , targetCoverage
+  , findingCalls
   , initialStateHash
     -- * For tests and measurements
   , SearchReport(..)
@@ -56,7 +60,7 @@ module Echidna.Minimize
   ) where
 
 import Control.Exception (SomeAsyncException(..), SomeException, evaluate, fromException, throwIO, try)
-import Control.Monad (unless, void, when)
+import Control.Monad (foldM, forM, unless, void, when)
 import Control.Monad.Catch (MonadThrow)
 import Control.Monad.Except (ExceptT(..), runExceptT, throwError)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -78,12 +82,11 @@ import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
 
-import EVM.Types (VM(..), VMType(..), W256)
+import EVM.Types (VM(..), VMType(..))
 
 import Echidna.Minimize.Replay
 import Echidna.Minimize.Search
 import Echidna.Minimize.State
-import Echidna.Transaction (hasSelfdestructed)
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage.PointId (CoveragePointId)
 import Echidna.Types.Solidity (SolConf(..))
@@ -119,10 +122,15 @@ data Certificate = Certificate
   , minimizedLength :: Int
   , replayedCalls :: Int         -- ^ real calls executed for all of this
   , onlyMinimal :: Bool
-    -- ^ In one complete pass no single call could be removed. False if the
-    -- budget ran out, or if only the check was run.
+    -- ^ In one complete pass no single call could be removed and, with
+    -- 'TargetResult', no single wait either. A wait may be longer than needed.
+    -- False if the budget ran out, or if only the check was run.
+  , fullWait, minimizedWait :: (Integer, Integer)
+    -- ^ seconds and blocks that pass before the target's own delay
   , fullSequenceHash, minimizedSequenceHash :: Text -- ^ of the JSON, delays included
-  , initialStateHash :: Text
+  , initialStateHash :: Maybe Text
+    -- ^ as 'Echidna.Minimize.initialStateHash'; 'Nothing' if the RPC did not
+    -- answer in time for it
   , preStateHash, postStateHash :: Maybe Text
     -- ^ before and after the target. Only for 'StrictState': the states are
     -- not compared otherwise, and hashing them costs as much as many replays.
@@ -134,21 +142,23 @@ data Certificate = Certificate
     -- ^ gas the target burned. Not part of either criterion: on a fork it
     -- depends on which slots were loaded before.
   , preStateDiff, postStateDiff :: StateDiff
-  , forkValuesKnown :: Bool
+  , differencesExact :: Bool
     -- ^ False if the fork's value is not known for something that a call wrote
-    -- without reading it. The initial state's hash may then differ from another
-    -- host's, and the listed differences may include writes of the fork's own
-    -- value. What the target does is compared all the same.
+    -- without reading it. The listed differences may then include writes of the
+    -- fork's own value. What the target does is compared all the same.
   , queries :: [Text]            -- ^ kinds of outside queries during the replays
   , forkBlock :: Maybe Word64
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
-statementOf :: Criterion -> Text
-statementOf = \case
+statementOf :: Criterion -> (Integer, Integer) -> (Integer, Integer) -> Text
+statementOf criterion (t, b) (t', b') = case criterion of
   TargetResult -> "Executed from the same initial state, the target call has the same result, return or revert data, \
     \logs (including logs of reverted frames) and complete set of coverage points after the full and after the \
     \minimized sequence. The state before and after it may differ as listed. Equal outcome of the target does not mean \
     \equal behaviour of calls made afterwards, which includes property and optimization tests."
+    <> if (t, b) == (t', b') then "" else
+      " Waiting time was removed as well: before the target, " <> showT t' <> " of " <> showT t <> " seconds and "
+        <> showT b' <> " of " <> showT b <> " blocks pass."
   StrictState -> "Executed from the same initial state, the full and the minimized sequence reach the same state before \
     \the target call, the target call has the same result, return or revert data, logs (including logs of reverted \
     \frames) and complete set of coverage points, and the state after it is the same."
@@ -206,6 +216,31 @@ targetCoverage vm txs = do
       run <- replayFresh env' qs vm before target
       pure (Set.toAscList run.outcome.coverage)
 
+-- | For each wanted coverage point, the first call of the sequence that touches
+-- it, grouped by the index of the call. Points no call touches are left out.
+-- Replays the sequence once, up to the last call it needs; FFI commands run.
+findingCalls
+  :: (MonadIO m, MonadThrow m, MonadReader Env m)
+  => VM Concrete -> [Tx] -> Set CoveragePointId -> m [(Int, [CoveragePointId])]
+findingCalls vm0 txs wanted0 = do
+  env <- ask
+  liftIO $ do
+    qs <- newQueriesWithFFI
+    env' <- privateEnv env
+    let
+      go (vm, wanted, found) (i, tx)
+        | Set.null wanted = pure (vm, wanted, found)
+        | isReal tx = do
+            outcome <- runTarget env' qs vm tx
+            let new = Set.intersection wanted outcome.coverage
+            pure ( compactVM outcome.after, wanted `Set.difference` new
+                 , if Set.null new then found else (i, Set.toAscList new) : found )
+        | otherwise = do
+            (_, vm') <- execPrivate env' qs vm tx
+            pure (vm', wanted, found)
+    (_, _, found) <- foldM go (vm0, wanted0, []) (zip [0..] txs)
+    pure (reverse found)
+
 -- | A hash of everything in the VM that can influence a transaction. Hosts that
 -- deployed the same build at the same fork block get the same hash, whatever
 -- each has loaded from the RPC: values equal to the fork's are left out. 'Left'
@@ -226,6 +261,9 @@ strictSeconds, initialSeconds :: Int
 strictSeconds = 120
 initialSeconds = 3
 
+showT :: Show a => a -> Text
+showT = T.pack . show
+
 splitLast :: [a] -> Maybe ([a], a)
 splitLast xs = case reverse xs of { [] -> Nothing; y : ys -> Just (reverse ys, y) }
 
@@ -234,21 +272,20 @@ splitLast xs = case reverse xs of { [] -> Nothing; y : ys -> Just (reverse ys, y
 data FreshRun = FreshRun
   { before :: VM Concrete
   , outcome :: Outcome
-  , skipped :: [Bool]
-    -- ^ for each call before the target, whether its destination had destroyed
-    -- itself, in which case Echidna does not even apply the delay
+  , waits :: [Wait]
+    -- ^ the delay each item before the target really applied
   }
 
 replayFresh :: Env -> Queries -> VM Concrete -> [Tx] -> Tx -> IO FreshRun
 replayFresh env qs vm0 txs target = do
-  (before, skipped) <- go vm0 [] txs
+  (before, waits) <- go vm0 [] txs
   outcome <- runTarget env qs before target
-  pure FreshRun { before, outcome, skipped }
+  pure FreshRun { before, outcome, waits }
   where
-  go vm skips [] = pure (vm, reverse skips)
-  go vm skips (tx : rest) = do
+  go vm waits [] = pure (vm, reverse waits)
+  go vm waits (tx : rest) = do
     (_, vm') <- execPrivate env qs vm tx
-    go vm' (hasSelfdestructed vm tx.dst : skips) rest
+    go vm' (appliedDelay vm tx : waits) rest
 
 -- | First difference between two states, in words.
 compareStates :: Mask -> Baseline -> Text -> (Text, VM Concrete) -> (Text, VM Concrete) -> Either Text ()
@@ -310,6 +347,7 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   seen <- liftIO $ readQueries qs
   let
     strict = criterion == StrictState
+    withinLimits tx = fst tx.delay <= env.cfg.txConf.maxTimeDelay && snd tx.delay <= env.cfg.txConf.maxBlockDelay
     reached = concat [ [r.before, r.outcome.after] | r <- shortRun : runs ]
     resolve seconds = liftIO . fmap (either (const False) id) . trySync . resolveBaseline env seconds
   -- Values that stay unknown count as different, so this cannot hide anything.
@@ -324,8 +362,10 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   ExceptT . pure $ if strict then states "state before the target" (.before) else Right ()
   ExceptT . pure $ compareOutcomes mask ("full", fullRun.outcome) ("minimized", shortRun.outcome)
   ExceptT . pure $ if strict then states "state after the target" (.outcome.after) else Right ()
-  unless (delaysKept (zip full fullRun.skipped) shortInit) $
-    throwError "the minimized sequence does not wait as long as the calls removed from the full one"
+  unless (all withinLimits (filter (not . isReal) shortInit)) $
+    throwError "the minimized sequence has a wait longer than the campaign generates"
+  unless (waitsRemoved criterion (zip full fullRun.waits) shortInit) $
+    throwError $ "the minimized sequence waits " <> (if strict then "" else "longer or ") <> "elsewhere than the full one"
   -- What was compared above entry by entry is compared once more as bytes, and
   -- those bytes are what the hashes are of.
   let
@@ -345,7 +385,7 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   -- With 'TargetResult', the verdict is in. What follows describes the states.
   judged <- liftIO getMonotonicTime
   initialKnown <- resolve (if strict then strictSeconds else initialSeconds) [vm]
-  known <- (initialKnown &&) <$> resolve 0 reached
+  differencesExact <- resolve 0 reached
   described <- liftIO $ readBaseline env
   let canonical = canonicalState (if strict then base else described)
   initial <- bytesOf "the initial state" (canonical vm)
@@ -355,17 +395,20 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
     same "the state before the target" preF preS (keysOf (canonical fullRun.before ++ canonical shortRun.before))
     same "the state after the target" postF postS (keysOf (canonical fullRun.outcome.after ++ canonical shortRun.outcome.after))
     pure (Just (hashBytes preS), Just (hashBytes postS))
-  let diff get = stateDiff env (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
+  let fullWait = totalWait fullRun.waits
+      minimizedWait = totalWait shortRun.waits
+      diff get = stateDiff env (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
       cert = Certificate
         { criterion
-        , statement = statementOf criterion
+        , statement = statementOf criterion fullWait minimizedWait
         , fullLength = realCalls full + 1
         , minimizedLength = realCalls shortInit + 1
         , replayedCalls = (realCalls full + 1) * length runs + realCalls shortInit + 1
         , onlyMinimal = False
+        , fullWait, minimizedWait
         , fullSequenceHash = hashJSON (full ++ [target])
         , minimizedSequenceHash = hashJSON short
-        , initialStateHash = hashBytes initial
+        , initialStateHash = if initialKnown then Just (hashBytes initial) else Nothing
         , preStateHash
         , postStateHash
         , resultHash = hashBytes resS
@@ -376,7 +419,7 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
         , minimizedGas = shortRun.outcome.gasBurned
         , preStateDiff = diff (.before)
         , postStateDiff = diff (.outcome.after)
-        , forkValuesKnown = known
+        , differencesExact
         , queries = map (T.pack . show) (Set.toAscList seen)
         , forkBlock = env.cfg.rpcBlock <* env.cfg.rpcUrl
         }
@@ -421,36 +464,44 @@ pinned env
       Left "the RPC fork is not pinned: set rpcBlock, or other hosts and later runs see another state"
   | otherwise = Right ()
 
--- | Between any two calls that were kept, the shorter sequence has to wait for
--- as long as the calls removed there did. A call Echidna skipped, because its
--- destination had destroyed itself, may count as no wait or as its delay:
--- whether it is skipped depends on the calls before it.
-delaysKept :: [(Tx, Bool)] -> [Tx] -> Bool
-delaysKept full0 = go (Set.singleton (0 :: Int, (0, 0)))
+-- | Between any two kept calls, the shorter sequence waits for as long as the
+-- calls and waits removed at that place really did ('StrictState'), or at most
+-- that long ('TargetResult'), in seconds and in blocks. So it is the full
+-- sequence with calls and waiting time removed, and nothing moved or added.
+-- With a repeated call, any way to match the two sequences will do.
+waitsRemoved :: Criterion -> [(Tx, Wait)] -> [Tx] -> Bool
+waitsRemoved criterion full0 = go (Set.singleton 0)
   where
   full = V.fromList full0
-  plus :: (W256, W256) -> (W256, W256) -> (W256, W256)
-  plus (a, b) (c, d) = (a + c, b + d)
-  -- How far into the full sequence, and how much longer it has waited there
-  -- since the last kept call; the shorter sequence's waits are collected first.
-  go places short = case span (not . isReal) short of
-    (waits, rest) ->
-      let
-        waited = foldr (plus . (.delay)) (0, 0) waits
-        reach = closure places
-      in case rest of
-        [] -> (V.length full, waited) `Set.member` reach
-        tx : more ->
-          let next = Set.fromList [ (i + 1, (0, 0)) | (i, w) <- Set.toList reach, w == waited, Just (t, _) <- [full V.!? i], t == tx ]
-          in not (Set.null next) && go next more
-  -- everything reachable by removing calls
-  closure places = walk places places
-  walk seen new
-    | Set.null new = seen
-    | otherwise =
-        let new' = Set.fromList [ (i + 1, w') | (i, w) <- Set.toList new, Just (t, skip) <- [full V.!? i]
-                                              , w' <- plus w t.delay : [ w | skip ] ] `Set.difference` seen
-        in walk (Set.union seen new') new'
+  end = V.length full
+  allowed waited removed = case criterion of
+    StrictState -> waited == removed
+    TargetResult -> fst waited <= fst removed && snd waited <= snd removed
+  go starts short =
+    let
+      (waits, rest) = span (not . isReal) short
+      waited = totalWait (map (.delay) waits)
+      matches q = case rest of
+        [] -> q == end
+        tx : _ -> q < end && fst (full V.! q) == tx
+      next = Set.fromList
+        [ q + 1
+        | p <- Set.toList starts
+        , (q, removed) <- zip [p .. end] (scanl plus (0, 0) [ wide w | (_, w) <- V.toList (V.drop p full) ])
+        , matches q, allowed waited removed ]
+    in case rest of
+      _ | Set.null next -> False
+      [] -> True
+      _ : more -> go next more
+
+totalWait :: [Wait] -> (Integer, Integer)
+totalWait = foldr (plus . wide) (0, 0)
+
+wide :: Wait -> (Integer, Integer)
+wide (t, b) = (toInteger t, toInteger b)
+
+plus :: (Integer, Integer) -> (Integer, Integer) -> (Integer, Integer)
+plus (a, b) (c, d) = (a + c, b + d)
 
 sameRun :: Mask -> Baseline -> (Text, FreshRun) -> (Text, FreshRun) -> Either Text ()
 sameRun mask base (a, x) (b, y) = either (Left . ("two replays of the full sequence disagree: " <>)) Right $ do
@@ -484,8 +535,6 @@ data SearchReport = SearchReport
   , searchSeconds :: Double
   , checkSeconds :: Double    -- ^ replays and comparison of the final check
   , describeSeconds :: Double -- ^ hashing the states and listing how they differ
-  , joinedTooLong :: Bool
-    -- ^ joining all neighbouring delays would exceed what the campaign generates
   } deriving (Show)
 
 minimizeWithReport
@@ -520,7 +569,7 @@ minimizeWithReport criterion budget vm txs ix = do
     when (criterion == StrictState) . void . liftIO $
       resolveBaseline env strictSeconds [V.last line.states, outcome.after]
     base <- liftIO $ readBaseline env
-    let asRun l o = FreshRun { before = V.last l.states, outcome = o, skipped = [] }
+    let asRun l o = FreshRun { before = V.last l.states, outcome = o, waits = [] }
     case sameRun noMask base ("first", asRun line outcome) ("second", asRun line' outcome') of
       Left why -> pure (NotDeterministic why, Nothing)
       Right () -> do
@@ -536,15 +585,10 @@ minimizeWithReport criterion budget vm txs ix = do
         times <- liftIO $ newIORef (0, 0)
         let
           conf = env0.cfg.txConf
-          unlimited = conf { maxTimeDelay = maxBound, maxBlockDelay = maxBound } :: TxConf
           report (checkSeconds, describeSeconds) = SearchReport
             { withoutUnneeded = cheapReal
             , blocking = [ (found.line.items V.! i, ks) | (i, ks) <- Map.toList found.blockers ]
-            , replaySeconds = replayed - started, searchSeconds = searched - replayed, checkSeconds, describeSeconds
-            , joinedTooLong = toSequence conf found.line target /= toSequence unlimited found.line target }
-          candidates = sortOn fst
-            [ (realCalls (V.toList l.items), (toSequence conf l target, complete))
-            | (l, complete) <- [(found.line, found.complete), (cheap, False), (line, False)] ]
+            , replaySeconds = replayed - started, searchSeconds = searched - replayed, checkSeconds, describeSeconds }
           firstProven _ [] = throwError "no sequence passed the final check, not even the full one"
           firstProven n ((_, (s, complete)) : rest) =
             liftIO (checkTimed times noMask env0 criterion 1 vm txs ix s) >>= \case
@@ -553,6 +597,9 @@ minimizeWithReport criterion budget vm txs ix = do
               Right cert -> do
                 used <- liftIO $ readIORef spent
                 pure $ Minimized s (cert { replayedCalls = used + n + cert.replayedCalls, onlyMinimal = complete } :: Certificate)
-        proven <- firstProven 0 candidates
+        candidates <- liftIO . forM [(found.line, found.complete), (cheap, False), (line, False)] $ \(l, complete) -> do
+          l' <- joinWaits conf env qs limits l
+          pure (realCalls (V.toList l'.items), (toSequence l' target, complete))
+        proven <- firstProven 0 (sortOn fst candidates)
         spentOn <- liftIO $ readIORef times
         pure (proven, Just (report spentOn))
