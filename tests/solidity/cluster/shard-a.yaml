@@ -1,0 +1,16 @@
+testMode: assertion
+filterBlacklist: false
+filterFunctions:
+  - "Lending.deposit(uint256)"
+  - "Lending.borrow(uint256)"
+  - "Lending.addNoiseA(uint256)"
+  - "Lending.mixNoiseA(uint256,bool)"
+  - "Lending.resetNoiseA()"
+cluster:
+  hub: "ws://127.0.0.1:7700"
+  shard: a
+  # this example only runs on one host; see docs/cluster.md for a real one
+  allowUnproven: true
+  warmup: 1
+  minimizerBudget: 200
+  statsInterval: 1

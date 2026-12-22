@@ -1,0 +1,16 @@
+testMode: assertion
+filterBlacklist: false
+filterFunctions:
+  - "Lending.priceDrop(uint8)"
+  - "Lending.liquidate(uint256)"
+  - "Lending.addNoiseB(uint256)"
+  - "Lending.mixNoiseB(uint256,bool)"
+  - "Lending.resetNoiseB()"
+cluster:
+  hub: "ws://127.0.0.1:7700"
+  shard: b
+  # this example only runs on one host; see docs/cluster.md for a real one
+  allowUnproven: true
+  warmup: 1
+  minimizerBudget: 200
+  statsInterval: 1

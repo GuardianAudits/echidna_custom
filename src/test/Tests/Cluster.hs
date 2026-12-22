@@ -1,0 +1,768 @@
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
+
+module Tests.Cluster (clusterTests) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async qualified as Async
+import Control.Concurrent.MVar
+import Control.Concurrent.STM
+import Control.Monad (forM_, unless, void, when)
+import Control.Monad.Catch (MonadThrow(..))
+import Control.Monad.Random.Strict (MonadRandom, RandT, StdGen, evalRandT, mkStdGen)
+import Control.Monad.Reader (MonadIO(..), ReaderT, runReaderT)
+import Control.Monad.State.Strict (StateT, evalStateT, gets)
+import Data.Aeson (FromJSON, ToJSON, Value, eitherDecode, encode, object, (.=))
+import Data.ByteString.Char8 qualified as BSC
+import Data.Foldable (toList)
+import Data.IORef
+import Data.List.NonEmpty (NonEmpty(..))
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import System.Directory (listDirectory)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Process (readProcessWithExitCode)
+import System.Timeout (timeout)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit
+import Test.Tasty.QuickCheck (Gen, chooseInt, elements, forAll, listOf, oneof, testProperty, (===))
+
+import EVM.ABI (AbiValue(..))
+import EVM.Solidity (CodeType(..))
+import EVM.Types (VM, VMType(Concrete))
+
+import Common (testConfig)
+import Echidna (prepareContract)
+import Echidna.ABI (GenDict)
+import Echidna.Agent.Fuzzer (FuzzerAgent(..))
+import Echidna.Cluster.Background (backgroundStep)
+import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent)
+import Echidna.Cluster.Hub.Log
+import Echidna.Cluster.Hub.Server
+import Echidna.Cluster.Hub.State
+import Echidna.Cluster.Minimizer (findingCalls)
+import Echidna.Cluster.Points (callCoverage, missingPoints)
+import Echidna.Cluster.Pool
+import Echidna.Cluster.Protocol
+import Echidna.Cluster.Queue
+import Echidna.Cluster.Setup (buildReference, checkCluster)
+import Echidna.Cluster.Transport
+import Echidna.Cluster.Worker (clusterStep, withinShare)
+import Echidna.Config (parseConfig)
+import Echidna.Execution (callseqFrom)
+import Echidna.Solidity (compileContracts)
+import Echidna.Types.Agent (runAgent)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
+import Echidna.Types.Cluster qualified as C
+import Echidna.Types.Cluster (Candidate(..), ClusterConf(..), ClusterEnv(..), Counters(..), Finding(..), HubStatus(..), ImportedSequence(..), MismatchReport(..), SequenceOrigin(..))
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Coverage.PointId
+import Echidna.Types.Solidity (Filter(..), SolConf(..))
+import Echidna.Types.Test (didFail, getAssertionFunctionName, isAssertionTest)
+import Echidna.Types.Tx (Tx(..), TxCall(..), basicTx)
+
+clusterTests :: TestTree
+clusterTests = testGroup "Cluster"
+  [ protocolTests, queueTests, poolTests, hubTests, logTests, configTests, shardTests, networkTests ]
+
+-- * Protocol
+
+genPoint :: Gen CoveragePointId
+genPoint = CoveragePointId
+  <$> elements [Creation, Runtime]
+  <*> (fromIntegral <$> chooseInt (0, 3))
+  <*> chooseInt (0, 65535)
+  <*> oneof [DepthPoint <$> chooseInt (0, 63), ResultPoint <$> chooseInt (0, 29), pure EdgePoint]
+
+roundTrips :: (Eq a, Show a, ToJSON a, FromJSON a) => a -> Assertion
+roundTrips x = eitherDecode (encode x) @?= Right x
+
+protocolTests :: TestTree
+protocolTests = testGroup "protocol"
+  [ testProperty "points survive the wire" $ forAll (Set.fromList <$> listOf genPoint) $ \ps ->
+      eitherDecode (encode (PointSet ps)) === Right (PointSet ps)
+  , testCase "shard messages survive the wire" $ mapM_ roundTrips
+      [ Ready { cursor = 3, credit = 7 }
+      , Offer { offer = 1, handler = "deposit(uint256)", points = PointSet (pts [1, 2]) }
+      , Sequence { offer = 1, handler = "h", points = PointSet (pts [1]), txs = [call "deposit" 5], certificate = targetResult }
+      , Abandon { offer = 1, reason = "not deterministic" }
+      , Break { breakId = "id", handler = "h", cause = Just "LIQ-01: ü", outcome = "Panic(1)", txs = [call "liquidate" 0] }
+      , Break { breakId = "id", handler = "h", cause = Nothing, outcome = "Panic(1)", txs = [] }
+      , Mismatch { report = MismatchReport { number = 1, missing = 2, promised = 3, detail = "d" } }
+      ]
+  , testCase "hub messages survive the wire" $ mapM_ roundTrips
+      [ Welcome { hubId = "hub" }, Rejected { reason = "no" }, Wanted { offer = 1, wanted = 3 }
+      , NotWanted { offer = 1, retryAfter = Just 5 }, Accepted { offer = 1 }, BreakAck { breakId = "id" }
+      , Import { number = 4, origin = "a", handler = "h", points = PointSet (pts [9]), txs = [call "borrow" 1] } ]
+  , testCase "only two criteria count as a proof" $ do
+      certificateCriterion targetResult @?= Just "TargetResult"
+      certificateCriterion (object ["criterion" .= ("StrictState" :: Text)]) @?= Just "StrictState"
+      certificateCriterion (object ["criterion" .= ("Whatever" :: Text)]) @?= Nothing
+      certificateCriterion (object ["proof" .= ("unproven placeholder" :: Text)]) @?= Nothing
+  , testCase "hub addresses" $ do
+      parseHubAddress "wss://hub.example:7700" @?= Right (HubAddress True "hub.example" 7700)
+      parseHubAddress "ws://[::1]:80/" @?= Right (HubAddress False "::1" 80)
+      forM_ ["http://a:1", "wss://a", "wss://:1", "wss://a:0", "wss://a:1/path"] $ \url ->
+        assertBool (T.unpack url) $ either (const True) (const False) (parseHubAddress url)
+      assertBool "loopback" $ all isLoopback ["127.0.0.1", "localhost", "::1"]
+      assertBool "not loopback" $ not $ any isLoopback ["127.evil.example", "10.0.0.1", "0.0.0.0"]
+  ]
+
+pts :: [Int] -> Set.Set CoveragePointId
+pts = Set.fromList . map (\i -> CoveragePointId Runtime 1 i (DepthPoint 0))
+
+targetResult :: Value
+targetResult = object ["criterion" .= ("TargetResult" :: Text)]
+
+call :: Text -> Integer -> Tx
+call f x = basicTx f [AbiUInt 256 (fromInteger x)] 0x10000 contractAddress 12500000 (0, 0)
+  where contractAddress = testConfig.solConf.contractAddr
+
+-- * Pure parts of the shard
+
+queueTests :: TestTree
+queueTests = testGroup "candidate queue"
+  [ testCase "best first, oldest first among equals" $ do
+      let q = fst (insertAll 10 [(1, 'a'), (5, 'b'), (5, 'c'), (2, 'd')])
+      drain q @?= "bcda"
+  , testCase "a full queue drops the oldest and counts it" $ do
+      let (q, dropped) = insertAll 2 [(1, 'a'), (5, 'b'), (0, 'c'), (3, 'd')]
+      drain q @?= "dc"
+      dropped @?= 2
+      queueSize q @?= 2
+  ]
+  where
+    insertAll limit = foldl (\(q, n) (p, x) -> (+ n) <$> insertBounded limit p x q) (emptyQueue, 0 :: Int)
+    drain q = maybe [] (\(x, rest) -> x : drain rest) (popBest q)
+
+poolTests :: TestTree
+poolTests = testGroup "import pool"
+  [ testCase "an import without success goes after its trial" $ do
+      let used n p = iterate (recordOutcome 3 1 False . markUsed 1) p !! n
+      poolCount (used 2 one) @?= 1
+      let gone = used 3 one
+      (poolCount gone, gone.expired) @?= (0, 1)
+  , testCase "an import that paid off stays" $ do
+      let paid = recordOutcome 3 1 True (markUsed 1 one)
+      poolCount (iterate (recordOutcome 3 1 False . markUsed 1) paid !! 100) @?= 1
+  , testCase "and is picked more often" $ do
+      let pool = recordOutcome 3 2 True (admit 10 2 "h" [] one)
+          picks = [ fst <$> choose (fromIntegral i / 300) pool | i <- [0 .. 299 :: Int] ]
+      length (filter (== Just 2) picks) @?= 200
+  , testCase "a full pool drops the most used import without success" $ do
+      let pool = markUsed 2 $ recordOutcome 3 1 True $ admit 2 2 "h" [] one
+          pool' = admit 2 3 "h" [] pool
+      (Map.keys pool'.entries, pool'.evicted) @?= ([1, 3], 1)
+  , testCase "shares are caps" $ do
+      withinShare 0.1 0 100 10 @?= True
+      withinShare 0.1 1 100 10 @?= False
+      withinShare 0.1 0 0 1 @?= False
+      withinShare 0 0 100000 1 @?= False
+  ]
+  where one = admit 10 1 "h" [] emptyPool
+
+-- * Hub decisions
+
+hubConf :: HubConf
+hubConf = HubConf { reservationTimeout = 100, allowUnproven = False }
+
+build0 :: BuildReference
+build0 = BuildReference
+  { stateHash = Just (T.replicate 64 "a"), forkBlock = Just 10, echidnaVersion = "1", coverageEdges = True }
+
+helloFrom :: Text -> Hello
+helloFrom shard = helloWith shard token0 build0
+
+helloWith :: Text -> Text -> BuildReference -> Hello
+helloWith shard token build = Hello
+  { protocol = protocolVersion, token, shard, runId = "run of " <> shard, build, proven = True }
+
+-- | Feed inputs at the given times; returns the last effects.
+run :: HubState -> [(Double, Input)] -> (HubState, [Effect])
+run st = foldl (\(s, _) (now, input) -> step hubConf now input s) (st, [])
+
+-- | Shards a and b joined on connections 1 and 2, ready for imports.
+twoShards :: HubState
+twoShards = fst $ run (emptyHub "hub")
+  [ (0, Joined 1 (helloFrom "a")), (0, Received 1 (Ready 0 10))
+  , (0, Joined 2 (helloFrom "b")), (0, Received 2 (Ready 0 10)) ]
+
+offerOf, sequenceOf :: Int -> [Int] -> ShardMessage
+offerOf ident ps = Offer { offer = ident, handler = "h", points = PointSet (pts ps) }
+sequenceOf ident ps = Sequence
+  { offer = ident, handler = "h", points = PointSet (pts ps), txs = [call "deposit" 1], certificate = targetResult }
+
+imports :: Int -> [Effect] -> [Int]
+imports conn effects = [ n | Send c Import { number = n } <- effects, c == conn ]
+
+hubTests :: TestTree
+hubTests = testGroup "hub"
+  [ testCase "a delivered sequence goes to the other shards only" $ do
+      let (st1, offered) = run twoShards [(1, Received 1 (offerOf 7 [1, 2]))]
+          (st2, effects) = run st1 [(2, Received 1 (sequenceOf 7 [1, 2]))]
+      offered @?= [Send 1 (Wanted 7 2)]
+      assertBool "accepted" $ Send 1 (Accepted 7) `elem` effects
+      (imports 1 effects, imports 2 effects) @?= ([], [1])
+      st2.known @?= pts [1, 2]
+      snd (run st2 [(3, Received 2 (offerOf 8 [1, 2]))]) @?= [Send 2 (NotWanted 8 Nothing)]
+  , testCase "reserved points are refused with a time to retry, then free again" $ do
+      let (st, _) = run twoShards [(1, Received 1 (offerOf 7 [1]))]
+      snd (run st [(11, Received 2 (offerOf 8 [1]))]) @?= [Send 2 (NotWanted 8 (Just 90))]
+      snd (run st [(101, Received 2 (offerOf 8 [1]))]) @?= [Send 2 (Wanted 8 1)]
+  , testCase "an abandoned reservation is free at once" $
+      snd (run twoShards [ (1, Received 1 (offerOf 7 [1])), (2, Received 1 (Abandon 7 "failed"))
+                         , (3, Received 2 (offerOf 8 [1])) ]) @?= [Send 2 (Wanted 8 1)]
+  , testCase "an offer with one free point is wanted" $
+      snd (run twoShards [(1, Received 1 (offerOf 7 [1])), (2, Received 2 (offerOf 8 [1, 2]))])
+        @?= [Send 2 (Wanted 8 1)]
+  , testCase "after a timeout the first delivery wins" $ do
+      let (st, effects) = run twoShards
+            [ (1, Received 1 (offerOf 7 [1])), (200, Received 2 (offerOf 8 [1]))
+            , (201, Received 1 (sequenceOf 7 [1])), (202, Received 2 (sequenceOf 8 [1])) ]
+      effects @?= [Send 2 (NotWanted 8 Nothing)]
+      Map.size st.sequences @?= 1
+  , testCase "a sequence without a proof is refused" $ do
+      let noProof = Sequence
+            { offer = 7, handler = "h", points = PointSet (pts [1]), txs = [call "deposit" 1]
+            , certificate = object ["proof" .= ("unproven placeholder" :: Text)] }
+          (st, effects) = run twoShards [(1, Received 1 noProof)]
+      (effects, Map.size st.sequences) @?= ([Send 1 (NotWanted 7 Nothing)], 0)
+  , testCase "a slow shard gets only what it has room for, and loses nothing" $ do
+      let deliver i = (1, Received 1 (sequenceOf i [i]))
+          (st1, _) = run twoShards [(1, Received 2 (Ready 0 2))]
+          (st2, _) = run st1 (map deliver [1 .. 5])
+          (st3, more) = run st2 [(2, Received 2 (Ready 2 2))]
+      fmap (.cursor) (Map.lookup 2 st2.sessions) @?= Just 2
+      imports 2 more @?= [3, 4]
+      imports 2 (snd (run st3 [(3, Received 2 (Ready 4 2))])) @?= [5]
+  , testCase "a reconnecting shard goes on from its cursor" $ do
+      let (st, _) = run twoShards
+            [ (1, Received 1 (sequenceOf 1 [1])), (2, Left' 2), (3, Received 1 (sequenceOf 2 [2]))
+            , (4, Joined 3 (helloFrom "b")) ]
+      imports 3 (snd (run st [(5, Received 3 (Ready 1 10))])) @?= [2]
+  , testCase "the same process may reconnect over a dead connection, another one may not" $ do
+      let again = snd $ run twoShards [(1, Joined 3 (helloFrom "a"))]
+          other = snd $ run twoShards [(1, Joined 3 (helloFrom "a") { runId = "another process" })]
+      again @?= [Close 1, Send 3 (Welcome "hub")]
+      refusal other @?= Just "a shard named a is connected already"
+  , testCase "a shard with another build is refused" $ do
+      let refused change = refusal $ snd $ run twoShards [(1, Joined 3 (helloWith "c" token0 (change build0)))]
+      refused id @?= Nothing
+      refused (\b -> b { forkBlock = Just 11 }) @?= Just "fork block differs: the cluster has Just 10, this shard Just 11"
+      assertBool "state" $ isJust $ refused (\b -> b { stateHash = Just (T.replicate 64 "b") })
+      assertBool "version" $ isJust $ refused (\b -> b { echidnaVersion = "2" })
+      assertBool "edges" $ isJust $ refused (\b -> BuildReference b.stateHash b.forkBlock b.echidnaVersion False)
+  , testCase "a shard without a valid state hash is never matched, not even the first" $ do
+      forM_ [Nothing, Just "", Just "0x0"] $ \stateHash -> do
+        let hello = helloWith "c" token0 build0 { stateHash }
+            (st, effects) = run (emptyHub "hub") [(1, Joined 1 hello)]
+        assertBool (show stateHash) $ isJust (refusal effects)
+        (st.reference, Map.size st.sessions) @?= (Nothing, 0)
+  , testCase "an unproven build is refused" $
+      assertBool "refused" $ isJust $ refusal $ snd $
+        run (emptyHub "hub") [(1, Joined 1 (helloFrom "a") { proven = False })]
+  , testCase "breaks are grouped by handler and reason without its numbers" $ do
+      let st = breaksOf [ ("1", Just "Expected 5 == 7"), ("2", Just "Expected 123 == 0xff"), ("3", Just "Expected 5 != 7") ]
+      [ (g.count, g.firstBreak) | g <- Map.elems st.breaks ] @?= [(1, "3"), (2, "1")]
+  , testCase "breaks without a reason are all kept apart" $ do
+      let st = breaksOf [("1", Nothing), ("2", Nothing), ("3", Just " ")]
+      length st.breaks @?= 3
+      assertBool "shown" $ "reason unknown" `T.isInfixOf` T.pack (show (hubStatus 0 st))
+  , testCase "a break sent twice is acknowledged twice and counted once" $ do
+      let message = Break { breakId = "1", handler = "h", cause = Nothing, outcome = "Panic(1)", txs = [] }
+          (st, effects) = run twoShards [(1, Received 1 message), (2, Received 1 message)]
+      effects @?= [Send 1 (BreakAck "1")]
+      sum ((.count) <$> st.breaks) @?= 1
+  , testCase "numbers in names and property ids stay" $ do
+      withoutNumbers "token0: -12 > 0xAb3 (x1_2), 7e" @?= "token0: # > # (x1_2), #e"
+      withoutNumbers "LIQ-01: debt 5 left" @?= "LIQ-01: debt # left"
+      length (breaksOf [("1", Just "LIQ-01: debt 5"), ("2", Just "LIQ-02: debt 5"), ("3", Just "LIQ-01: debt 6")]).breaks @?= 2
+  , testCase "import mismatches show up in the status" $ do
+      let (st, _) = run twoShards [(1, Received 2 (Mismatch (MismatchReport 1 2 3 "d")))]
+      fmap (.mismatches) (Map.lookup "b" st.shards) @?= Just 1
+      assertBool "shown" $ "(\"import_mismatches\",Number 1.0)" `T.isInfixOf` T.pack (show (hubStatus 0 st))
+  ]
+  where
+    refusal effects = case [ r | Send _ (Rejected r) <- effects ] of { r:_ -> Just r; [] -> Nothing }
+    breaksOf bs = fst $ run twoShards
+      [ (1, Received 1 Break { breakId, handler = "h", cause, outcome = "Panic(1)", txs = [] }) | (breakId, cause) <- bs ]
+
+logTests :: TestTree
+logTests = testGroup "hub log"
+  [ testCase "a restarted hub has the same state" $ withSystemTempDirectory "hub" $ \dir -> do
+      let path = dir </> "hub.log"
+          (records, st) = history
+      openOk path >>= \(l, old) -> (old @?= []) >> appendLog l records >> closeLog l
+      (l, restored) <- openOk path
+      closeLog l
+      restored @?= records
+      foldl (flip applyRecord) (emptyHub "") restored @?= st { sessions = mempty, reservations = mempty }
+  , testCase "a cut-off last line is dropped, and the log goes on" $ withSystemTempDirectory "hub" $ \dir -> do
+      let path = dir </> "hub.log"
+          (records, _) = history
+      openOk path >>= \(l, _) -> appendLog l records >> closeLog l
+      whole <- BSC.readFile path
+      BSC.writeFile path (BSC.take (BSC.length whole - 10) whole)
+      (l, kept) <- openOk path
+      kept @?= init records
+      appendLog l [last records]
+      closeLog l
+      BSC.readFile path >>= (@?= whole)
+  , testCase "damage in the middle is an error" $ withSystemTempDirectory "hub" $ \dir -> do
+      let path = dir </> "hub.log"
+      BSC.writeFile path "{\"broken\n{\"type\":\"LogHub\",\"ident\":\"x\"}\n"
+      openLog path >>= either (const $ pure ()) (const $ assertFailure "opened a damaged log")
+  ]
+  where
+    openOk path = openLog path >>= either assertFailure pure
+    history =
+      let inputs = [ (0, Joined 1 (helloFrom "a")), (1, Received 1 (sequenceOf 1 [1, 2]))
+                   , (2, Received 1 Break { breakId = "1", handler = "h", cause = Just "r", outcome = "o", txs = [call "f" 1] })
+                   , (3, Received 1 (sequenceOf 2 [2, 3])), (4, Received 1 (Mismatch (MismatchReport 1 1 1 ""))) ]
+          go (s, rs) (now, i) = let (s', es) = step hubConf now i s in (s', rs <> [ r | Persist r <- es ])
+          (st, records) = foldl go (emptyHub "hub", []) inputs
+      in (LogHub "hub" : records, st)
+
+-- * Configuration
+
+configTests :: TestTree
+configTests = testGroup "configuration"
+  [ testCase "off without a cluster section" $ do
+      assertBool "off" $ not (isJust testConfig.clusterConf)
+      (env, _, _) <- prepare testConfig { solConf = (testConfig.solConf) { testMode = "assertion", disableSlither = True } }
+      assertBool "no state" $ not (isJust env.cluster)
+  , testCase "unknown keys and a token in the file are refused" $ do
+      decodes [] @?= True
+      decodes ["token" .= ("secret" :: Text)] @?= False
+      decodes ["wamrup" .= (1 :: Int)] @?= False
+      decodes ["importShare" .= (1.5 :: Double)] @?= False
+  , testCase "the placeholder minimizer needs allowUnproven" $ do
+      cfg <- shardConfig "a" 1
+      withToken $ \tokenFile -> do
+        let verdict change = either (const False) (const True) <$> checkCluster cfg (change (base cfg) { tokenFile = Just tokenFile })
+        verdict id >>= (@?= True)
+        verdict (\c -> c { allowUnproven = False }) >>= (@?= False)
+        verdict (\c -> c { hub = "ws://10.0.0.1:7700" }) >>= (@?= False)
+        verdict (\c -> c { hub = "ws://10.0.0.1:7700", allowInsecure = True }) >>= (@?= True)
+        verdict (\c -> c { hub = "wss://10.0.0.1:7700" }) >>= (@?= True)
+  ]
+  where
+    decodes extra = case eitherDecode @ClusterConf (encode (object (["hub" .= ("ws://127.0.0.1:1" :: Text), "shard" .= ("a" :: Text)] <> extra))) of
+      Right _ -> True
+      Left _ -> False
+    base cfg = maybe (error "no cluster") id cfg.clusterConf
+
+-- * One shard, without a hub
+
+token0 :: Text
+token0 = "a token for the tests"
+
+withToken :: (FilePath -> IO a) -> IO a
+withToken action = withSystemTempDirectory "token" $ \dir -> do
+  writeFile (dir </> "token") (T.unpack token0 <> "\n")
+  action (dir </> "token")
+
+shardConfig :: FilePath -> Int -> IO EConfig
+shardConfig name port = do
+  parsed <- parseConfig ("cluster/shard-" <> name <> ".yaml")
+  let cfg = parsed.econfig
+  pure cfg
+    { solConf = cfg.solConf { quiet = True, disableSlither = True }
+    , campaignConf = cfg.campaignConf { seed = Just 1, workers = Just 1 }
+    , clusterConf = (\c -> c { hub = "ws://127.0.0.1:" <> T.pack (show port), warmup = 0 }) <$> cfg.clusterConf }
+
+prepare :: EConfig -> IO (Env, VM Concrete, GenDict)
+prepare = prepareFile "cluster/lending.sol"
+
+prepareFile :: FilePath -> EConfig -> IO (Env, VM Concrete, GenDict)
+prepareFile path cfg = do
+  let file = path :| []
+  buildOutput <- compileContracts cfg.solConf file
+  (vm, env, dict) <- prepareContract cfg file buildOutput Nothing 1
+  pure (env, vm, dict)
+
+-- | Two modules of Echidna define the MonadThrow instance of RandT, and both
+-- are visible here, so this one has its own.
+newtype Random a = Random (RandT StdGen IO a)
+  deriving newtype (Functor, Applicative, Monad, MonadIO, MonadRandom)
+
+instance MonadThrow Random where
+  throwM = Random . liftIO . throwM
+
+type Worker = StateT WorkerState (ReaderT Env Random)
+
+worker :: (Env, VM Concrete, GenDict) -> Worker a -> IO a
+worker (env, _, dict) action =
+  evalRandT unwrapped (mkStdGen 1)
+  where Random unwrapped = runReaderT (evalStateT action initialWorkerState { genDict = dict }) env
+
+clusterOf :: Env -> ClusterEnv
+clusterOf env = maybe (error "no cluster") id env.cluster
+
+-- | Make the next step replay this import.
+queueImport :: ClusterEnv -> ImportedSequence -> IO ()
+queueImport cluster s = atomically $ do
+  modifyTVar' cluster.imports (<> pure s)
+  -- enough of a budget
+  raiseBudget cluster
+
+-- | Let the background thread do all it has to do, whatever its share.
+prepareOffers :: Env -> IO ()
+prepareOffers env = do
+  before <- (.minimizerCalls) <$> readTVarIO cluster.counters
+  atomically $ modifyTVar' cluster.counters $ \c -> c { checkCalls = c.checkCalls + 1000000 }
+  let go = backgroundStep env cluster >>= \more -> when more go
+  go
+  atomically $ modifyTVar' cluster.counters $ \c ->
+    c { checkCalls = c.checkCalls - 1000000, minimizerCalls = before }
+  where cluster = clusterOf env
+
+raiseBudget :: ClusterEnv -> STM ()
+raiseBudget cluster = modifyTVar' cluster.counters $ \c -> c { minimizerCalls = 100000 }
+
+-- | A position that priceDrop and liquidate turn into bad debt.
+opened, broken :: [Tx]
+opened = [call "deposit" 99, call "borrow" 74998]
+broken = opened <> [drop20, drop20, call "liquidate" 0]
+  where drop20 = basicTx "priceDrop" [AbiUInt 8 20] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
+
+shardTests :: TestTree
+shardTests = testGroup "shard"
+  [ testCase "own handlers get credit, foreign ones do not" $ do
+      s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+      let cluster = clusterOf env
+          corpusSize = Set.size <$> readIORef env.corpusRef
+      worker s $ void $ callseqFrom Generated (pure ()) vm [call "deposit" 1, call "deposit" 2]
+      corpusSize >>= (@?= 0)
+      c1 <- readTVarIO cluster.counters
+      (c1.sequenceCalls, c1.foreignCalls, c1.foreignOnlySequences) @?= (2, 2, 1)
+      -- still offered, cut after the call that found it
+      prepareOffers env
+      Just (candidate, _) <- popBest <$> readTVarIO cluster.candidates
+      (candidate.handler, candidate.target, length candidate.txs) @?= ("deposit(uint256)", 0, 1)
+      worker s $ void $ callseqFrom Generated (pure ()) vm [call "deposit" 1, call "addNoiseB" 5, call "deposit" 1]
+      corpusSize >>= (@?= 1)
+      c2 <- readTVarIO cluster.counters
+      (c2.sequenceCalls, c2.foreignCalls, c2.foreignOnlySequences) @?= (5, 4, 1)
+      C.foreignShare c2 @?= 0.8
+  , testCase "the startup corpus stays" $ do
+      s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+      worker s $ void $ callseqFrom StartupCorpus (pure ()) vm [call "deposit" 1]
+      readIORef env.corpusRef >>= (@?= 1) . Set.size
+  , testCase "an import is checked, pooled, and neither kept nor offered" $ do
+      -- shard a finds it, shard b replays it
+      finder@(envA, vmA, _) <- shardConfig "a" 1 >>= prepare
+      worker finder $ void $ callseqFrom Generated (pure ()) vmA opened
+      prepareOffers envA
+      promised <- candidatePoints (clusterOf envA) "borrow(uint256)"
+      assertBool "found something" $ Set.size promised > 10
+      s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+      let cluster = clusterOf env
+          import' n points = ImportedSequence { number = n, origin = "a", handler = "borrow(uint256)", points, txs = opened }
+          stepOnce = worker s $ clusterStep cluster (pure ()) vm (error "must not generate")
+      queueImport cluster (import' 1 promised) >> stepOnce
+      -- everything is covered now, which must not make the check blind or strict
+      queueImport cluster (import' 2 promised) >> stepOnce
+      pool <- readTVarIO cluster.pool
+      Map.keys pool.entries @?= [1, 2]
+      readIORef env.corpusRef >>= (@?= 0) . Set.size
+      length <$> readTVarIO cluster.findings >>= (@?= 0)
+      c <- readTVarIO cluster.counters
+      (c.importsReplayed, c.importMismatches, c.importCalls, c.checkCalls, c.foreignCalls) @?= (2, 0, 6, 2, 4)
+      -- promise a point of another function: covered before, but not by this call
+      worker s $ void $ callseqFrom Generated (pure ()) vm [call "addNoiseB" 5]
+      prepareOffers env
+      other <- candidatePoints cluster "addNoiseB(uint256)"
+      queueImport cluster (import' 3 (promised <> other)) >> stepOnce
+      c' <- readTVarIO cluster.counters
+      c'.importMismatches @?= 1
+      Map.keys . (.entries) <$> readTVarIO cluster.pool >>= (@?= [1, 2])
+      reports <- readTVarIO cluster.pendingMismatches
+      length reports @?= 1
+  , testCase "a break in a handler of another shard is reported with its reason" $ do
+      s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
+      let cluster = clusterOf env
+      queueImport cluster ImportedSequence { number = 1, origin = "b", handler = "liquidate(uint256)", points = mempty, txs = broken }
+      worker s $ clusterStep cluster (pure ()) vm (error "must not generate")
+      breaks <- Map.elems <$> readTVarIO cluster.pendingBreaks
+      [ (b.handler, b.reason, b.txs) | b <- breaks ]
+        @?= [("liquidate(uint256)", Just "LIQ-01: liquidation leaves bad debt", broken)]
+      tests <- traverse readIORef env.testRefs
+      [ getAssertionFunctionName t | t <- tests, didFail t, isAssertionTest t ] @?= ["liquidate"]
+  , testCase "generated sequences start with an import, and it is dropped after its trial" $ do
+      cfg <- shardConfig "b" 1
+      let cfg' = cfg { clusterConf = (\c -> c { poolProbability = 1, trialUses = 3 }) <$> cfg.clusterConf }
+      s@(env, vm, _) <- prepare cfg'
+      let cluster = clusterOf env
+          stepOnce = clusterStep cluster (pure ()) vm (pure [])
+      -- cover everything this shard can reach, so that nothing pays off
+      atomically $ modifyTVar' cluster.pool (admit 10 1 "h" [call "deposit" 1])
+      worker s $ do
+        stepOnce
+        ncalls <- gets (.ncalls)
+        -- 100 calls and the final check
+        when (ncalls /= 101) $ error (show ncalls)
+      uses <- fmap (.uses) . Map.lookup 1 . (.entries) <$> readTVarIO cluster.pool
+      uses @?= Just 1
+      worker s $ forM_ [1 .. 400 :: Int] $ const stepOnce
+      -- paid off or not, a fresh one that can no longer pay off must go
+      atomically $ writeTVar cluster.pool (admit 10 2 "h" [call "deposit" 1] emptyPool)
+      worker s $ forM_ [1 .. 3 :: Int] $ const stepOnce
+      pool <- readTVarIO cluster.pool
+      (Map.size pool.entries, pool.expired) @?= (0, 1)
+  , testCase "imports and minimizations stay within their share of the calls" $ do
+      s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+      let cluster = clusterOf env
+          generate = pure (replicate 100 (call "addNoiseB" 0))
+          stepOnce = clusterStep cluster (pure ()) vm generate
+          candidate = Candidate { txs = opened, target = 1, points = pts [1], handler = "borrow(uint256)" }
+      atomically $ do
+        forM_ [1 .. 1000] $ \n -> modifyTVar' cluster.imports
+          (<> pure ImportedSequence { number = n, origin = "a", handler = "h", points = mempty, txs = opened })
+        forM_ [1 .. 3] $ \n -> modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (n, candidate))
+      shares <- newIORef []
+      worker s $ forM_ [1 .. 160 :: Int] $ const $ do
+        stepOnce
+        c <- liftIO (readTVarIO cluster.counters)
+        liftIO $ do
+          void $ backgroundStep env cluster
+          c' <- readTVarIO cluster.counters
+          -- a minimization may start only when its whole budget fits into the
+          -- share, an attribution when its calls do
+          let needed = if c'.minimized > c.minimized then c.minimizerCalls + 200 else c'.minimizerCalls
+          when (c'.minimized > c.minimized || c'.minimizerCalls > c.minimizerCalls) $
+            assertBool "minimizer" $ fromIntegral needed <= (0.1 * fromIntegral (C.totalCalls c) :: Double)
+        liftIO $ modifyIORef' shares ((c.importCalls, C.totalCalls c) :)
+      seen <- readIORef shares
+      assertBool "imports" $ and [ fromIntegral i <= 0.1 * (fromIntegral total :: Double) | (i, total) <- seen ]
+      c <- readTVarIO cluster.counters
+      assertBool "some were replayed" $ c.importsReplayed > 10
+      c.minimized @?= 3
+      Map.size <$> readTVarIO cluster.pendingSequences >>= (@?= 3)
+      Set.size <$> readTVarIO cluster.minimizing >>= (@?= 0)
+  , testCase "each call gets the points it is the first to reach" $ do
+      s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
+      let cluster = clusterOf env
+          sequence' = [call "deposit" 99, call "deposit" 98, wait, call "borrow" 74998, call "borrow" 5]
+      worker s $ void $ callseqFrom Generated (pure ()) vm sequence'
+      [finding] <- toList <$> readTVarIO cluster.findings
+      missing <- Set.fromList <$> missingPoints env cluster.knownPoints
+      groups <- runReaderT (findingCalls vm finding.txs missing) env
+      -- no point twice, and none left over
+      Set.fromList (concatMap snd groups) @?= missing
+      sum (length . snd <$> groups) @?= Set.size missing
+      -- each call reaches what it gets, and none before it does
+      reached <- coverages env vm sequence'
+      forM_ groups $ \(ix, points) -> do
+        assertBool "reached" $ all (`Set.member` (reached !! ix)) points
+        assertBool "first" $ not $ any (`Set.member` Set.unions (take ix reached)) points
+      prepareOffers env
+      missingPoints env cluster.knownPoints >>= (@?= [])
+      offers <- drainCandidates <$> readTVarIO cluster.candidates
+      Set.fromList [ (c.target, Set.toList c.points) | c <- offers ] @?= Set.fromList [ (i, Set.toList (Set.fromList p)) | (i, p) <- groups ]
+      assertBool "ends with its target" $ all (\c -> length c.txs == c.target + 1) offers
+  , testCase "waits stay in place and are no foreign calls" $ do
+      s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
+      let cluster = clusterOf env
+          prefix = [call "deposit" 99, wait, wait, call "borrow" 74998]
+      worker s $ do
+        void $ callseqFrom Generated (pure ()) vm prefix
+        c <- liftIO $ readTVarIO cluster.counters
+        liftIO $ (c.sequenceCalls, c.waits, c.foreignCalls, C.foreignShare c) @?= (4, 2, 2, 1)
+      prepareOffers env
+      offers <- drainCandidates <$> readTVarIO cluster.candidates
+      [ c.txs | c <- offers, c.target == 3 ] @?= [prefix]
+  , testCase "a slow background thread loses the oldest findings and counts them" $ do
+      cfg <- shardConfig "a" 1
+      s@(env, vm, _) <- prepare cfg { clusterConf = (\c -> c { candidateQueueSize = 2 }) <$> cfg.clusterConf }
+      let cluster = clusterOf env
+      worker s $ forM_ [call "resetNoiseA" 0, call "addNoiseA" 0, call "deposit" 1, call "borrow" 1] $ \tx ->
+        callseqFrom Generated (pure ()) vm [tx]
+      findings <- toList <$> readTVarIO cluster.findings
+      [ f.txs | f <- findings ] @?= [[call "deposit" 1], [call "borrow" 1]]
+      dropped <- (.candidatesDropped) <$> readTVarIO cluster.counters
+      assertBool "counted" $ dropped >= 1
+  , testCase "the state survives a restart of the shard" $ withSystemTempDirectory "state" $ \dir -> do
+      (env, _, _) <- shardConfig "b" 1 >>= prepare
+      (env', _, _) <- shardConfig "b" 1 >>= prepare
+      let path = dir </> "state.json"
+          (old, new) = (clusterOf env, clusterOf env')
+          s = ImportedSequence { number = 5, origin = "a", handler = "h", points = pts [1], txs = opened }
+      atomically $ do
+        writeTVar old.cursor 5
+        writeTVar old.hubIdent (Just "hub")
+        writeTVar old.imports (pure s)
+        modifyTVar' old.pool (admit 10 4 "h" opened)
+      saveState path "hash" old
+      restoreState path "another hash" new
+      readTVarIO new.cursor >>= (@?= 0)
+      restoreState path "hash" new
+      readTVarIO new.cursor >>= (@?= 5)
+      readTVarIO new.imports >>= (@?= pure s)
+      poolCount <$> readTVarIO new.pool >>= (@?= 1)
+  , testCase "all shards of a build have the same state hash" $ do
+      (envA, vmA, _) <- shardConfig "a" 1 >>= prepare
+      (envB, vmB, _) <- shardConfig "b" 1 >>= prepare
+      a <- buildReference envA vmA
+      b <- buildReference envB vmB
+      a @?= b
+      assertBool "valid" $ validStateHash a.stateHash
+  ]
+  where
+    wait = Tx { call = NoCall, src = 0, dst = 0, gas = 0, gasprice = 0, value = 0, delay = (100, 7) }
+    drainCandidates q = maybe [] (\(c, rest) -> c : drainCandidates rest) (popBest q)
+    coverages env vm txs = runReaderT (go vm txs) env
+      where go _ [] = pure []
+            go v (tx:rest) = callCoverage v tx >>= \(reached, v') -> (reached :) <$> go v' rest
+    candidatePoints cluster name = go =<< readTVarIO cluster.candidates
+      where
+        go q = case popBest q of
+          Nothing -> assertFailure $ "no candidate for " <> T.unpack name
+          Just (c, rest) | c.handler == name -> pure c.points
+                         | otherwise -> go rest
+
+-- * Over the network
+
+testHub :: FilePath -> (HubOptions -> HubOptions) -> (Int -> IO a) -> IO a
+testHub dir change action = do
+  port <- newEmptyMVar
+  let options = change (defaultHubOptions dir token0)
+        { port = 0, statusInterval = 0.2, logLine = const (pure ())
+        , conf = HubConf { reservationTimeout = 600, allowUnproven = True } }
+  Async.withAsync (runHub options (putMVar port)) $ \hub -> do
+    p <- Async.race (Async.wait hub) (takeMVar port) >>= either (const $ assertFailure "the hub stopped") pure
+    action p
+
+-- | Poll until the condition holds.
+eventually :: String -> IO Bool -> Assertion
+eventually what condition = do
+  r <- timeout 30000000 loop
+  when (r /= Just ()) $ assertFailure $ "did not happen: " <> what
+  where loop = condition >>= \ok -> unless ok (threadDelay 50000 >> loop)
+
+-- | Run a fuzz worker of this shard next to its network thread.
+fuzzing :: FilePath -> (EConfig -> EConfig) -> Text -> Int -> (Env -> IO a) -> IO a
+fuzzing = fuzzingFile "cluster/lending.sol"
+
+fuzzingFile :: FilePath -> FilePath -> (EConfig -> EConfig) -> Text -> Int -> (Env -> IO a) -> IO a
+fuzzingFile file dir change name port action = do
+  cfg <- shardConfig (T.unpack name) port
+  (env, vm, dict) <- prepareFile file $ change cfg
+    { clusterConf = (\c -> c { tokenFile = Just (dir </> "token"), stateDir = Just (dir </> T.unpack name) }) <$> cfg.clusterConf }
+  writeFile (dir </> "token") (T.unpack token0)
+  stateRef <- newIORef initialWorkerState
+  let agent = FuzzerAgent
+        { fuzzerId = 0, covSlot = 0, initialVm = vm, initialDict = dict, initialCorpus = []
+        , testLimit = maxBound, stateRef, emitStopEvent = False }
+  withClusterAgent env $ Async.withAsync (runAgent agent env.bus env) $ \_ -> action env
+
+status :: Env -> IO HubStatus
+status env = readTVarIO (clusterOf env).hubStatus
+
+callsDone :: Env -> IO Int
+callsDone env = (.sequenceCalls) <$> readTVarIO (clusterOf env).counters
+
+networkTests :: TestTree
+networkTests = testGroup "network"
+  [ testCase "fuzzing goes on without the hub, and the shard comes back to it" $
+      withSystemTempDirectory "cluster" $ \dir -> do
+        -- both hubs must use the same port
+        port <- testHub (dir </> "probe") id pure
+        let samePort o = HubOptions
+              { dataDir = o.dataDir, token = o.token, host = o.host, port, tls = o.tls, insecure = o.insecure
+              , conf = o.conf, helloTimeout = o.helloTimeout, maxConnections = o.maxConnections, statusInterval = o.statusInterval, logLine = o.logLine }
+        fuzzing dir id "a" port $ \env -> do
+          let cluster = clusterOf env
+          calls0 <- callsDone env
+          eventually "fuzzing before there is a hub" $ (> calls0 + 200) <$> callsDone env
+          testHub (dir </> "hub") samePort $ \_ -> do
+            eventually "connected" $ (== Connected) <$> status env
+            eventually "a sequence was accepted" $ (> 0) . (.accepted) <$> readTVarIO cluster.counters
+          eventually "noticed" $ (/= Connected) <$> status env
+          calls1 <- callsDone env
+          eventually "fuzzing after the hub died" $ (> calls1 + 200) <$> callsDone env
+          -- a break found in the meantime
+          atomically $ modifyTVar' cluster.pendingBreaks $ Map.insert "b1"
+            C.BreakReport { breakId = "b1", handler = "h", reason = Nothing, outcome = "o", txs = opened }
+          testHub (dir </> "hub") samePort $ \_ -> do
+            eventually "connected again" $ (== Connected) <$> status env
+            eventually "the break arrived" $ null <$> readTVarIO cluster.pendingBreaks
+            files <- listDirectory (dir </> "hub" </> "breaks")
+            length files @?= 2
+            -- the other shard gets what was accepted before the restart
+            fuzzing dir id "b" port $ \envB ->
+              eventually "b imports it" $ (> 0) . (.importsReplayed) <$> readTVarIO (clusterOf envB).counters
+  , testCase "two shards find a bug that needs both" $ withSystemTempDirectory "cluster" $ \dir ->
+      testHub (dir </> "hub") id $ \port -> do
+        let only names cfg = cfg { solConf = cfg.solConf { methodFilter = Whitelist names } }
+            start = fuzzingFile "cluster/handoff.sol" dir
+        start (only ["Handoff.first()", "Handoff.second()"]) "a" port $ \envA ->
+          start (only ["Handoff.fire()"]) "b" port $ \envB -> do
+            -- b has fire(), so only b can find it, and only with an import of a
+            eventually "break" $ do
+              tests <- traverse readIORef envB.testRefs
+              pure $ any (\t -> isAssertionTest t && didFail t && getAssertionFunctionName t == "fire") tests
+            eventually "the hub has it" $ not . null <$> listDirectory (dir </> "hub" </> "breaks")
+            forM_ [envA, envB] $ \env -> do
+              c <- readTVarIO (clusterOf env).counters
+              c.importMismatches @?= 0
+  , testCase "a wrong token is refused, and fuzzing goes on" $ withSystemTempDirectory "cluster" $ \dir ->
+      testHub (dir </> "hub") (\o -> o { token = "a different token here" }) $ \port ->
+        fuzzing dir id "a" port $ \env -> do
+          eventually "refused" $ (== Refused "wrong token") <$> status env
+          calls <- callsDone env
+          eventually "fuzzing" $ (> calls + 200) <$> callsDone env
+  , testCase "a silent connection is closed after the hello timeout" $ withSystemTempDirectory "cluster" $ \dir ->
+      testHub (dir </> "hub") (\o -> o { helloTimeout = 0.3 }) $ \port -> do
+        let silent = withHubConnection (HubAddress False "127.0.0.1" port) Nothing $ \conn ->
+              receiveJSON conn :: IO HubMessage
+        r <- timeout 5000000 (Async.waitCatch =<< Async.async silent)
+        assertBool "closed" $ maybe False (either (const True) (const False)) r
+  , testCase "too much data before the hello is refused" $ withSystemTempDirectory "cluster" $ \dir ->
+      testHub (dir </> "hub") id $ \port -> do
+        let flood = withHubConnection (HubAddress False "127.0.0.1" port) Nothing $ \conn -> do
+              sendJSON conn (T.replicate 1000000 "x")
+              receiveJSON conn :: IO HubMessage
+        r <- timeout 5000000 (Async.waitCatch =<< Async.async flood)
+        assertBool "closed" $ maybe False (either (const True) (const False)) r
+  , testCase "TLS works with the pinned CA and fails with any other certificate" $
+      withSystemTempDirectory "cluster" $ \dir -> do
+        makeCertificate dir "good" "127.0.0.1"
+        makeCertificate dir "evil" "127.0.0.1"
+        makeCertificate dir "name" "10.9.9.9"
+        let serve name = \o -> o { tls = Just name }
+            load name = loadServerTls (dir </> name <> ".pem") (dir </> name <> ".key") >>= either assertFailure pure
+            connect port ca = do
+              r <- timeout 10000000 $ Async.waitCatch =<< Async.async (withHubConnection (HubAddress True "127.0.0.1" port) (Just (dir </> ca <> "-ca.pem")) $ \conn -> do
+                sendJSON conn (helloFrom "a")
+                receiveJSON conn :: IO HubMessage)
+              pure $ case r of { Just (Right Welcome {}) -> True; _ -> False }
+        good <- load "good"
+        name <- load "name"
+        testHub (dir </> "hub") (serve good) $ \port -> do
+          connect port "good" >>= assertBool "pinned CA"
+          connect port "evil" >>= assertBool "wrong CA" . not
+        testHub (dir </> "hub2") (serve name) $ \port ->
+          connect port "name" >>= assertBool "wrong host" . not
+  , testCase "the hub needs TLS beyond loopback" $ withSystemTempDirectory "cluster" $ \dir -> do
+      r <- Async.waitCatch =<< Async.async (runHub (defaultHubOptions dir token0) { host = "0.0.0.0", port = 0 } (const $ pure ()))
+      assertBool "refused" $ either (const True) (const False) r
+  ]
+
+-- | A CA and a certificate for the address, made with openssl.
+makeCertificate :: FilePath -> String -> String -> IO ()
+makeCertificate dir name address = do
+  let file suffix = dir </> name <> suffix
+      quiet args = do
+        (code, _, err) <- readProcessWithExitCode "openssl" args ""
+        when (show code /= "ExitSuccess") $ assertFailure $ "openssl: " <> err
+  writeFile (file ".ext") $ "subjectAltName=IP:" <> address <> "\n"
+  quiet ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=" <> name <> " CA"
+        , "-keyout", file "-ca.key", "-out", file "-ca.pem"]
+  quiet ["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" <> address, "-keyout", file ".key", "-out", file ".csr"]
+  quiet ["x509", "-req", "-days", "2", "-in", file ".csr", "-CA", file "-ca.pem", "-CAkey", file "-ca.key"
+        , "-CAcreateserial", "-extfile", file ".ext", "-out", file ".pem"]

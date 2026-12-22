@@ -167,10 +167,12 @@ tests:
     main: Spec.hs
     source-dirs: src/test
     dependencies:
+      - async
       - bytestring
       - data-dword
       - echidna
       - exceptions
+      - filepath
       - optics-core
       - primitive
       - process
@@ -180,6 +182,7 @@ tests:
       - tasty
       - tasty-hunit
       - tasty-quickcheck
+      - temporary
       - time
       - vector
       - yaml

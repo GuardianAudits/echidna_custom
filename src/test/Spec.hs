@@ -4,6 +4,7 @@ import Tests.ABIv2 (abiv2Tests)
 import Tests.Assertion (assertionTests)
 import Tests.Atomic (atomicTests)
 import Tests.Cheat (cheatTests)
+import Tests.Cluster (clusterTests)
 import Tests.Compile (compilationTests)
 import Tests.Config (configTests)
 import Tests.Coverage (coverageTests)
@@ -49,5 +50,6 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , sampleTests
            , foundryTestGenTests
            , cheatTests
+           , clusterTests
            , symbolicTests
            ]
