@@ -71,7 +71,7 @@ class Cluster(unittest.TestCase):
                               ("meminfo", "MemTotal: %d kB\nMemAvailable: %d kB" % (MEMORY, free))):
             with open(os.path.join(base, "proc", path), "w") as f:
                 f.write(content + "\n")
-        self.script(os.path.join(base, "bin/ps"), "echo sshd; echo '%s'" % processes)
+        self.script(os.path.join(base, "bin/ps"), "echo 1 sshd; echo 2 '%s'" % processes)
         return base
 
     def write_pool(self, *lines):
@@ -160,6 +160,11 @@ class Cluster(unittest.TestCase):
         self.assertEqual(self.claimed(), [])
         self.assertEqual(self.remains("good1"), [])
         self.assertFalse(os.path.exists(self.runs))
+        # whatever the user's configuration says
+        with open(os.path.join(self.hosts, "ssh.log")) as f:
+            for call in map(json.loads, f):
+                self.assertIn("StrictHostKeyChecking=yes", call)
+                self.assertIn("UpdateHostKeys=no", call)
 
     def test_too_few_hosts_start_nothing(self):
         for h in ("one", "two"):
@@ -299,7 +304,7 @@ class Cluster(unittest.TestCase):
             self.host(h)
         with open(os.path.join(self.suite, ".env"), "w") as f:
             f.write("KEY=" + SECRET + "\n")
-        self.write_pool("one", "two workers=2", "three", "four", "five")
+        self.write_pool("one", "two workers=2 rts=-M2G,-A16m", "three", "four", "five")
         # somebody else's Echidna
         other = os.path.join(self.dir, "other")
         os.mkdir(other)
@@ -314,7 +319,7 @@ class Cluster(unittest.TestCase):
         threading.Thread(target=node.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (node.shutdown(), node.server_close()))
         url = "http://127.0.0.1:%d/s3cret-from-the-command-line" % node.server_port
-        r = self.launch("--rpc-url", url, "--rpc-block", "16")
+        r = self.launch("--rpc-url", url, "--rpc-block", "16", "--cluster-rts", "-M3G", "--coverage-formats", "lcov")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         manifest = self.manifest()
         run, home = manifest["run"], os.path.join(self.runs, manifest["run"])
@@ -343,7 +348,11 @@ class Cluster(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.stat(os.path.join(s["dir"], secret)).st_mode), 0o600)
             self.assertIn(url, open(os.path.join(s["dir"], "env")).read())
             self.assertFalse(os.path.exists(os.path.join(s["dir"], "suite/.env")))
-        self.assertIn("--workers 2", open(os.path.join(manifest["shards"][1]["dir"], "run.sh")).read().replace("'", ""))
+        commands = [open(os.path.join(s["dir"], "run.sh")).read().replace("'", "") for s in manifest["shards"]]
+        self.assertIn("--workers 2", commands[1])
+        self.assertIn("+RTS -M2G -A16m -RTS", commands[1])
+        self.assertIn("+RTS -M3G -RTS", commands[0])
+        self.assertIn("--coverage-formats lcov", commands[0])
 
         # calls/s needs two lines in the shard's log
         self.eventually("calls/s", lambda: " - " not in self.control("--cluster-status", run).stdout, 60)
@@ -391,7 +400,8 @@ class Cluster(unittest.TestCase):
         for name, n in (("1-first", 1), ("3-fire", 3)):
             results = os.path.join(home, "results", name, "suite", "corpus-%d" % n)
             self.assertTrue(glob.glob(results + "/coverage/*.txt"), name)
-            self.assertTrue(glob.glob(results + "/covered.*.txt"), name)
+            self.assertTrue(glob.glob(results + "/covered.*.lcov"), name)
+            self.assertEqual(glob.glob(results + "/covered.*.txt"), [])
         self.assertTrue(glob.glob(os.path.join(home, "results/3-fire/suite/corpus-3/reproducers/*.txt")))
         self.assertIsNone(stranger.poll(), "the stop reached an unrelated process")
         self.eventually("the unrelated process goes on", lambda: fuzzing() > then, 30)
