@@ -17,6 +17,7 @@ module Echidna.Minimize.Search
   ) where
 
 import Control.Monad (foldM, void)
+import Data.Foldable (foldl')
 import Data.IORef
 import Data.List (sortBy)
 import Data.Map (Map)
@@ -24,6 +25,7 @@ import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Vector (Vector)
 import Data.Vector qualified as V
+import GHC.Clock (getMonotonicTime)
 
 import EVM.Types (VM(..), VMType(..), W256)
 
@@ -41,6 +43,7 @@ data Goal
 data Limits = Limits
   { spent :: !(IORef Int) -- ^ real calls replayed so far
   , limit :: !(IORef Int) -- ^ stop searching when 'spent' reaches this
+  , deadline :: !Double   -- ^ or at this time, see 'getMonotonicTime'
   }
 
 -- | The calls before the target, with the state before each of them and, last,
@@ -61,6 +64,12 @@ isReal tx = tx.call /= NoCall
 realCalls :: [Tx] -> Int
 realCalls = length . filter isReal
 
+-- | A line without anything unevaluated in its calls. Those would keep the line
+-- it was made from, with all its states, and that one the line before.
+evaluated :: Line -> Line
+evaluated line = foldl' (flip seq) () line.items `seq` foldl' wait () line.applied `seq` line
+  where wait () (t, b) = t `seq` b `seq` ()
+
 realIndices :: Line -> [Int]
 realIndices line = [ i | (i, tx) <- zip [0..] (V.toList line.items), isReal tx ]
 
@@ -77,10 +86,17 @@ appliedDelay before tx = if hasSelfdestructed before tx.dst then (0, 0) else tx.
 waitFor :: Wait -> Tx -> Tx
 waitFor wait tx = tx { call = NoCall, dst = tx.src, gas = 0, gasprice = 0, value = 0, delay = wait }
 
+exhausted :: Limits -> IO Bool
+exhausted limits = do
+  calls <- (>=) <$> readIORef limits.spent <*> readIORef limits.limit
+  late <- (>= limits.deadline) <$> getMonotonicTime
+  pure (calls || late)
+
 step :: Env -> Queries -> Limits -> VM Concrete -> Tx -> IO (VM Concrete)
 step env queries limits vm tx = do
   if isReal tx then modifyIORef' limits.spent (+ 1) else pure ()
-  compactVM . snd <$> execPrivate env queries vm tx
+  (_, vm') <- execPrivate env queries vm tx
+  pure $! compactVM vm'
 
 replayLine :: Env -> Queries -> Limits -> VM Concrete -> [Tx] -> IO Line
 replayLine env queries limits vm txs = do
@@ -131,7 +147,7 @@ dropUnneeded env queries limits line = do
     if not (isReal tx) then pure wait else do
       vm <- step env queries limits (line.states V.! i) wait
       pure $ if sameState base vm (line.states V.! (i + 1)) then wait else tx
-  pure line { items }
+  pure $! evaluated line { items }
 
 data Trial
   = Accepted !Line !(Maybe Int)
@@ -156,21 +172,21 @@ attempt env queries limits goal target line gone = go lo (line.states V.! lo) []
     _ -> line.applied V.! p
   itemAt p | p `Map.member` gone = waitFor (waitAt p) (line.items V.! p)
            | otherwise = line.items V.! p
-  accept p new = Line
+  accept p new = evaluated Line
     { items = V.imap (\i _ -> itemAt i) line.items
     , applied = V.imap (\i _ -> waitAt i) line.applied
     , states = V.concat [V.take (lo + 1) line.states, V.fromList (reverse new), V.drop (p + 1) line.states] }
   go p vm new = do
     base <- readBaseline env
-    broke <- (>=) <$> readIORef limits.spent <*> readIORef limits.limit
-    if | p > hi && sameState base vm (line.states V.! p) -> pure $ Accepted (accept p new) (Just p)
+    broke <- exhausted limits
+    if | p > hi && sameState base vm (line.states V.! p) -> pure $! (`Accepted` Just p) $! accept p new
        | p == n -> case goal of
            SameState -> pure $ Rejected (differences noMask (canonicalState base (line.states V.! p)) (canonicalState base vm))
            SameOutcome ok | broke -> pure OutOfBudget
                           | otherwise -> do
              modifyIORef' limits.spent (+ 1)
              outcome <- runTarget env queries vm target
-             pure $ if ok outcome then Accepted (accept p new) Nothing else Rejected []
+             pure $! if ok outcome then Accepted (accept p new) Nothing else Rejected []
        | broke && isReal (itemAt p) -> pure OutOfBudget
        | otherwise -> do
            vm' <- step env queries limits vm (itemAt p)

@@ -219,12 +219,17 @@ coveredOf env wanted = do
     if w < 0 || w >= size || b < 0 || b > 63 then pure False else (`testBit` b) <$> readPrimArray bm w
 
 -- | Drop what the next transaction resets anyway (see
--- "Echidna.Minimize.State"), so that a VM can be kept cheaply.
+-- "Echidna.Minimize.State"), so that a VM can be kept cheaply. The fields of a
+-- VM are lazy: the changed ones are evaluated here, or they would keep the old
+-- stack and memory.
 compactVM :: VM Concrete -> VM Concrete
-compactVM vm =
-  vm { state = vm.state { stack = [], memory = SymbolicMemory mempty, returndata = mempty, calldata = mempty }
+compactVM vm = state `seq` tx `seq`
+  vm { state
      , frames = []
      , traces = emptyEvents
      , logs = []
-     , tx = vm.tx { txReversion = mempty }
+     , tx
      }
+  where
+  state = vm.state { stack = [], memory = SymbolicMemory mempty, returndata = mempty, calldata = mempty }
+  tx = vm.tx { txReversion = mempty }

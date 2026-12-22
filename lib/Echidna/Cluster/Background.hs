@@ -15,6 +15,7 @@ import Data.Map.Strict qualified as Map
 import Data.Sequence (Seq(..))
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import GHC.Clock (getMonotonicTime)
 import UnliftIO.Exception (tryAny)
 
 import Echidna.Cluster.Breaks (minimizeBreak)
@@ -44,9 +45,11 @@ backgroundStep env cluster =
     Nothing -> pure False
     Just job -> True <$ runJob env cluster job
 
--- | Minimizing and attributing take turns, and each waits for its calls when it
--- is its turn: otherwise the cheap attributions would use up every call the
--- minimizer waits for, or a queue of minimizations would keep every new find
+-- | A find that still has its states goes first: it takes a call or two, and the
+-- states need much memory while it waits. Otherwise minimizing and attributing
+-- take turns, and each waits for its calls when it is its turn: the
+-- attributions that replay a whole sequence would use up every call the
+-- minimizer waits for, or a queue of minimizations would keep every find
 -- waiting. Breaks are few and go first among the minimizations. The newest find
 -- goes first among the finds, as the others are the easy ones of the start.
 nextJob :: ClusterEnv -> STM Job
@@ -78,18 +81,24 @@ nextJob cluster = do
       attributeOr other = readTVar cluster.findings >>= \case
         Empty -> other
         rest :|> finding -> do
-          let cost = if null finding.before then length finding.txs else length finding.before
+          let cheap = not (null finding.before)
+              cost = if cheap then length finding.before else length finding.txs
           afford cost
           writeTVar cluster.findings rest
           writeTVar cluster.counters c { minimizerCalls = c.minimizerCalls + cost }
-          writeTVar cluster.attributeNext False
+          unless cheap $ writeTVar cluster.attributeNext False
           pure (Attribute finding)
-  if attributeFirst then attributeOr (minimizeOr retry) else minimizeOr (attributeOr retry)
+  hasStates <- readTVar cluster.findings >>= \case
+    _ :|> finding -> pure (not (null finding.before))
+    Empty -> pure False
+  if attributeFirst || hasStates then attributeOr (minimizeOr retry) else minimizeOr (attributeOr retry)
 
 runJob :: Env -> ClusterEnv -> Job -> IO ()
 runJob env cluster = \case
   MinimizeBreak reserved b -> do
+    started <- getMonotonicTime
     used <- minimizeBreak env cluster.conf cluster.collector b
+    logJob env started used $ "the break of " <> T.unpack b.handler
     atomically $ do
       settle cluster reserved used
       modifyTVar' cluster.counters $ \c -> c { minimizerCalls = c.minimizerCalls + used }
@@ -97,6 +106,13 @@ runJob env cluster = \case
   Attribute finding -> tryAny (attribute env cluster finding) >>= \case
     Left e -> pushCampaignEvent env $ Failure $ "cluster: cannot attribute new coverage: " <> show e
     Right () -> pure ()
+
+-- | One line per minimization: they are the long jobs of this thread.
+logJob :: Env -> Double -> Int -> String -> IO ()
+logJob env started used what = do
+  ended <- getMonotonicTime
+  pushCampaignEvent env $ ServerLog $ "cluster: minimized " <> what <> ", " <> show used <> " calls in "
+    <> show (round (ended - started) :: Int) <> " s"
 
 -- | Give a reservation back, and remember what the minimization really took.
 settle :: ClusterEnv -> Int -> Int -> STM ()
@@ -134,11 +150,15 @@ attribute env cluster finding = do
 minimizeWanted :: Env -> ClusterEnv -> Int -> OfferId -> Candidate -> IO ()
 minimizeWanted env cluster reserved ident candidate = do
   let budget = cluster.conf.minimizerBudget
+  started <- getMonotonicTime
   -- a failure of the minimizer must not end the thread
   outcome <- tryAny $ runReaderT (runMinimizer budget cluster.initialVm candidate.txs candidate.target) env
   let (result, used) = case outcome of
         Right r -> r
         Left e -> (NotMinimized ("minimizer crashed: " <> T.pack (show e)), budget)
+  logJob env started used $ "a sequence of " <> T.unpack candidate.handler <> case result of
+    Shortened { txs } -> " from " <> show (length candidate.txs) <> " to " <> show (length txs) <> " calls"
+    NotMinimized why -> ", without success: " <> T.unpack why
   atomically $ do
     settle cluster reserved used
     modifyTVar' cluster.minimizing (Set.delete ident)

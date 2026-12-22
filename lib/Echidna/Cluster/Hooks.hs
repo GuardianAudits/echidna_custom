@@ -88,14 +88,22 @@ finishSequence cluster origin foundStates txs = getPOSIXTime >>= \now -> atomica
     isWait tx = case tx.call of NoCall -> True; _ -> False
 
 -- | The background thread attributes one at a time; when it does not keep up,
--- the oldest one goes.
+-- the oldest one goes. Only the newest keep their states, which need much
+-- memory; the others are replayed from the start.
 queueFinding :: ClusterEnv -> Finding -> STM ()
 queueFinding cluster finding = do
   waiting <- readTVar cluster.findings
   let queue = waiting |> finding
       excess = max 0 (Seq.length queue - cluster.conf.candidateQueueSize)
-  writeTVar cluster.findings (Seq.drop excess queue)
+      kept = Seq.drop excess queue
+      withoutStates = Seq.length kept - statesKept - 1
+  -- the ones before it have lost theirs already
+  writeTVar cluster.findings $! Seq.adjust' (\f -> f { before = [] } :: Finding) withoutStates kept
   countDrops cluster excess
+
+-- | How many of the waiting finds keep the states of their calls.
+statesKept :: Int
+statesKept = 32
 
 countDrops :: ClusterEnv -> Int -> STM ()
 countDrops cluster dropped = unless (dropped == 0) $

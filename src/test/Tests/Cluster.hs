@@ -51,7 +51,7 @@ import Echidna.Cluster.BreakKey
 import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary, handlerOf)
 import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent)
 import Echidna.Cluster.History
-import Echidna.Cluster.Hooks (isOwnCall, queueCandidate)
+import Echidna.Cluster.Hooks (isOwnCall, queueCandidate, queueFinding)
 import Echidna.Cluster.Hub.Files (openRecords)
 import Echidna.Cluster.Hub.Log
 import Echidna.Cluster.Hub.Server
@@ -632,23 +632,41 @@ shardTests = testGroup "shard"
       s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env
           candidate = Candidate { txs = opened, target = 1, points = pts [1], handler = "borrow(uint256)", foundAfter = 0 }
-          step = backgroundStep env cluster
           left = (,) <$> (length <$> readTVarIO cluster.findings) <*> (length . queueItems <$> readTVarIO cluster.wanted)
+          steps = mapM_ $ \expected -> do
+            backgroundStep env cluster >>= (@?= True)
+            left >>= (@?= expected)
       worker s $ forM_ [call "deposit" 1, call "borrow" 1] $ \tx -> callseqFrom Generated (pure ()) vm [tx]
+      finds <- readTVarIO cluster.findings
+      assertBool "the states are there" $ not (any (null . (.before)) finds)
+      let want n = forM_ [1 .. n] $ \i -> modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (i, candidate))
       atomically $ do
-        forM_ [1 .. 3] $ \n -> modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (n, candidate))
+        want 2
         -- far too few calls for the whole budget of one minimization
         modifyTVar' cluster.counters $ \c -> c { sequenceCalls = 1000 }
-      left >>= (@?= (2, 3))
-      step >>= (@?= True)
       left >>= (@?= (2, 2))
-      step >>= (@?= True)
-      left >>= (@?= (1, 2))
-      -- the newest went first
+      -- finds with states take a call each and go first, the newest before the others
+      steps [(1, 2)]
       waiting <- toList <$> readTVarIO cluster.findings
       [ f.txs | f <- waiting ] @?= [[call "deposit" 1]]
-      step >>= (@?= True)
-      left >>= (@?= (1, 1))
+      steps [(0, 2), (0, 1), (0, 0)]
+      -- those that have to be replayed take turns with the minimizations
+      atomically $ do
+        want 2
+        writeTVar cluster.findings ((\f -> f { before = [] } :: Finding) <$> finds)
+        writeTVar cluster.attributeNext False
+      steps [(2, 1), (1, 1), (1, 0), (0, 0)]
+  , testCase "only the newest finds keep their states" $ do
+      s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
+      let cluster = clusterOf env
+      worker s $ void $ callseqFrom Generated (pure ()) vm [call "deposit" 1]
+      find : _ <- toList <$> readTVarIO cluster.findings
+      atomically $ do
+        writeTVar cluster.findings mempty
+        forM_ [1 .. 100 :: Int] $ \n -> queueFinding cluster (find { foundAt = fromIntegral n } :: Finding)
+      finds <- toList <$> readTVarIO cluster.findings
+      [ f.foundAt | f <- finds ] @?= map fromIntegral [1 .. 100 :: Int]
+      [ f.foundAt | f <- finds, not (null f.before) ] @?= map fromIntegral [69 .. 100 :: Int]
   , testCase "finds from after the warmup are offered before the easy ones" $ do
       (env, _, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env

@@ -468,6 +468,12 @@ checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedT
     modifyIORef' times $ \(a, b) -> (a + judged - started, b + ended - judged)
   pure cert
 
+-- | A search that takes longer ends with the shortest sequence so far. The calls
+-- of a large suite can take so long that the call budget alone would keep the
+-- minimizer busy with one sequence for a quarter of an hour.
+searchSecondsAllowed :: Double
+searchSecondsAllowed = 120
+
 hashJSON :: ToJSON a => a -> Text
 hashJSON = hashBytes . LBS.toStrict . encode
 
@@ -604,7 +610,7 @@ minimizeInterrupted between criterion budget vm txs ix = do
     spent <- liftIO $ newIORef 0
     limit <- liftIO $ newIORef maxBound
     let
-      limits = Limits { spent, limit }
+      limits = Limits { spent, limit, deadline = started + searchSecondsAllowed }
       replayFull = do
         line <- replayLine env qs limits vm full
         modifyIORef' spent (+ 1)
