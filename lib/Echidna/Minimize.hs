@@ -59,8 +59,10 @@ module Echidna.Minimize
     -- * For tests and measurements
   , SearchReport(..)
   , minimizeWithReport
+  , minimizeInterrupted
   , Mask
   , checkMinimized
+  , checkInterrupted
   , compareStates
   , compareOutcomes
   ) where
@@ -332,15 +334,22 @@ checkMinimized
   :: Mask -> Env -> Criterion
   -> Int -- ^ how often to replay the full sequence
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
-checkMinimized mask env0 criterion fullRuns vm txs ix short =
-  newIORef (0, 0) >>= \times -> checkTimed times mask env0 criterion fullRuns vm txs ix short
+checkMinimized = checkInterrupted (pure ())
+
+-- | Runs an action before every replay of the full sequence but the first, so
+-- that a test can change what the replays see.
+checkInterrupted
+  :: IO () -> Mask -> Env -> Criterion -> Int
+  -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
+checkInterrupted between mask env0 criterion fullRuns vm txs ix short =
+  newIORef (0, 0) >>= \times -> checkTimed times between mask env0 criterion fullRuns vm txs ix short
 
 -- | Also adds up the seconds spent on replays with their comparison, and on
 -- the rest: hashing and describing the states.
 checkTimed
-  :: IORef (Double, Double) -> Mask -> Env -> Criterion -> Int
+  :: IORef (Double, Double) -> IO () -> Mask -> Env -> Criterion -> Int
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
-checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
+checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
   started <- liftIO getMonotonicTime
   (full, target) <- ExceptT . pure $ splitTarget txs ix
   shortInit <- case splitLast short of
@@ -351,7 +360,9 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   ExceptT . pure $ pinned env0
   env <- liftIO $ privateEnv env0
   qs <- liftIO newQueries
-  runs <- liftIO $ mapM (const $ replayFresh env qs vm full target) [1 .. max 1 fullRuns]
+  runs <- liftIO . forM [1 .. max 1 fullRuns] $ \n -> do
+    when (n > 1) between
+    replayFresh env qs vm full target
   shortRun <- liftIO $ replayFresh env qs vm shortInit target
   seen <- liftIO $ readQueries qs
   let
@@ -550,7 +561,14 @@ data SearchReport = SearchReport
 minimizeWithReport
   :: (MonadIO m, MonadThrow m, MonadReader Env m)
   => Criterion -> Int -> VM Concrete -> [Tx] -> Int -> m (MinimizeOutcome, Maybe SearchReport)
-minimizeWithReport criterion budget vm txs ix = do
+minimizeWithReport = minimizeInterrupted (pure ())
+
+-- | Runs an action between the two replays of the full sequence, so that a test
+-- can change what they see.
+minimizeInterrupted
+  :: (MonadIO m, MonadThrow m, MonadReader Env m)
+  => IO () -> Criterion -> Int -> VM Concrete -> [Tx] -> Int -> m (MinimizeOutcome, Maybe SearchReport)
+minimizeInterrupted between criterion budget vm txs ix = do
   env <- ask
   liftIO $ either ((, Nothing) . MinimizeFailed) id <$> guardedText "a replay failed" (run env)
   where
@@ -574,7 +592,7 @@ minimizeWithReport criterion budget vm txs ix = do
         outcome <- runTarget env qs (V.last line.states) target
         pure (line, outcome)
     (line, outcome) <- liftIO replayFull
-    (line', outcome') <- liftIO replayFull
+    (line', outcome') <- liftIO (between >> replayFull)
     replayed <- liftIO getMonotonicTime
     when (criterion == StrictState) . void . liftIO $
       resolveBaseline env strictSeconds [V.last line.states, outcome.after]
@@ -601,7 +619,7 @@ minimizeWithReport criterion budget vm txs ix = do
             , replaySeconds = replayed - started, searchSeconds = searched - replayed, checkSeconds, describeSeconds }
           firstProven _ [] = throwError "no sequence passed the final check, not even the full one"
           firstProven n ((_, (s, complete)) : rest) =
-            liftIO (checkTimed times noMask env0 criterion 1 vm txs ix s) >>= \case
+            liftIO (checkTimed times (pure ()) noMask env0 criterion 1 vm txs ix s) >>= \case
               Left why | null rest -> throwError $ "the final check rejected the full sequence: " <> why
                        | otherwise -> firstProven (n + fullReal + realCalls s) rest
               Right cert -> do
