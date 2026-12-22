@@ -10,7 +10,7 @@ cluster:
   hub: "ws://127.0.0.1:7700"
   shard: a
   # this example only runs on one host; see docs/cluster.md for a real one
-  allowUnproven: true
   warmup: 1
-  minimizerBudget: 200
+  # at least 4 * seqLen, or long sequences cannot be proven
+  minimizerBudget: 1000
   statsInterval: 1

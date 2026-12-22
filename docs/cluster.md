@@ -104,9 +104,8 @@ directory).
 
 - Imports are never kept in the corpus of the receiving shard.
 - A sequence is only shared with a proof that the shortened version ends in the
-  same result as the full one. A build without the proving minimizer refuses
-  to start unless `allowUnproven` is set on the shards and `--allow-unproven`
-  on the hub.
+  same result as the full one. The proof replays both, so `minimizerBudget` must
+  be at least four times `seqLen`; longer sequences are given up.
 - The hub gives a shard `--reservation-timeout` seconds (default 1800) to
   deliver a sequence it asked for; then another shard may do it.
 - Waits between the calls of a sequence are kept. They count neither as own nor

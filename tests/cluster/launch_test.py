@@ -83,7 +83,7 @@ class Cluster(unittest.TestCase):
         return subprocess.run(
             [ECHIDNA, "relay.sol", "--contract", "Relay", "--workers", "1", "--cluster-configs", prefix,
              "--cluster-pool", self.pool, "--cluster-ssh", self.ssh, "--cluster-dir", self.runs,
-             "--cluster-claim-cmd", self.claim_cmd, "--cluster-allow-unproven", *extra],
+             "--cluster-claim-cmd", self.claim_cmd, *extra],
             cwd=self.suite, env=env, capture_output=True, text=True, timeout=timeout)
 
     def control(self, option, run):

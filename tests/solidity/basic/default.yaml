@@ -181,7 +181,7 @@ cluster: null
 #   warmup: 300
 #   # largest share of all calls the minimizer may use
 #   minimizerShare: 0.1
-#   # calls allowed for one minimization
+#   # calls allowed for one minimization, at least 4 * seqLen
 #   minimizerBudget: 2000
 #   # largest share of all calls spent on replaying imports
 #   importShare: 0.1
