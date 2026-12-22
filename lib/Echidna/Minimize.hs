@@ -107,8 +107,6 @@ data StateDiff = StateDiff
   , otherSlots :: Int       -- ^ storage slots of every other contract
   , otherContracts :: Int   -- ^ contracts besides the harness that differ in anything
   , otherFields :: Int      -- ^ balances, nonces, code, block and cheatcode state
-  , fullStateHash :: Text   -- ^ canonical state in the full run
-  , diffHash :: Text        -- ^ of the list of differences
   , examples :: [Text]
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
@@ -125,8 +123,9 @@ data Certificate = Certificate
     -- budget ran out, or if only the check was run.
   , fullSequenceHash, minimizedSequenceHash :: Text -- ^ of the JSON, delays included
   , initialStateHash :: Text
-  , preStateHash :: Text         -- ^ before the target, in the shorter run
-  , postStateHash :: Text        -- ^ after the target, in the shorter run
+  , preStateHash, postStateHash :: Maybe Text
+    -- ^ before and after the target. Only for 'StrictState': the states are
+    -- not compared otherwise, and hashing them costs as much as many replays.
   , resultHash :: Text           -- ^ result kind, data, and what the test checks read
   , logsHash :: Text
   , coverageHash :: Text
@@ -136,10 +135,10 @@ data Certificate = Certificate
     -- depends on which slots were loaded before.
   , preStateDiff, postStateDiff :: StateDiff
   , forkValuesKnown :: Bool
-    -- ^ False if the RPC did not answer in time for some value that a call
-    -- wrote without reading it. With 'TargetResult' the state hashes may then
-    -- differ from another host's, and the differences may include writes of the
-    -- fork's own value. What the target does is compared all the same.
+    -- ^ False if the fork's value is not known for something that a call wrote
+    -- without reading it. The initial state's hash may then differ from another
+    -- host's, and the listed differences may include writes of the fork's own
+    -- value. What the target does is compared all the same.
   , queries :: [Text]            -- ^ kinds of outside queries during the replays
   , forkBlock :: Maybe Word64
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
@@ -221,10 +220,11 @@ initialStateHash vm = do
       pure $ maybe (Left "the initial state is not concrete") (Right . hashBytes) (serialize (canonicalState base vm))
 
 -- | How long to wait for fork values that a comparison of states needs, and
--- how long if they are only needed to describe a difference.
-strictSeconds, descriptionSeconds :: Int
+-- how long if only the hash of the initial state needs them. They are fetched
+-- once per campaign.
+strictSeconds, initialSeconds :: Int
 strictSeconds = 120
-descriptionSeconds = 3
+initialSeconds = 3
 
 splitLast :: [a] -> Maybe ([a], a)
 splitLast xs = case reverse xs of { [] -> Nothing; y : ys -> Just (reverse ys, y) }
@@ -310,10 +310,10 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   seen <- liftIO $ readQueries qs
   let
     strict = criterion == StrictState
-    resolve seconds = liftIO . fmap (either (const False) id) . trySync $
-      resolveBaseline env seconds (vm : concat [ [r.before, r.outcome.after] | r <- shortRun : runs ])
+    reached = concat [ [r.before, r.outcome.after] | r <- shortRun : runs ]
+    resolve seconds = liftIO . fmap (either (const False) id) . trySync . resolveBaseline env seconds
   -- Values that stay unknown count as different, so this cannot hide anything.
-  when strict $ void (resolve strictSeconds)
+  when strict $ void (resolve strictSeconds (vm : reached))
   base <- liftIO $ readBaseline env
   fullRun <- case runs of
     r : again -> do
@@ -344,16 +344,18 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   same "the coverage" covF covS [coverageKey]
   -- With 'TargetResult', the verdict is in. What follows describes the states.
   judged <- liftIO getMonotonicTime
-  known <- if strict then pure True else resolve descriptionSeconds
+  initialKnown <- resolve (if strict then strictSeconds else initialSeconds) [vm]
+  known <- (initialKnown &&) <$> resolve 0 reached
   described <- liftIO $ readBaseline env
   let canonical = canonicalState (if strict then base else described)
   initial <- bytesOf "the initial state" (canonical vm)
-  (preF, preS) <- both $ bytesOf "the state before the target" . canonical . (.before)
-  (postF, postS) <- both $ bytesOf "the state after the target" . canonical . (.outcome.after)
-  when strict $ do
+  (preStateHash, postStateHash) <- if not strict then pure (Nothing, Nothing) else do
+    (preF, preS) <- both $ bytesOf "the state before the target" . canonical . (.before)
+    (postF, postS) <- both $ bytesOf "the state after the target" . canonical . (.outcome.after)
     same "the state before the target" preF preS (keysOf (canonical fullRun.before ++ canonical shortRun.before))
     same "the state after the target" postF postS (keysOf (canonical fullRun.outcome.after ++ canonical shortRun.outcome.after))
-  let diff get hash = stateDiff env hash (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
+    pure (Just (hashBytes preS), Just (hashBytes postS))
+  let diff get = stateDiff env (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
       cert = Certificate
         { criterion
         , statement = statementOf criterion
@@ -364,16 +366,16 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
         , fullSequenceHash = hashJSON (full ++ [target])
         , minimizedSequenceHash = hashJSON short
         , initialStateHash = hashBytes initial
-        , preStateHash = hashBytes preS
-        , postStateHash = hashBytes postS
+        , preStateHash
+        , postStateHash
         , resultHash = hashBytes resS
         , logsHash = hashBytes logS
         , coverageHash = hashBytes covS
         , coveragePoints = Set.size shortRun.outcome.coverage
         , fullGas = fullRun.outcome.gasBurned
         , minimizedGas = shortRun.outcome.gasBurned
-        , preStateDiff = diff (.before) (hashBytes preF)
-        , postStateDiff = diff (.outcome.after) (hashBytes postF)
+        , preStateDiff = diff (.before)
+        , postStateDiff = diff (.outcome.after)
         , forkValuesKnown = known
         , queries = map (T.pack . show) (Set.toAscList seen)
         , forkBlock = env.cfg.rpcBlock <* env.cfg.rpcUrl
@@ -387,14 +389,12 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
 hashJSON :: ToJSON a => a -> Text
 hashJSON = hashBytes . LBS.toStrict . encode
 
-stateDiff :: Env -> Text -> [Difference] -> StateDiff
-stateDiff env fullStateHash ds = StateDiff
+stateDiff :: Env -> [Difference] -> StateDiff
+stateDiff env ds = StateDiff
   { harnessSlots = length [ () | k <- keys, isStorage k, k.account == harness ]
   , otherSlots = length [ () | k <- keys, isStorage k, k.account /= harness ]
   , otherContracts = Set.size (Set.fromList [ a | k <- keys, a@(Just _) <- [k.account], a /= harness ])
   , otherFields = length [ () | k <- keys, not (isStorage k) ]
-  , fullStateHash
-  , diffHash = hashBytes (BS8.pack (show ds))
   , examples = map (ppDifference "full" "minimized") (take 5 ds)
   }
   where

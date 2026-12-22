@@ -136,7 +136,8 @@ data Key = Key
   } deriving (Eq, Ord, Show)
 
 data Value
-  = Bytes !ByteString
+  = Word !W256 -- ^ the same as its 32 bytes, but cheap to compare
+  | Bytes !ByteString
   | Opaque !Text -- ^ not concrete; never equal to anything
   deriving (Show)
 
@@ -173,6 +174,7 @@ ppDifference l r d = ppKey d.key <> ": " <> l <> "=" <> val d.left <> ", " <> r 
   val = \case
     Nothing -> "<default>"
     Just (Opaque t) -> "<not concrete: " <> T.take 80 t <> ">"
+    Just (Word w) -> showT w
     Just (Bytes b)
       | BS.length b <= 64 -> hex b
       | otherwise -> hex (BS.take 32 b) <> "...(" <> showT (BS.length b) <> " bytes, " <> hashBytes b <> ")"
@@ -205,8 +207,9 @@ readBaseline env = case env.cfg.rpcUrl of
 -- | Fetch the fork's value of everything the given states changed without
 -- reading it first (a plain @x = 5@ does not load the slot), so that the
 -- canonical form does not depend on what a host happens to have loaded. Only
--- adds to the session's cache. Gives up after the given number of seconds,
--- and says whether everything is known now; what is not stays unknown.
+-- adds to the session's cache. Gives up after the given number of seconds, and
+-- says whether everything is known now; what is not stays unknown. With 0
+-- seconds it fetches nothing.
 resolveBaseline :: Env -> Int -> [VM Concrete] -> IO Bool
 resolveBaseline env seconds vms = case env.cfg.rpcUrl of
   Nothing -> pure True
@@ -281,17 +284,17 @@ blockEntries i b =
   [ g BlockCoinbase (addrValue b.coinbase)
   , g BlockTimestamp (wordValue b.timestamp)
   , g BlockNumber (wordValue b.number)
-  , g BlockPrevRandao (Bytes (word256Bytes b.prevRandao))
+  , g BlockPrevRandao (Word b.prevRandao)
   , g BlockGasLimit (shown b.gaslimit)
-  , g BlockBaseFee (Bytes (word256Bytes b.baseFee))
-  , g BlockMaxCodeSize (Bytes (word256Bytes b.maxCodeSize))
+  , g BlockBaseFee (Word b.baseFee)
+  , g BlockMaxCodeSize (Word b.maxCodeSize)
   , g BlockSchedule (shown b.schedule)
   ]
   where g f v = (Key i Nothing f 0, v)
 
 envEntries :: Int -> EVM.Env -> Entries
 envEntries i e =
-  [ (Key i Nothing EnvChainId 0, Bytes (word256Bytes e.chainId))
+  [ (Key i Nothing EnvChainId 0, Word e.chainId)
   , (Key i Nothing EnvFreshAddresses 0, shown e.freshAddresses)
   , (Key i Nothing EnvFreshGasVals 0, shown e.freshGasVals)
   ]
@@ -311,12 +314,17 @@ contractEntries base i a c = header ++ slotsOf AccOrigStorage zero c.origStorage
   header
     | headerIsBaseline = []
     | otherwise =
-        [ (k AccCode 0, codeValue c.code)
+        [ codeEntry
         , (k AccNonce 0, shown c.nonce)
         , (k AccBalance 0, wordValue c.balance)
         , (k AccExternal 0, shown c.external)
         , (k AccCollides 0, shown collides)
         ]
+  -- The kind of code is in the key, so that the code itself is not copied.
+  codeEntry = case c.code of
+    RuntimeCode (ConcreteRuntimeCode bs) -> (Key i (Just a) AccCode 0, Bytes bs)
+    InitCode bs (ConcreteBuf rest) -> (Key i (Just a) AccCode 1, Bytes (bs <> rest))
+    other -> (Key i (Just a) AccCode 2, Opaque (T.take 200 (showT other)))
   -- hevm's 'collision' also looks at whether the storage map has any key, even
   -- one holding zero. Only relevant if the account is otherwise empty.
   collides = c.nonce == Just 0 && hasNoCode c && case c.storage of
@@ -338,19 +346,13 @@ contractEntries base i a c = header ++ slotsOf AccOrigStorage zero c.origStorage
     Fork { slots } | c.external -> Map.lookup (a, s) slots
     _ -> Just 0
   slotsOf f baseOf = \case
-    ConcreteStore m -> [ (k f s, Bytes (word256Bytes v)) | (s, v) <- Map.toAscList m, baseOf s /= Just v ]
+    ConcreteStore m -> [ (k f s, Word v) | (s, v) <- Map.toAscList m, baseOf s /= Just v ]
     other -> [(k f 0, Opaque (T.take 200 (showT other)))]
-
-codeValue :: ContractCode -> Value
-codeValue = \case
-  RuntimeCode (ConcreteRuntimeCode bs) -> Bytes (BS.cons 0 bs)
-  InitCode bs (ConcreteBuf rest) -> Bytes (BS.cons 1 (bs <> rest))
-  other -> Opaque (T.take 200 (showT other))
 
 wordValue :: Expr EWord -> Value
 wordValue = \case
-  Lit w -> Bytes (word256Bytes w)
-  WAddr (LitAddr a) -> Bytes (word256Bytes (fromIntegral a))
+  Lit w -> Word w
+  WAddr (LitAddr a) -> Word (fromIntegral a)
   other -> Opaque (showT other)
 
 addrValue :: Expr EAddr -> Value
@@ -384,11 +386,11 @@ logEntries = zipWith one [0..]
   one i l = (Key 0 Nothing CallLog i, logValue l)
   logValue = \case
     LogEntry a (ConcreteBuf d) ts
-      | Bytes a' <- wordValue a, Just ts' <- traverse concrete ts ->
+      | Just a' <- concrete a, Just ts' <- traverse concrete ts ->
           Bytes $ frame (a' : d : ts')
     other -> Opaque (T.take 200 (showT other))
   concrete t = case wordValue t of
-    Bytes b -> Just b
+    Word w -> Just (word256Bytes w)
     _ -> Nothing
 
 -- | The parts of the finished VM which "Echidna.Test" reads to decide whether
@@ -417,23 +419,25 @@ differences masked = go
     GT -> [ Difference ky Nothing (Just vy) | not (masked ky) ] ++ go xs ys'
     EQ | sameValue vx vy || masked kx -> go xs' ys'
        | otherwise -> Difference kx (Just vx) (Just vy) : go xs' ys'
+  sameValue (Word a) (Word b) = a == b
   sameValue (Bytes a) (Bytes b) = a == b
   sameValue _ _ = False
 
 -- | The canonical bytes. 'Nothing' if something is not concrete. Every part
 -- is preceded by its length, so different lists give different bytes.
 serialize :: Entries -> Maybe ByteString
-serialize entries
-  | all (concrete . snd) entries = Just . LBS.toStrict . B.toLazyByteString $ foldMap one entries
-  | otherwise = Nothing
+serialize entries = LBS.toStrict . B.toLazyByteString . mconcat <$> traverse one entries
   where
-  concrete = \case { Bytes _ -> True; Opaque _ -> False }
-  one (k, v) = B.byteString $ frame
-    [ BS8.pack (show k.scope), maybe "" word160Bytes k.account, BS8.pack (show k.field)
-    , word256Bytes k.index, case v of { Bytes b -> b; Opaque _ -> "" } ]
+  one (k, v) = do
+    b <- case v of { Word w -> Just (word256Bytes w); Bytes b -> Just b; Opaque _ -> Nothing }
+    pure . foldMap framed $
+      [ BS8.pack (show k.scope), maybe "" word160Bytes k.account, BS8.pack (show k.field), word256Bytes k.index, b ]
 
 frame :: [ByteString] -> ByteString
-frame = BS.concat . concatMap (\b -> [LBS.toStrict (B.toLazyByteString (B.word64BE (fromIntegral (BS.length b)))), b])
+frame = LBS.toStrict . B.toLazyByteString . foldMap framed
+
+framed :: ByteString -> B.Builder
+framed b = B.word64BE (fromIntegral (BS.length b)) <> B.byteString b
 
 hashBytes :: ByteString -> Text
 hashBytes b = "0x" <> T.justifyRight 64 '0' (T.drop 2 (showT (keccak' b)))
