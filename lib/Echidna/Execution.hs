@@ -3,7 +3,7 @@
 
 module Echidna.Execution where
 
-import Control.Concurrent.STM (atomically, writeTChan)
+import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
 import Control.Monad (when, unless, forM_, foldM)
 import Control.Monad.Catch (MonadThrow(..))
@@ -32,12 +32,13 @@ import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..))
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
-import Echidna.Cluster.Hooks (finishSequence, reportBreak)
+import Echidna.Cluster.Breaks (collectBreak, collectFalsified)
+import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Types.Campaign
-import Echidna.Types.Cluster (SequenceOrigin(..))
+import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (coverageStats)
@@ -109,17 +110,25 @@ callseqFrom origin publishState vm txSeq = do
   let
     conf = env.cfg.campaignConf
     coverageEnabled = conf.coverageEnabled
+  -- the logs of the last call from before its revert was undone, which have the
+  -- reason of a failed assertion
+  logsRef <- liftIO $ newIORef []
+  let
+    optC = case env.breakCollector of
+      Nothing -> execTxOptC
+      Just _ -> execTxOptCObserving $ \vmi -> let !callLogs = vmi.logs in writeIORef logsRef callLogs
     execFunc = case origin of
       -- keep the state before the last call, to check what that call reaches
-      FromHub beforeLast -> \vmi tx -> liftIO (writeIORef beforeLast (Just vmi)) >> execTxOptC vmi tx
-      _ | coverageEnabled -> execTxOptC
+      FromHub beforeLast -> \vmi tx -> liftIO (writeIORef beforeLast (Just vmi)) >> optC vmi tx
+      _ | coverageEnabled -> optC
         | otherwise -> execTx
     isReplaying = case origin of StartupCorpus -> True; _ -> False
 
   -- Run each call sequentially. This gives us the result of each call
   -- and the new state
   let vm0 = resetTxTransientState vm
-  -- in a cluster it matters which calls found something
+  -- in a cluster it matters which calls found something, and each failed
+  -- assertion counts
   foundRef <- liftIO $ newIORef (0 :: Int, [])
   let
     watched vmi tx = do
@@ -128,9 +137,13 @@ callseqFrom origin publishState vm txSeq = do
       r <- execFunc vmi tx
       new <- gets (.newCoverage)
       modify' $ \ws -> ws { newCoverage = earlier || new }
-      liftIO $ modifyIORef' foundRef $ \(ix, found) -> (ix + 1, if new then ix : found else found)
+      (ix, _) <- liftIO $ readIORef foundRef
+      liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then ix : found else found)
+      callLogs <- liftIO $ readIORef logsRef
+      forM_ env.breakCollector $ \collector -> collectBreak collector callLogs (take (ix + 1) txSeq) tx (snd r)
       pure r
-  (results, vm', eventDiffs) <- evalSeq publishState vm0 (maybe execFunc (const watched) env.cluster) txSeq
+  (results, vm', eventDiffs) <- evalSeq publishState vm0 (maybe execFunc (const watched) env.breakCollector) txSeq
+  forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length txSeq)
 
   -- Update sample stats for any tracked functions. Off the hot path when
   -- no functions are sampled (the common case).
@@ -289,10 +302,18 @@ execTxOptC
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m, MonadThrow m)
   => VM Concrete -> Tx
   -> m (VMResult Concrete, VM Concrete)
-execTxOptC vm tx = do
+execTxOptC = execTxOptCObserving (const $ pure ())
+
+-- | 'execTxOptC' that shows the VM like 'execTxWithCovObserving'.
+execTxOptCObserving
+  :: (MonadIO m, MonadReader Env m, MonadState WorkerState m, MonadThrow m)
+  => (VM Concrete -> IO ())
+  -> VM Concrete -> Tx
+  -> m (VMResult Concrete, VM Concrete)
+execTxOptCObserving observe vm tx = do
   env <- ask
   slot <- gets (.covSlot)
-  ((res, grew), vm') <- runStateT (execTxWithCov (env.coverageSlots V.! slot) tx) (resetTxTransientState vm)
+  ((res, grew), vm') <- runStateT (execTxWithCovObserving observe (env.coverageSlots V.! slot) tx) (resetTxTransientState vm)
   let vm'' = clearTxBookkeeping vm'
   when grew $ do
     modify' $ \workerState ->
@@ -378,7 +399,7 @@ updateOpenTest vm reproducer test = do
                            , workerId
                            }
           pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
-          asks (.cluster) >>= mapM_ (\cluster -> reportBreak cluster vm test')
+          asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
           pure $ Just test'
 
         IntValue value' | value' > value -> do

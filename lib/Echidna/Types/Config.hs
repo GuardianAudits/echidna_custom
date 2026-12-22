@@ -22,7 +22,7 @@ import Echidna.SourceAnalysis.Slither (SlitherInfo)
 import Echidna.SourceMapping (CodehashMap)
 import Echidna.Types.Cache
 import Echidna.Types.Campaign (CampaignConf)
-import Echidna.Types.Cluster (ClusterConf, ClusterEnv)
+import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
 import Echidna.Types.InterWorker (Bus)
@@ -205,4 +205,6 @@ data Env = Env
 
   -- | Set when this process is a shard of a cluster.
   , cluster :: Maybe ClusterEnv
+  -- | Set in a cluster, and for a run whose breaks are compared with one.
+  , breakCollector :: Maybe BreakCollector
   }

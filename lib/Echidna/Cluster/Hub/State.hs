@@ -14,10 +14,8 @@ module Echidna.Cluster.Hub.State
   , ShardTally(..)
   , BreakGroup(..)
   , StoredBreak(..)
-  , BreakKey(..)
-  , BreakCause(..)
-  , breakKey
-  , withoutNumbers
+  , groupsByReason
+  , reasonText
   , emptyHub
   , step
   , applyRecord
@@ -25,20 +23,21 @@ module Echidna.Cluster.Hub.State
   ) where
 
 import Data.Aeson
-import Data.Char (isAlphaNum, isDigit, isHexDigit)
-import Data.List (find)
+import Data.List (find, partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
 
+import Echidna.Cluster.BreakKey
 import Echidna.Cluster.Protocol
 import Echidna.Types.Cluster hiding (foreignShare, totalCalls)
 import Echidna.Types.Coverage.PointId (CoveragePointId)
+import Echidna.Types.Tx (Tx)
 
 data HubConf = HubConf
   { reservationTimeout :: !Double
@@ -58,10 +57,14 @@ data HubState = HubState
     -- ^ Delivered by some shard
   , reservations :: !(Map (ShardName, OfferId) Reservation)
   , sequences :: !(Map Int ImportedSequence)
-  , breakIds :: !(Set Text)
-  , breaks :: !(Map BreakKey BreakGroup)
+  , breakIds :: !(Map Text Text)
+    -- ^ The group of each break
+  , breaks :: !(Map Text BreakGroup)
+    -- ^ By 'groupId'
   , sessions :: !(Map ConnId Session)
   , shards :: !(Map ShardName ShardTally)
+  , contacts :: !(Map ShardName Double)
+    -- ^ When each shard was last heard, not kept over a restart
   } deriving (Eq, Show)
 
 data Reservation = Reservation
@@ -82,59 +85,32 @@ data ShardTally = ShardTally
   { points :: !Int
     -- ^ Points this shard delivered first
   , sequences :: !Int
-  , breaks :: !Int
   , mismatches :: !Int
     -- ^ Imports that did not do there what was promised
   , latest :: !(Maybe ShardStats)
   } deriving (Eq, Show)
 
--- | Which breaks count as the same: equal handler and equal reason, apart from
--- the numbers in it. Without a reason nothing says that two breaks are the
--- same, so each one gets a group of its own.
-data BreakKey = BreakKey
-  { handler :: !Text
-  , sameAs :: !BreakCause
-  } deriving (Eq, Ord, Show)
-
-data BreakCause
-  = KnownReason !Text
-  | UnknownReason !Text
-    -- ^ Holds the id of the break
-  deriving (Eq, Ord, Show)
-
-breakKey :: BreakReport -> BreakKey
-breakKey b = BreakKey
-  { handler = b.handler
-  , sameAs = case b.reason of
-      Just reason | not (T.null (T.strip reason)) -> KnownReason (withoutNumbers reason)
-      _ -> UnknownReason b.breakId
-  }
-
--- | Replace every number, decimal or hexadecimal, by @#@: assertion texts
--- contain the compared values. A minus sign goes too. Digits that belong to a
--- name stay, as in @token0@ and in the property id @LIQ-01@: two properties
--- must not become one.
-withoutNumbers :: Text -> Text
-withoutNumbers = T.concat . go False
-  where
-    go inName t = case T.uncons t of
-      Nothing -> []
-      Just (c, rest)
-        | c == '-', Just (d, _) <- T.uncons rest, isDigit d, not inName -> go False rest
-        | isDigit c && not inName -> "#" : go False (T.drop (numberLength t) t)
-        | otherwise -> T.singleton c : go (isAlphaNum c || c == '_' || (c == '-' && inName)) rest
-    numberLength t = case T.takeWhile isHexDigit <$> T.stripPrefix "0x" t of
-      Just digits | not (T.null digits) -> 2 + T.length digits
-      _ -> T.length (T.takeWhile isDigit t)
-
+-- | Breaks with the same handler and reason.
 data BreakGroup = BreakGroup
-  { count :: !Int
+  { key :: !BreakKey
+  , reports :: !Int
+    -- ^ Sequences that were sent in
+  , hits :: !(Map (ShardName, Text) Int)
+    -- ^ How often each process ran into it
   , foundBy :: !(Set ShardName)
   , firstBreak :: !Text
+  , firstAt :: !Double
+  , lastAt :: !Double
+  , shortest :: !(Int, Text)
+    -- ^ Calls in the shortest sequence that was sent in, and its break
+  , minimized :: !(Maybe (Int, Text))
+    -- ^ Calls in the minimized sequence, and its break
   } deriving (Eq, Show)
 
 data StoredBreak = StoredBreak
   { shard :: !ShardName
+  , run :: !Text
+    -- ^ The process that found it
   , break' :: !BreakReport
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
@@ -157,6 +133,8 @@ data LogRecord
   | LogReference { build :: !BuildReference }
   | LogSequence { accepted :: !ImportedSequence, certificate :: !Value }
   | LogBreak { stored :: !StoredBreak }
+  | LogHits { shard :: !ShardName, run :: !Text, totals :: ![BreakHits] }
+  | LogMinimized { breakId :: !Text, handler :: !Text, txs :: ![Tx], certificate :: !Value }
   | LogMismatch { shard :: !ShardName, report :: !MismatchReport }
   deriving (Eq, Show, Generic)
 
@@ -170,10 +148,10 @@ instance FromJSON LogRecord where
 emptyHub :: Text -> HubState
 emptyHub hubId = HubState
   { hubId, reference = Nothing, known = mempty, reservations = mempty, sequences = mempty
-  , breakIds = mempty, breaks = mempty, sessions = mempty, shards = mempty }
+  , breakIds = mempty, breaks = mempty, sessions = mempty, shards = mempty, contacts = mempty }
 
 emptyTally :: ShardTally
-emptyTally = ShardTally 0 0 0 0 Nothing
+emptyTally = ShardTally 0 0 0 Nothing
 
 tally :: ShardName -> (ShardTally -> ShardTally) -> HubState -> HubState
 tally name f st = st { shards = Map.alter (Just . f . maybe emptyTally id) name st.shards }
@@ -185,17 +163,33 @@ applyRecord record st = case record of
   LogReference { build } -> let HubState {..} = st in HubState { reference = Just build, .. }
   LogSequence { accepted = s } ->
     let new = s.points Set.\\ st.known
-    in tally s.origin (\t -> ShardTally (t.points + Set.size new) (t.sequences + 1) t.breaks t.mismatches t.latest)
+    in tally s.origin (\t -> ShardTally (t.points + Set.size new) (t.sequences + 1) t.mismatches t.latest)
          (setSequences (Map.insert s.number s st.sequences) (st.known <> s.points))
   LogBreak { stored }
-    | stored.break'.breakId `Set.member` st.breakIds -> st
+    | stored.break'.breakId `Map.member` st.breakIds -> st
     | otherwise ->
         let b = stored.break'
-            merge new old = BreakGroup (old.count + new.count) (old.foundBy <> new.foundBy) old.firstBreak
-            group = BreakGroup { count = 1, foundBy = Set.singleton stored.shard, firstBreak = b.breakId }
-        in tally stored.shard (\t -> ShardTally t.points t.sequences (t.breaks + 1) t.mismatches t.latest)
-             (setBreaks (Set.insert b.breakId st.breakIds)
-                        (Map.insertWith merge (breakKey b) group st.breaks))
+            key = reportKey b
+            merge new old = BreakGroup
+              { key, reports = old.reports + 1, hits = Map.unionWith max new.hits old.hits
+              , foundBy = old.foundBy <> new.foundBy
+              , firstBreak = if new.firstAt < old.firstAt then new.firstBreak else old.firstBreak
+              , firstAt = min old.firstAt new.firstAt, lastAt = max old.lastAt new.lastAt
+              , shortest = min old.shortest new.shortest, minimized = old.minimized }
+            group = BreakGroup
+              { key, reports = 1, hits = Map.singleton (stored.shard, stored.run) 1
+              , foundBy = Set.singleton stored.shard, firstBreak = b.breakId, firstAt = b.foundAt, lastAt = b.foundAt
+              , shortest = (length b.txs, b.breakId), minimized = Nothing }
+        in setBreaks (Map.insert b.breakId (groupId key) st.breakIds) (Map.insertWith merge (groupId key) group st.breaks)
+  LogHits { shard, run, totals } ->
+    let count total g = g
+          { hits = Map.insertWith max (shard, run) total.hits g.hits
+          , lastAt = max g.lastAt total.lastAt, foundBy = Set.insert shard g.foundBy } :: BreakGroup
+    in setBreaks st.breakIds $ foldr (\total -> Map.adjust (count total) total.group) st.breaks totals
+  LogMinimized { breakId, txs } ->
+    let keep g = setMinimized g (Just $ maybe id min g.minimized (length txs, breakId))
+        setMinimized BreakGroup {..} m = BreakGroup { minimized = m, .. }
+    in setBreaks st.breakIds $ maybe id (Map.adjust keep) (Map.lookup breakId st.breakIds) st.breaks
   LogMismatch { shard } ->
     tally shard (\t -> t { mismatches = t.mismatches + 1 }) st
   where
@@ -209,7 +203,9 @@ step conf now input st0 = case input of
   Received conn message -> case Map.lookup conn st.sessions of
     -- closed in the meantime
     Nothing -> (st, [])
-    Just session -> received conn session message
+    Just session ->
+      let (st', effects) = received conn session message
+      in (st' { contacts = Map.insert session.shard now st'.contacts }, effects)
   where
   st = st0 { reservations = Map.filter ((> now) . (.expires)) st0.reservations }
 
@@ -233,7 +229,8 @@ step conf now input st0 = case input of
       mismatch = st.reference >>= \ref -> fmap (\(what, a, b) ->
           what <> " differs: the cluster has " <> a <> ", this shard " <> b) $
         find (\(_, a, b) -> a /= b)
-          [ ("Echidna version", ref.echidnaVersion, hello.build.echidnaVersion)
+          [ ("build", ref.buildHash, hello.build.buildHash)
+          , ("Echidna version", ref.echidnaVersion, hello.build.echidnaVersion)
           , ("fork block", tshow ref.forkBlock, tshow hello.build.forkBlock)
           , ("coverageEdges", tshow ref.coverageEdges, tshow hello.build.coverageEdges)
           , ("initial state", fromMaybe "none" ref.stateHash, fromMaybe "none" hello.build.stateHash) ]
@@ -241,7 +238,8 @@ step conf now input st0 = case input of
       welcome old =
         let first = [ LogReference hello.build | Nothing <- [st.reference] ]
             session = Session { shard = hello.shard, runId = hello.runId, cursor = 0, credit = 0 }
-            st' = tally hello.shard id $ foldr applyRecord st first
+            st' = (tally hello.shard id $ foldr applyRecord st first)
+              { contacts = Map.insert hello.shard now st.contacts }
         in ( st' { sessions = Map.insert conn session (foldr Map.delete st'.sessions old) }
            , map Persist first <> map Close old <> [Send conn (Welcome st.hubId)] )
 
@@ -281,18 +279,43 @@ step conf now input st0 = case input of
 
     Abandon { offer } -> (release session.shard offer, [])
 
-    Break { breakId, handler, cause, outcome, txs }
-      | breakId `Set.member` st.breakIds -> (st, [Send conn (BreakAck breakId)])
+    Break { breakId, handler, cause, outcome, logs, foundAt, txs }
+      | breakId `Map.member` st.breakIds -> (st, [acknowledge st breakId])
       | otherwise ->
           let record = LogBreak StoredBreak
-                { shard = session.shard, break' = BreakReport { breakId, handler, reason = cause, outcome, txs } }
-          in (applyRecord record st, [Persist record, Send conn (BreakAck breakId)])
+                { shard = session.shard, run = session.runId
+                , break' = BreakReport { breakId, handler, reason = cause, outcome, logs, foundAt, txs } }
+              st' = applyRecord record st
+          in (st', [Persist record, acknowledge st' breakId])
+
+    -- only what is new, as the log keeps every record
+    Hits { totals } ->
+      let new total = case Map.lookup total.group st.breaks of
+            Just g -> total.hits > Map.findWithDefault 0 (session.shard, session.runId) g.hits
+            Nothing -> False
+          record = LogHits { shard = session.shard, run = session.runId, totals = filter new totals }
+      in if any new totals then (applyRecord record st, [Persist record]) else (st, [])
+
+    MinimizedBreak { breakId, txs, certificate }
+      | Just g <- groupOf st breakId, isNothing g.minimized, not (null txs)
+      , isJust (certificateCriterion certificate) || conf.allowUnproven ->
+          let record = LogMinimized { breakId, handler = g.key.handler, txs, certificate }
+          in (applyRecord record st, [Persist record])
+      | otherwise -> (st, [])
 
     Mismatch { report } ->
       let record = LogMismatch { shard = session.shard, report }
       in (applyRecord record st, [Persist record])
 
     Stats { stats } -> (tally session.shard (\t -> t { latest = Just stats }) st, [])
+
+    where
+      groupOf s breakId = Map.lookup breakId s.breakIds >>= \g -> Map.lookup g s.breaks
+      -- one shard per group is asked, the one that found it first
+      acknowledge s breakId = Send conn $ BreakAck breakId $
+        case groupOf s breakId of
+          Just g -> isNothing g.minimized && g.firstBreak == breakId
+          Nothing -> False
 
   release shard offer = st { reservations = Map.delete (shard, offer) st.reservations }
 
@@ -313,6 +336,15 @@ pump st = (st { sessions = fst <$> served }, concatMap snd (Map.elems served))
 tshow :: Show a => a -> Text
 tshow = T.pack . show
 
+-- | The groups that count, and the breaks without a reason.
+groupsByReason :: HubState -> ([(Text, BreakGroup)], [(Text, BreakGroup)])
+groupsByReason st = partition (knownReason . (.key) . snd) (Map.toList st.breaks)
+
+reasonText :: BreakKey -> Text
+reasonText key = case key.sameAs of
+  KnownReason text -> text
+  UnknownReason _ -> "reason unknown"
+
 -- | Summary for the status file.
 hubStatus :: Double -> HubState -> Value
 hubStatus now st = object
@@ -322,22 +354,30 @@ hubStatus now st = object
   , "sequences" .= Map.size st.sequences
   , "reservations" .= Map.size (Map.filter ((> now) . (.expires)) st.reservations)
   , "import_mismatches" .= sum ((.mismatches) <$> st.shards)
-  , "breaks" .=
-      [ object [ "handler" .= key.handler, "reason" .= reasonText key.sameAs, "count" .= g.count
-               , "found_by" .= g.foundBy, "first" .= g.firstBreak ]
-      | (key, g) <- Map.toList st.breaks ]
+  -- the number of breaks is the number of groups; those without a reason may
+  -- or may not be the same as others, so they are not part of it
+  , "break_groups" .= length withReason
+  , "breaks" .= map groupStatus withReason
+  , "breaks_with_unknown_reason" .= map groupStatus without
   , "shards" .= Map.mapWithKey shardStatus st.shards
   ]
   where
-    reasonText = \case
-      KnownReason text -> text
-      UnknownReason _ -> "reason unknown"
+    (withReason, without) = groupsByReason st
+    groupStatus (ident, g) = object
+      [ "group" .= ident, "handler" .= g.key.handler
+      , "reason" .= reasonText g.key
+      , "reports" .= g.reports, "hits" .= sum g.hits, "found_by" .= g.foundBy
+      , "first_at" .= g.firstAt, "last_at" .= g.lastAt, "first" .= g.firstBreak
+      , "shortest" .= breakLength g.shortest, "minimized" .= (breakLength <$> g.minimized) ]
+    breakLength (calls, ident) = object [ "break" .= ident, "calls" .= calls ]
     connected = Set.fromList ((.shard) <$> Map.elems st.sessions)
     shardStatus name t = object
       [ "connected" .= (name `Set.member` connected)
+      , "seconds_since_contact" .= (round . (now -) <$> Map.lookup name st.contacts :: Maybe Int)
       , "points" .= t.points
       , "sequences" .= t.sequences
-      , "breaks" .= t.breaks
+      , "break_groups" .= length [ () | (_, g) <- withReason, name `Set.member` g.foundBy ]
+      , "breaks_with_unknown_reason" .= length [ () | (_, g) <- without, name `Set.member` g.foundBy ]
       , "import_mismatches" .= t.mismatches
       , "foreign_share" .= ((.foreignShare) <$> t.latest)
       , "stats" .= t.latest

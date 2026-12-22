@@ -7,38 +7,28 @@ module Echidna.Cluster.Hooks
   , mkCandidate
   , queueCandidate
   , isOwnCall
-  , handlerOf
-  , reportBreak
   , countShrink
   ) where
 
 import Control.Concurrent.STM
 import Control.Monad (unless)
-import Control.Monad.Reader (MonadIO, MonadReader, ask, liftIO, runReaderT)
+import Control.Monad.Reader (MonadIO, liftIO)
 import Data.ByteString qualified as BS
 import Data.List (foldl')
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (listToMaybe)
 import Data.Sequence ((|>))
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
-import Data.Text (Text)
-import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
 import Data.Vector qualified as V
-import UnliftIO.Exception (tryAny)
-
-import EVM.Types hiding (Env)
 
 import Echidna.ABI (encodeSig, hashSig, signatureCall)
-import Echidna.Cluster.Minimizer (breakReason)
+import Echidna.Cluster.Breaks (handlerOf, selectorBytes)
 import Echidna.Cluster.Pool (recordOutcome)
 import Echidna.Cluster.Queue (insertBounded)
-import Echidna.Events (decodeRevertMsg)
 import Echidna.Types.Cluster
-import Echidna.Types.Config (Env(..))
 import Echidna.Types.Coverage.PointId (CoveragePointId)
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOptimizationTest)
+import Echidna.Types.Test (EchidnaTest(..), TestState(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 
 -- | Whether this shard generates calls like this one.
@@ -51,15 +41,6 @@ isOwnCall cluster tx = case tx.call of
   NoCall -> True
   where
     own = Map.findWithDefault mempty tx.dst cluster.ownHandlers
-    selectorBytes = selector' . (.unFunctionSelector)
-    selector' w = BS.pack [ fromIntegral (w `div` (256 ^ i)) | i <- [3, 2, 1, 0 :: Int] ]
-
-handlerOf :: Tx -> Text
-handlerOf tx = case tx.call of
-  SolCall call -> encodeSig (signatureCall call)
-  SolCalldata bytes -> "calldata " <> T.pack (show (BS.take 4 bytes))
-  SolCreate _ -> "constructor"
-  NoCall -> "wait"
 
 -- | Account for an executed sequence, keep it for the hub if it found something,
 -- and decide whether it may enter the corpus.
@@ -127,40 +108,6 @@ queueCandidate cluster c = do
       (queue', dropped) = insertBounded cluster.conf.candidateQueueSize priority c queue
   writeTVar cluster.candidates queue'
   countDrops cluster dropped
-
--- | Queue a falsified test for the hub. The reason takes one replay of the
--- sequence; this happens at most once per test.
-reportBreak
-  :: (MonadIO m, MonadReader Env m)
-  => ClusterEnv
-  -> VM Concrete -- ^ After the last call
-  -> EchidnaTest
-  -> m ()
-reportBreak cluster vm test = unless (isOptimizationTest test) $ do
-  env <- ask
-  reason <- liftIO $ either (const Nothing) id <$>
-    tryAny (runReaderT (breakReason cluster.initialVm test.reproducer) env)
-  let
-    txs = test.reproducer
-    handler = case test.testType of
-      AssertionTest _ sig _ -> encodeSig sig
-      PropertyTest name _ -> name
-      CallTest name _ -> name <> maybe "" ((" in " <>) . handlerOf) (listToMaybe (reverse txs))
-      OptimizationTest name _ -> name
-      Exploration -> "exploration"
-    breakId = T.drop 2 . T.pack . show . keccak' . encodeUtf8 . T.pack $
-      show (cluster.conf.shard, handler, txs)
-    report = BreakReport { breakId, handler, reason, outcome = lastOutcome vm, txs }
-  liftIO $ atomically $ do
-    modifyTVar' cluster.pendingBreaks $ Map.insert breakId report
-    modifyTVar' cluster.counters $ \c -> c { breaksFound = c.breaksFound + 1 }
-
-lastOutcome :: VM Concrete -> Text
-lastOutcome vm = case vm.result of
-  Just (VMFailure (Revert (ConcreteBuf bs))) ->
-    fromMaybe ("revert with " <> T.pack (show (BS.length bs)) <> " bytes") (decodeRevertMsg True bs)
-  Just (VMFailure err) -> T.pack (show err)
-  _ -> "no revert"
 
 -- | Shrinking runs outside the call counters. Estimate it, so that the cost of
 -- breaks in foreign handlers stays visible.

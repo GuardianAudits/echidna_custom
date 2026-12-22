@@ -17,6 +17,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import UnliftIO.Exception (tryAny)
 
+import Echidna.Cluster.Breaks (minimizeBreak)
 import Echidna.Cluster.Hooks (mkCandidate, queueCandidate)
 import Echidna.Cluster.Minimizer
 import Echidna.Cluster.Points (markKnown, missingPoints)
@@ -28,7 +29,8 @@ import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Worker (pushCampaignEvent)
 
 data Job
-  = Minimize !OfferId !Candidate
+  = MinimizeBreak !BreakReport
+  | Minimize !OfferId !Candidate
   | Attribute !Finding
 
 backgroundLoop :: Env -> ClusterEnv -> IO ()
@@ -41,33 +43,43 @@ backgroundStep env cluster =
     Nothing -> pure False
     Just job -> True <$ runJob env cluster job
 
--- | What the hub waits for goes first, even if it has to wait for its budget:
+-- | Breaks are few and go first. Then what the hub waits for, even if it has to wait for its budget:
 -- otherwise the cheap attributions would use up every call it waits for.
 nextJob :: ClusterEnv -> STM Job
 nextJob cluster = do
   readTVar cluster.stopping >>= check . not
   c <- readTVar cluster.counters
   reserved <- readTVar cluster.minimizerReserved
-  let afford = check . withinShare cluster.conf.minimizerShare (c.minimizerCalls + reserved) (totalCalls c)
-  popBest <$> readTVar cluster.wanted >>= \case
-    Just ((ident, candidate), rest) -> do
-      let budget = cluster.conf.minimizerBudget
-      afford budget
-      writeTVar cluster.wanted rest
-      writeTVar cluster.minimizerReserved (reserved + budget)
-      modifyTVar' cluster.minimizing (Set.insert ident)
-      pure (Minimize ident candidate)
-    Nothing -> readTVar cluster.findings >>= \case
-      Empty -> retry
-      finding :<| rest -> do
-        let cost = length finding.txs
-        afford cost
-        writeTVar cluster.findings rest
-        writeTVar cluster.counters c { minimizerCalls = c.minimizerCalls + cost }
-        pure (Attribute finding)
+  let budget = cluster.conf.minimizerBudget
+      afford = check . withinShare cluster.conf.minimizerShare (c.minimizerCalls + reserved) (totalCalls c)
+      reserve = afford budget >> writeTVar cluster.minimizerReserved (reserved + budget)
+  readTVar cluster.collector.toMinimize >>= \case
+    b :<| rest -> do
+      reserve
+      writeTVar cluster.collector.toMinimize rest
+      pure (MinimizeBreak b)
+    Empty -> popBest <$> readTVar cluster.wanted >>= \case
+      Just ((ident, candidate), rest) -> do
+        reserve
+        writeTVar cluster.wanted rest
+        modifyTVar' cluster.minimizing (Set.insert ident)
+        pure (Minimize ident candidate)
+      Nothing -> readTVar cluster.findings >>= \case
+        Empty -> retry
+        finding :<| rest -> do
+          let cost = length finding.txs
+          afford cost
+          writeTVar cluster.findings rest
+          writeTVar cluster.counters c { minimizerCalls = c.minimizerCalls + cost }
+          pure (Attribute finding)
 
 runJob :: Env -> ClusterEnv -> Job -> IO ()
 runJob env cluster = \case
+  MinimizeBreak b -> do
+    used <- minimizeBreak env cluster.conf cluster.collector b
+    atomically $ do
+      modifyTVar' cluster.minimizerReserved (subtract cluster.conf.minimizerBudget)
+      modifyTVar' cluster.counters $ \c -> c { minimizerCalls = c.minimizerCalls + used }
   Minimize ident candidate -> minimizeWanted env cluster ident candidate
   Attribute finding -> tryAny (attribute env cluster finding) >>= \case
     Left e -> pushCampaignEvent env $ Failure $ "cluster: cannot attribute new coverage: " <> show e

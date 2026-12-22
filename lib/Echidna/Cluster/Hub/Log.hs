@@ -5,6 +5,7 @@
 module Echidna.Cluster.Hub.Log
   ( HubLog
   , openLog
+  , parseLog
   , appendLog
   , closeLog
   ) where
@@ -38,17 +39,23 @@ openLog :: FilePath -> IO (Either String (HubLog, [LogRecord]))
 openLog path = do
   exists <- doesFileExist path
   content <- if exists then BS.readFile path else pure ""
-  let (whole, cutOff) = BS.breakEnd (== 0x0a) content
-      parse (n, line) = either (\e -> Left $ path <> ", line " <> show n <> ": " <> e) Right (eitherDecodeStrict' line)
-  case traverse parse (zip [1 :: Int ..] (BSC.lines whole)) of
-    Left e -> pure $ Left $ "the hub log is damaged. " <> e
-    Right records -> do
-      when (not (BS.null cutOff)) $
-        withBinaryFile path ReadWriteMode $ \h -> hSetFileSize h (fromIntegral (BS.length whole))
+  case parseLog content of
+    Left e -> pure $ Left $ "the hub log is damaged. " <> path <> ", " <> e
+    Right (records, size) -> do
+      when (size < BS.length content) $
+        withBinaryFile path ReadWriteMode $ \h -> hSetFileSize h (fromIntegral size)
       handle <- openBinaryFile path AppendMode
       syncFile path
       syncDirectoryOf path
       pure $ Right (HubLog { path, handle }, records)
+
+-- | The records, and the length of the part they are from: a last line without
+-- an end is left out.
+parseLog :: BS.ByteString -> Either String ([LogRecord], Int)
+parseLog content = (, BS.length whole) <$> traverse parse (zip [1 :: Int ..] (BSC.lines whole))
+  where
+    (whole, _) = BS.breakEnd (== 0x0a) content
+    parse (n, line) = either (\e -> Left $ "line " <> show n <> ": " <> e) Right (eitherDecodeStrict' line)
 
 -- | Append records; returns when they are on disk.
 appendLog :: HubLog -> [LogRecord] -> IO ()

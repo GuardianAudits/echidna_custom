@@ -38,7 +38,9 @@ import UnliftIO.Async (race_, withAsync)
 import UnliftIO.Exception (Exception, finally, fromException, throwIO, tryAny)
 
 import Echidna.Cluster.Background (backgroundLoop)
+import Echidna.Cluster.Breaks (acknowledgeBreak, hitTotals, localKey, sendAgain)
 import Echidna.Cluster.Hooks (queueCandidate)
+import Echidna.Cluster.Isolated (withLocalBreaks)
 import Echidna.Cluster.Minimizer (minimizerProven)
 import Echidna.Cluster.Pool (ImportId, ImportPool, emptyPool)
 import Echidna.Cluster.Protocol
@@ -46,15 +48,18 @@ import Echidna.Cluster.Queue (emptyQueue, insertBounded, popBest, queueItems, qu
 import Echidna.Cluster.Setup
 import Echidna.Cluster.Transport
 import Echidna.Types.Cluster hiding (foreignShare, totalCalls)
-import Echidna.Types.Config (Env(..))
+import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Worker (pushCampaignEvent)
 
 -- | Run a campaign with the network thread next to it, if there is a cluster.
+-- An isolated shard gets its files for the breaks instead.
 -- Afterwards the thread gets a few seconds to deliver what is left.
 withClusterAgent :: Env -> IO a -> IO a
 withClusterAgent env campaign = case env.cluster of
-  Nothing -> campaign
+  Nothing | Just conf <- env.cfg.clusterConf, Just collector <- env.breakCollector ->
+              withLocalBreaks env conf collector campaign
+          | otherwise -> campaign
   Just cluster -> do
     let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
     build <- buildReference env cluster.initialVm
@@ -143,6 +148,7 @@ networkLoop env cluster build = do
                 writeTVar cluster.imports mempty
                 writeTVar cluster.pool emptyPool
               writeTVar cluster.cursor 0
+              sendAgain cluster.collector
               writeTVar cluster.hubIdent (Just hubId)
             writeTVar cluster.hubStatus Connected
           say $ "connected to hub " <> T.unpack hubId
@@ -167,6 +173,7 @@ networkLoop env cluster build = do
           Right message -> sendJSON conn message >> sender statsAt
           Left final -> do
             shardStats env cluster >>= sendJSON conn . Stats
+            atomically (hitTotals cluster.collector) >>= sendJSON conn . Hits
             when final $ atomically $ writeTVar cluster.stopping False
             now <- getMonotonicTime
             sender (now + fromIntegral cluster.conf.statsInterval)
@@ -177,7 +184,7 @@ networkLoop env cluster build = do
   statsDue clock statsAt = readTVar cluster.stopping >>= \case
     True -> do
       delivered <- (&&) <$> (null <$> readTVar cluster.pendingSequences)
-                        <*> (null <$> readTVar cluster.pendingBreaks)
+                        <*> (null <$> readTVar cluster.collector.pending)
       check delivered
       pure True
     False -> do
@@ -190,17 +197,25 @@ networkLoop env cluster build = do
 nextMessage
   :: ClusterEnv -> TVar Double -> TVar Int -> TVar (Set Text, Set OfferId) -> STM ShardMessage
 nextMessage cluster clock credit sent =
-  breakToSend `orElse` sequenceToSend `orElse` abandonToSend `orElse` mismatchToSend
+  breakToSend `orElse` minimizedToSend `orElse` sequenceToSend `orElse` abandonToSend `orElse` mismatchToSend
     `orElse` readyToSend `orElse` offerToSend
   where
   breakToSend = do
     (breaks, sequences) <- readTVar sent
-    pending <- readTVar cluster.pendingBreaks
+    pending <- readTVar cluster.collector.pending
     case Map.lookupMin (Map.withoutKeys pending breaks) of
       Nothing -> retry
       Just (ident, b) -> do
         writeTVar sent (Set.insert ident breaks, sequences)
         pure (breakMessage b)
+
+  -- if this one gets lost, the hub still has the full sequence
+  minimizedToSend = readTVar cluster.collector.pendingMinimized >>= \waiting ->
+    case Map.minViewWithKey waiting of
+      Nothing -> retry
+      Just ((breakId, (txs, certificate)), rest) -> do
+        writeTVar cluster.collector.pendingMinimized rest
+        pure MinimizedBreak { breakId, txs, certificate }
 
   sequenceToSend = do
     (breaks, sequences) <- readTVar sent
@@ -277,7 +292,8 @@ handleMessage cluster now credit = \case
     when (offer `Map.member` pending) $ do
       writeTVar cluster.pendingSequences (Map.delete offer pending)
       modifyTVar' cluster.counters $ \n -> n { accepted = n.accepted + 1 }
-  BreakAck { breakId } -> modifyTVar' cluster.pendingBreaks (Map.delete breakId)
+  BreakAck { breakId, minimize } -> acknowledgeBreak cluster.collector breakId $
+    minimize && (minimizerProven || cluster.conf.allowUnproven)
   Import { number, origin, handler, points = PointSet points, txs } -> do
     modifyTVar' credit (max 0 . subtract 1)
     cursor <- readTVar cluster.cursor
@@ -305,6 +321,8 @@ data SavedState = SavedState
   , imports :: ![ImportedSequence]
   , pool :: !ImportPool
   , breaks :: !(Map Text BreakReport)
+    -- ^ All that were found, for a hub that does not know them
+  , unsentBreaks :: !(Set Text)
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 saveState :: FilePath -> Text -> ClusterEnv -> IO ()
@@ -314,7 +332,8 @@ saveState path stateHash cluster = do
     cursor <- readTVar cluster.cursor
     imports <- toList <$> readTVar cluster.imports
     pool <- readTVar cluster.pool
-    breaks <- readTVar cluster.pendingBreaks
+    breaks <- Map.fromList . map (\k -> (k.report.breakId, k.report)) . Map.elems <$> readTVar cluster.collector.known
+    unsentBreaks <- Map.keysSet <$> readTVar cluster.collector.pending
     pure SavedState {..}
   encodeFile (path <.> "tmp") saved
   renameFile (path <.> "tmp") path
@@ -328,7 +347,10 @@ restoreState path stateHash cluster = do
       writeTVar cluster.cursor saved.cursor
       writeTVar cluster.imports (Seq.fromList saved.imports)
       writeTVar cluster.pool saved.pool
-      modifyTVar' cluster.pendingBreaks (<> saved.breaks)
+      -- not hit yet in this process
+      modifyTVar' cluster.collector.known $ \known -> Map.union known $ Map.fromList
+        [ (localKey b, KnownBreak { report = b, hits = 0, lastAt = b.foundAt }) | b <- Map.elems saved.breaks ]
+      modifyTVar' cluster.collector.pending (<> Map.restrictKeys saved.breaks saved.unsentBreaks)
     _ -> pure ()
 
 -- | Write the state regularly.

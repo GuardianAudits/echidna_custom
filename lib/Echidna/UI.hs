@@ -25,7 +25,7 @@ import Graphics.Vty.Input.Events
 import System.Console.ANSI (hNowSupportsANSI)
 import System.Signal
 import UnliftIO
-  ( MonadUnliftIO, IORef, newIORef, readIORef, hFlush, stdout , writeIORef, timeout)
+  ( atomically, MonadUnliftIO, IORef, newIORef, readIORef, hFlush, stdout , writeIORef, timeout)
 import UnliftIO.Concurrent hiding (killThread, threadDelay)
 
 import EVM.Fetch qualified
@@ -33,6 +33,7 @@ import EVM.Types (Addr, Contract, VM, VMType(Concrete), W256)
 
 import Echidna.ABI
 import Echidna.Campaign (spawnListener)
+import Echidna.Cluster.Breaks (breakSummary)
 import Echidna.Cluster.Setup (clusterStatus)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalStatus)
 import Echidna.Output.Corpus (saveCorpusEvent)
@@ -477,6 +478,7 @@ statusLine env states lastUpdateRef = do
           else ""
 
   clusterPart <- maybe (pure "") (fmap (", " <>) . clusterStatus) env.cluster
+  breaksPart <- maybe (pure "") (fmap ((", " <>) . unpack) . atomically . breakSummary) env.breakCollector
 
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)
     <> ", fuzzing: " <> show totalCalls <> "/" <> show env.cfg.campaignConf.testLimit
@@ -487,3 +489,4 @@ statusLine env states lastUpdateRef = do
     <> ", gas/s: " <> show gasPerSecond
     <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)
     <> clusterPart
+    <> breaksPart

@@ -38,6 +38,8 @@ data BuildReference = BuildReference
   { stateHash :: !(Maybe Text)
     -- ^ Digest of the state every sequence starts from. Computing it can fail,
     -- and such a shard is refused: nothing is known to match it.
+  , buildHash :: !Text
+    -- ^ Digest of all compiled code: equal builds have equal coverage points
   , forkBlock :: !(Maybe Word64)
   , echidnaVersion :: !Text
   , coverageEdges :: !Bool
@@ -64,7 +66,10 @@ data ShardMessage
   | Sequence { offer :: !OfferId, handler :: !Text, points :: !PointSet, txs :: ![Tx], certificate :: !Value }
   | Abandon { offer :: !OfferId, reason :: !Text }
     -- ^ No sequence will come; frees the reservation
-  | Break { breakId :: !Text, handler :: !Text, cause :: !(Maybe Text), outcome :: !Text, txs :: ![Tx] }
+  | Break { breakId :: !Text, handler :: !Text, cause :: !(Maybe Text), outcome :: !Text, logs :: ![Text], foundAt :: !Double, txs :: ![Tx] }
+  | Hits { totals :: ![BreakHits] }
+    -- ^ Totals since the process started, so they may be repeated
+  | MinimizedBreak { breakId :: !Text, txs :: ![Tx], certificate :: !Value }
   | Mismatch { report :: !MismatchReport }
   | Stats { stats :: !ShardStats }
   deriving (Eq, Show, Generic)
@@ -86,7 +91,8 @@ data HubMessage
     -- ^ With 'retryAfter' (seconds) the points are only reserved by another
     -- shard, which may still fail to deliver them.
   | Accepted { offer :: !OfferId }
-  | BreakAck { breakId :: !Text }
+  | BreakAck { breakId :: !Text, minimize :: !Bool }
+    -- ^ With 'minimize' the hub has no shorter sequence for this group
   | Import { number :: !Int, origin :: !ShardName, handler :: !Text, points :: !PointSet, txs :: ![Tx] }
   deriving (Eq, Show, Generic)
 
@@ -191,9 +197,11 @@ instance ToJSON BreakReport where
 
 instance FromJSON BreakReport where
   parseJSON v = parseJSON v >>= \case
-    Break { breakId, handler, cause, outcome, txs } -> pure BreakReport { breakId, handler, reason = cause, outcome, txs }
+    Break { breakId, handler, cause, outcome, logs, foundAt, txs } ->
+      pure BreakReport { breakId, handler, reason = cause, outcome, logs, foundAt, txs }
     _ -> fail "not a break"
 
 breakMessage :: BreakReport -> ShardMessage
 breakMessage b = Break
-  { breakId = b.breakId, handler = b.handler, cause = b.reason, outcome = b.outcome, txs = b.txs }
+  { breakId = b.breakId, handler = b.handler, cause = b.reason, outcome = b.outcome
+  , logs = b.logs, foundAt = b.foundAt, txs = b.txs }

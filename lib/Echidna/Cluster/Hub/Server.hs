@@ -12,8 +12,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, finally, throwIO)
-import Control.Monad (forM_, forever, unless, void)
-import Data.Aeson (encodeFile, toJSON)
+import Control.Monad (forM_, forever, void)
 import Data.Bits (xor, (.|.))
 import Data.IORef (writeIORef)
 import Data.List (foldl')
@@ -28,8 +27,6 @@ import Network.Socket (Socket)
 import Network.Socket qualified as Socket
 import Network.WebSockets qualified as WS
 import Network.WebSockets.Connection.PingPong (defaultPingPongOptions, withPingPong)
-import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
-import System.FilePath ((</>), (<.>))
 import System.Random (randomIO)
 import UnliftIO.Async (race_, withAsync)
 import UnliftIO.Concurrent (forkFinally)
@@ -37,11 +34,11 @@ import UnliftIO.Exception (tryAny)
 
 import EVM.Types (W256, keccak')
 
+import Echidna.Cluster.Hub.Files
 import Echidna.Cluster.Hub.Log
 import Echidna.Cluster.Hub.State
 import Echidna.Cluster.Protocol
 import Echidna.Cluster.Transport
-import Echidna.Types.Cluster (BreakReport(..), ImportedSequence(..), MismatchReport(..))
 
 data HubOptions = HubOptions
   { host :: String
@@ -63,7 +60,7 @@ data HubOptions = HubOptions
 defaultHubOptions :: FilePath -> Text -> HubOptions
 defaultHubOptions dataDir token = HubOptions
   { host = "127.0.0.1", port = 7700, dataDir, token, tls = Nothing, insecure = False
-  , conf = HubConf { reservationTimeout = 600, allowUnproven = False }
+  , conf = HubConf { reservationTimeout = 1800, allowUnproven = False }
   , helloTimeout = 10, maxConnections = 64, statusInterval = 5, logLine = putStrLn }
 
 data Hub = Hub
@@ -91,21 +88,16 @@ runHub options ready = do
     Nothing | not (isLoopback options.host) && not options.insecure ->
       throwIO $ userError "without a certificate the hub only listens on loopback (or use --insecure)"
     _ -> pure ()
-  createDirectoryIfMissing True (options.dataDir </> "breaks" </> "reproducers")
-  (hubLog, records) <- openLog (options.dataDir </> "hub.log") >>= either (throwIO . userError) pure
+  createHubDirectory options.dataDir
+  fresh <- newHubId
+  (hubLog, st) <- openRecords options.dataDir fresh >>= either (throwIO . userError) pure
   flip finally (closeLog hubLog) $ do
-    fresh <- newHubId
-    let start = [ LogHub fresh | null records ]
-    appendLog hubLog start
-    let st = foldl' (flip applyRecord) (emptyHub fresh) (records <> start)
-    -- a crash can fall between the log and the separate files
-    forM_ [ b | LogBreak b <- records ] $ writeBreak options.dataDir
     state <- newMVar st
     outboxes <- newTVarIO mempty
     nextConn <- newTVarIO 0
     let hub = Hub {..}
     options.logLine $ "hub " <> T.unpack st.hubId <> ": " <> show (Map.size st.sequences)
-      <> " sequences and " <> show (sum ((.count) <$> st.breaks)) <> " breaks from the log"
+      <> " sequences and " <> show (length st.breaks) <> " groups of breaks from the log"
     bracket (listenOn options.host options.port) Socket.close $ \listener -> do
       actual <- Socket.socketPort listener
       ready (fromIntegral actual)
@@ -206,18 +198,7 @@ feed hub input = do
   modifyMVar_ hub.state $ \st -> do
     let (st', effects) = step hub.options.conf now input st
         records = [ r | Persist r <- effects ]
-    appendLog hub.hubLog records
-    forM_ records $ \case
-      LogBreak { stored } -> do
-        writeBreak hub.options.dataDir stored
-        hub.options.logLine $ "BREAK " <> T.unpack stored.break'.handler <> ": "
-          <> maybe "reason unknown" T.unpack stored.break'.reason <> " (" <> T.unpack stored.shard <> ")"
-      LogMismatch { shard, report } ->
-        hub.options.logLine $ "IMPORT MISMATCH on " <> T.unpack shard <> ": " <> T.unpack report.detail
-      LogSequence { accepted } ->
-        hub.options.logLine $ "sequence " <> show accepted.number <> " from " <> T.unpack accepted.origin
-          <> ": " <> T.unpack accepted.handler <> ", " <> show (length accepted.txs) <> " calls"
-      _ -> pure ()
+    storeRecords hub.options.dataDir hub.hubLog hub.options.logLine records
     -- still under the lock, so that shards see messages in the order of the decisions
     forM_ effects $ \case
       Persist _ -> pure ()
@@ -236,23 +217,8 @@ statusLoop hub = forever $ do
   void $ tryAny $ do
     now <- getMonotonicTime
     st <- readMVar hub.state
-    let path = hub.options.dataDir </> "status.json"
-    encodeFile (path <.> "tmp") (hubStatus now st)
-    renameFile (path <.> "tmp") path
+    writeStatus hub.options.dataDir now st
   threadDelay (round (hub.options.statusInterval * 1000000))
-
--- | One file per break with everything about it, and its calls in the corpus
--- format, to be replayed with Echidna.
-writeBreak :: FilePath -> StoredBreak -> IO ()
-writeBreak dir stored = do
-  let name = T.unpack $ T.take 40 (T.map safe (T.takeWhile (/= '(') b.handler)) <> "-" <> T.take 16 b.breakId
-      b = stored.break'
-      safe c = if c `elem` ['a'..'z'] <> ['A'..'Z'] <> ['0'..'9'] <> "_" then c else '_'
-      write path content = do
-        exists <- doesFileExist path
-        unless exists $ encodeFile (path <.> "tmp") content >> renameFile (path <.> "tmp") path
-  write (dir </> "breaks" </> name <.> "json") (toJSON stored)
-  write (dir </> "breaks" </> "reproducers" </> name <.> "txt") (toJSON b.txs)
 
 -- | Comparison time does not depend on where the tokens differ.
 sameToken :: Text -> Text -> Bool

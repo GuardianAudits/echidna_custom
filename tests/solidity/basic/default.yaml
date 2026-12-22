@@ -171,6 +171,8 @@ cluster: null
 #   caFile: null
 #   # import cursor, pool and undelivered breaks. <corpusDir>/cluster when unset
 #   stateDir: null
+#   # no hub, only collect breaks the way a cluster does, into stateDir
+#   isolated: false
 #   # allow ws:// to a hub that is not on loopback
 #   allowInsecure: false
 #   # allow sharing sequences without a proof

@@ -16,8 +16,8 @@ echidna-hub --host 0.0.0.0 --port 7700 --data-dir hub \
 ```
 
 The data directory holds `hub.log` (everything the hub knows; a restarted hub
-continues from it), `breaks/` (one file per break, with the full sequence) and
-`status.json` (per shard: points, sequences, breaks, share of foreign calls).
+continues from it), `breaks/` (see below) and `status.json` (per shard: points,
+sequences, breaks, share of foreign calls).
 
 Without a certificate the hub only listens on loopback. `--insecure` lifts
 that; the sequences then cross the network in the clear.
@@ -56,6 +56,32 @@ cannot hash its initial state. The other keys, with their defaults, are in
 The token comes from `tokenFile` or `ECHIDNA_CLUSTER_TOKEN`, never from the
 config file or the command line.
 
+## Breaks
+
+A handler often checks many invariants, but its Echidna test is over after the
+first failure. So in a cluster every call that fails an assertion counts, also
+later ones, and also in handlers of other shards. Echidna's own test results
+do not change.
+
+Breaks with the same handler and the same reason are one group, whatever the
+numbers in the reason. The reason is the text of the last `Assert...Fail...`
+event of the call, or its revert text. The number of breaks is the number of
+groups. A break without any text has "unknown reason": such breaks may or may
+not be the same, so they are listed, but not added to that number.
+
+A shard reports a break once, with its full sequence and all events of the
+failed call; after that it only counts. For every group the hub keeps the
+number of reports and of hits, the shards, the first and the last time and the
+shortest sequence, and it asks one shard for a minimized sequence.
+
+- `breaks/*.json`: the report; `breaks/reproducers/*.txt`: its full sequence, in
+  the corpus format
+- `breaks/minimized/`: the same for minimized sequences
+
+With `isolated: true` in the section (and only `shard` besides it) a shard has
+no hub, but collects its breaks with the same code into the same files in
+`stateDir`. Use it to compare separate runs with a cluster.
+
 ## What to look at
 
 The status line of a shard ends with its cluster state:
@@ -72,8 +98,7 @@ The status line of a shard ends with its cluster state:
 
 A shard keeps fuzzing when the hub is away, and delivers its breaks when it is
 back. Its state is kept in `stateDir` (default: `cluster` in the corpus
-directory). Breaks are grouped by handler and assertion reason, ignoring the
-numbers in the reason; a break without a known reason stays on its own.
+directory).
 
 ## Limits
 
@@ -86,4 +111,8 @@ numbers in the reason; a break without a known reason stays on its own.
   deliver a sequence it asked for; then another shard may do it.
 - Waits between the calls of a sequence are kept. They count neither as own nor
   as foreign calls.
+- Only numbers are ignored in a reason. `true!=false` and `false!=true` are two
+  groups.
+- Without a reason a shard tells breaks of one handler apart by what the call
+  returned. Two plain `assert(...)` in one handler look the same to it.
 - `echidna-hub` is not built on Windows.

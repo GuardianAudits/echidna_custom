@@ -7,15 +7,18 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async qualified as Async
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom, RandT, StdGen, evalRandT, mkStdGen)
 import Control.Monad.Reader (MonadIO(..), ReaderT, runReaderT)
 import Control.Monad.State.Strict (StateT, evalStateT, gets)
-import Data.Aeson (FromJSON, ToJSON, Value, eitherDecode, encode, object, (.=))
+import Data.Aeson (FromJSON, ToJSON, Value(..), eitherDecode, encode, object, (.:), (.=))
+import Data.Aeson.Key qualified as Key
+import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (toList)
 import Data.IORef
+import Data.List (isSuffixOf)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -33,14 +36,18 @@ import Test.Tasty.QuickCheck (Gen, chooseInt, elements, forAll, listOf, oneof, t
 
 import EVM.ABI (AbiValue(..))
 import EVM.Solidity (CodeType(..))
-import EVM.Types (VM, VMType(Concrete))
+import EVM.Types (VM(..), VMType(Concrete))
 
 import Common (testConfig)
 import Echidna (prepareContract)
 import Echidna.ABI (GenDict)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Cluster.Background (backgroundStep)
+import Echidna.Cluster.BreakKey
+import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary)
 import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent)
+import Echidna.Cluster.Hooks (isOwnCall)
+import Echidna.Cluster.Hub.Files (openRecords)
 import Echidna.Cluster.Hub.Log
 import Echidna.Cluster.Hub.Server
 import Echidna.Cluster.Hub.State
@@ -53,21 +60,22 @@ import Echidna.Cluster.Setup (buildReference, checkCluster)
 import Echidna.Cluster.Transport
 import Echidna.Cluster.Worker (clusterStep, withinShare)
 import Echidna.Config (parseConfig)
+import Echidna.Exec (execTx)
 import Echidna.Execution (callseqFrom)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Cluster qualified as C
-import Echidna.Types.Cluster (Candidate(..), ClusterConf(..), ClusterEnv(..), Counters(..), Finding(..), HubStatus(..), ImportedSequence(..), MismatchReport(..), SequenceOrigin(..))
+import Echidna.Types.Cluster (BreakHits(..), Candidate(..), ClusterConf(..), ClusterEnv(..), Counters(..), Finding(..), HubStatus(..), ImportedSequence(..), MismatchReport(..), SequenceOrigin(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Coverage.PointId
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
-import Echidna.Types.Test (didFail, getAssertionFunctionName, isAssertionTest)
+import Echidna.Types.Test (EchidnaTest(..), didFail, getAssertionFunctionName, isAssertionTest)
 import Echidna.Types.Tx (Tx(..), TxCall(..), basicTx)
 
 clusterTests :: TestTree
 clusterTests = testGroup "Cluster"
-  [ protocolTests, queueTests, poolTests, hubTests, logTests, configTests, shardTests, networkTests ]
+  [ protocolTests, queueTests, poolTests, hubTests, logTests, configTests, shardTests, breakTests, networkTests ]
 
 -- * Protocol
 
@@ -90,13 +98,14 @@ protocolTests = testGroup "protocol"
       , Offer { offer = 1, handler = "deposit(uint256)", points = PointSet (pts [1, 2]) }
       , Sequence { offer = 1, handler = "h", points = PointSet (pts [1]), txs = [call "deposit" 5], certificate = targetResult }
       , Abandon { offer = 1, reason = "not deterministic" }
-      , Break { breakId = "id", handler = "h", cause = Just "LIQ-01: ü", outcome = "Panic(1)", txs = [call "liquidate" 0] }
-      , Break { breakId = "id", handler = "h", cause = Nothing, outcome = "Panic(1)", txs = [] }
+      , Break { breakId = "id", handler = "h", cause = Just "LIQ-01: ü", outcome = "Panic(1)", logs = ["A(1)", "ü"], foundAt = 1.5, txs = [call "liquidate" 0] }
+      , Break { breakId = "id", handler = "h", cause = Nothing, outcome = "Panic(1)", logs = [], foundAt = 0, txs = [] }
+      , Hits { totals = [BreakHits "g" 3 1.5] }, MinimizedBreak { breakId = "id", txs = [call "f" 1], certificate = targetResult }
       , Mismatch { report = MismatchReport { number = 1, missing = 2, promised = 3, detail = "d" } }
       ]
   , testCase "hub messages survive the wire" $ mapM_ roundTrips
       [ Welcome { hubId = "hub" }, Rejected { reason = "no" }, Wanted { offer = 1, wanted = 3 }
-      , NotWanted { offer = 1, retryAfter = Just 5 }, Accepted { offer = 1 }, BreakAck { breakId = "id" }
+      , NotWanted { offer = 1, retryAfter = Just 5 }, Accepted { offer = 1 }, BreakAck { breakId = "id", minimize = True }
       , Import { number = 4, origin = "a", handler = "h", points = PointSet (pts [9]), txs = [call "borrow" 1] } ]
   , testCase "only two criteria count as a proof" $ do
       certificateCriterion targetResult @?= Just "TargetResult"
@@ -172,7 +181,7 @@ hubConf = HubConf { reservationTimeout = 100, allowUnproven = False }
 
 build0 :: BuildReference
 build0 = BuildReference
-  { stateHash = Just (T.replicate 64 "a"), forkBlock = Just 10, echidnaVersion = "1", coverageEdges = True }
+  { stateHash = Just (T.replicate 64 "a"), buildHash = "0xb", forkBlock = Just 10, echidnaVersion = "1", coverageEdges = True }
 
 helloFrom :: Text -> Hello
 helloFrom shard = helloWith shard token0 build0
@@ -254,8 +263,9 @@ hubTests = testGroup "hub"
       refused id @?= Nothing
       refused (\b -> b { forkBlock = Just 11 }) @?= Just "fork block differs: the cluster has Just 10, this shard Just 11"
       assertBool "state" $ isJust $ refused (\b -> b { stateHash = Just (T.replicate 64 "b") })
+      assertBool "build" $ isJust $ refused (\b -> b { buildHash = "0xc" })
       assertBool "version" $ isJust $ refused (\b -> b { echidnaVersion = "2" })
-      assertBool "edges" $ isJust $ refused (\b -> BuildReference b.stateHash b.forkBlock b.echidnaVersion False)
+      assertBool "edges" $ isJust $ refused (\b -> BuildReference b.stateHash b.buildHash b.forkBlock b.echidnaVersion False)
   , testCase "a shard without a valid state hash is never matched, not even the first" $ do
       forM_ [Nothing, Just "", Just "0x0"] $ \stateHash -> do
         let hello = helloWith "c" token0 build0 { stateHash }
@@ -267,16 +277,42 @@ hubTests = testGroup "hub"
         run (emptyHub "hub") [(1, Joined 1 (helloFrom "a") { proven = False })]
   , testCase "breaks are grouped by handler and reason without its numbers" $ do
       let st = breaksOf [ ("1", Just "Expected 5 == 7"), ("2", Just "Expected 123 == 0xff"), ("3", Just "Expected 5 != 7") ]
-      [ (g.count, g.firstBreak) | g <- Map.elems st.breaks ] @?= [(1, "3"), (2, "1")]
-  , testCase "breaks without a reason are all kept apart" $ do
+      Set.fromList [ (g.reports, g.firstBreak) | g <- Map.elems st.breaks ] @?= Set.fromList [(1, "3"), (2, "1")]
+      number "break_groups" st @?= Just 2
+  , testCase "breaks without a reason are all kept apart, and not part of the total" $ do
       let st = breaksOf [("1", Nothing), ("2", Nothing), ("3", Just " ")]
       length st.breaks @?= 3
+      number "break_groups" st @?= Just 0
       assertBool "shown" $ "reason unknown" `T.isInfixOf` T.pack (show (hubStatus 0 st))
   , testCase "a break sent twice is acknowledged twice and counted once" $ do
-      let message = Break { breakId = "1", handler = "h", cause = Nothing, outcome = "Panic(1)", txs = [] }
+      let message = breakOf 5 "1" (Just "r") [call "f" 1]
           (st, effects) = run twoShards [(1, Received 1 message), (2, Received 1 message)]
-      effects @?= [Send 1 (BreakAck "1")]
-      sum ((.count) <$> st.breaks) @?= 1
+      effects @?= [Send 1 (BreakAck "1" True)]
+      sum ((.reports) <$> st.breaks) @?= 1
+  , testCase "the same break on two shards is one group, with one minimized sequence" $ do
+      let long = replicate 5 (call "f" 1)
+          minimized certificate = MinimizedBreak { breakId = "1", txs = [call "f" 1], certificate }
+          (st, effects) = run twoShards
+            [ (1, Received 1 (breakOf 5 "1" (Just "a is 5") long)), (2, Received 2 (breakOf 9 "2" (Just "a is 6") (drop 1 long))) ]
+          (st', _) = run st [(3, Received 1 (minimized targetResult))]
+      -- only the first one is asked to minimize it
+      [ e | e@Send {} <- effects ] @?= [Send 2 (BreakAck "2" False)]
+      [ (g.reports, sum g.hits, Set.toList g.foundBy, g.firstBreak, g.firstAt, g.lastAt, g.shortest, g.minimized) | g <- Map.elems st'.breaks ]
+        @?= [(2, 2, ["a", "b"], "1", 5, 9, (4, "2"), Just (1, "1"))]
+      -- one is enough, and it needs a proof
+      snd (run st' [(4, Received 1 (minimized targetResult))]) @?= []
+      snd (run st [(3, Received 1 (minimized Null))]) @?= []
+  , testCase "hits are totals: repeating them, a reconnect and a restart change nothing" $ do
+      let hits n = Hits [BreakHits { group = groupId (breakKey "h" (Just "r") ""), hits = n, lastAt = 20 }]
+          total st = sum [ sum g.hits | g <- Map.elems st.breaks ]
+          (st1, _) = run twoShards [(1, Received 1 (breakOf 5 "1" (Just "r") [])), (2, Received 1 (hits 7))]
+          (st2, again) = run st1 [(3, Received 1 (hits 7))]
+          (st3, _) = run st2 [(4, Left' 1), (5, Joined 3 (helloFrom "a")), (6, Received 3 (hits 9))]
+          -- another process of the same shard starts from zero
+          (st4, _) = run st3 [(7, Left' 3), (8, Joined 4 (helloFrom "a") { runId = "later" }), (9, Received 4 (hits 2))]
+      map total [st1, st2, st3, st4] @?= [7, 7, 9, 11]
+      again @?= []
+      [ g.lastAt | g <- Map.elems st4.breaks ] @?= [20]
   , testCase "numbers in names and property ids stay" $ do
       withoutNumbers "token0: -12 > 0xAb3 (x1_2), 7e" @?= "token0: # > # (x1_2), #e"
       withoutNumbers "LIQ-01: debt 5 left" @?= "LIQ-01: debt # left"
@@ -288,8 +324,16 @@ hubTests = testGroup "hub"
   ]
   where
     refusal effects = case [ r | Send _ (Rejected r) <- effects ] of { r:_ -> Just r; [] -> Nothing }
-    breaksOf bs = fst $ run twoShards
-      [ (1, Received 1 Break { breakId, handler = "h", cause, outcome = "Panic(1)", txs = [] }) | (breakId, cause) <- bs ]
+    breaksOf bs = fst $ run twoShards [ (1, Received 1 (breakOf 0 breakId cause [])) | (breakId, cause) <- bs ]
+
+breakOf :: Double -> Text -> Maybe Text -> [Tx] -> ShardMessage
+breakOf foundAt breakId cause txs = Break { breakId, handler = "h", cause, outcome = "Panic(1)", logs = ["Note()"], foundAt, txs }
+
+-- | A number in the status.
+number :: Text -> HubState -> Maybe Int
+number name st = case hubStatus 0 st of
+  Object o -> parseMaybe (.: Key.fromText name) o
+  _ -> Nothing
 
 logTests :: TestTree
 logTests = testGroup "hub log"
@@ -300,7 +344,7 @@ logTests = testGroup "hub log"
       (l, restored) <- openOk path
       closeLog l
       restored @?= records
-      foldl (flip applyRecord) (emptyHub "") restored @?= st { sessions = mempty, reservations = mempty }
+      foldl (flip applyRecord) (emptyHub "") restored @?= st { sessions = mempty, reservations = mempty, contacts = mempty }
   , testCase "a cut-off last line is dropped, and the log goes on" $ withSystemTempDirectory "hub" $ \dir -> do
       let path = dir </> "hub.log"
           (records, _) = history
@@ -321,7 +365,9 @@ logTests = testGroup "hub log"
     openOk path = openLog path >>= either assertFailure pure
     history =
       let inputs = [ (0, Joined 1 (helloFrom "a")), (1, Received 1 (sequenceOf 1 [1, 2]))
-                   , (2, Received 1 Break { breakId = "1", handler = "h", cause = Just "r", outcome = "o", txs = [call "f" 1] })
+                   , (2, Received 1 (breakOf 1 "1" (Just "r") [call "f" 1, call "f" 2]))
+                   , (2, Received 1 (Hits [BreakHits (groupId (breakKey "h" (Just "r") "")) 12 3]))
+                   , (2, Received 1 MinimizedBreak { breakId = "1", txs = [call "f" 2], certificate = targetResult })
                    , (3, Received 1 (sequenceOf 2 [2, 3])), (4, Received 1 (Mismatch (MismatchReport 1 1 1 ""))) ]
           go (s, rs) (now, i) = let (s', es) = step hubConf now i s in (s', rs <> [ r | Persist r <- es ])
           (st, records) = foldl go (emptyHub "hub", []) inputs
@@ -488,9 +534,18 @@ shardTests = testGroup "shard"
       let cluster = clusterOf env
       queueImport cluster ImportedSequence { number = 1, origin = "b", handler = "liquidate(uint256)", points = mempty, txs = broken }
       worker s $ clusterStep cluster (pure ()) vm (error "must not generate")
-      breaks <- Map.elems <$> readTVarIO cluster.pendingBreaks
+      breaks <- Map.elems <$> readTVarIO cluster.collector.pending
       [ (b.handler, b.reason, b.txs) | b <- breaks ]
         @?= [("liquidate(uint256)", Just "LIQ-01: liquidation leaves bad debt", broken)]
+      -- the hub asks for a shorter one, which goes next to it
+      atomically $ do
+        acknowledgeBreak cluster.collector (breakIdOf breaks) True
+        raiseBudget cluster
+        modifyTVar' cluster.counters $ \c -> c { checkCalls = 10000000 }
+      backgroundStep env cluster >>= assertBool "minimized"
+      minimized <- readTVarIO cluster.collector.pendingMinimized
+      Map.keys minimized @?= [breakIdOf breaks]
+      Map.size <$> readTVarIO cluster.collector.pending >>= (@?= 0)
       tests <- traverse readIORef env.testRefs
       [ getAssertionFunctionName t | t <- tests, didFail t, isAssertionTest t ] @?= ["liquidate"]
   , testCase "generated sequences start with an import, and it is dropped after its trial" $ do
@@ -613,6 +668,7 @@ shardTests = testGroup "shard"
       assertBool "valid" $ validStateHash a.stateHash
   ]
   where
+    breakIdOf breaks = case breaks of { b:_ -> b.breakId; [] -> "" }
     wait = Tx { call = NoCall, src = 0, dst = 0, gas = 0, gasprice = 0, value = 0, delay = (100, 7) }
     drainCandidates q = maybe [] (\(c, rest) -> c : drainCandidates rest) (popBest q)
     coverages env vm txs = runReaderT (go vm txs) env
@@ -624,6 +680,111 @@ shardTests = testGroup "shard"
           Nothing -> assertFailure $ "no candidate for " <> T.unpack name
           Just (c, rest) | c.handler == name -> pure c.points
                          | otherwise -> go rest
+
+-- * Breaks
+
+-- | Execute sequences of breaks.sol on a shard with this section.
+withBreaks :: (ClusterConf -> ClusterConf) -> ((Env, VM Concrete, GenDict) -> ([Tx] -> IO ()) -> IO a) -> IO a
+withBreaks change action = do
+  cfg <- shardConfig "a" 1
+  s@(_, vm, _) <- prepareFile "cluster/breaks.sol" cfg
+    -- it generates only one of the handlers
+    { solConf = cfg.solConf { methodFilter = Whitelist ["Breaks.check(uint256)"] }
+    , clusterConf = change <$> cfg.clusterConf }
+  action s (worker s . void . callseqFrom Generated (pure ()) vm)
+
+collectorOf :: Env -> C.BreakCollector
+collectorOf env = maybe (error "no collector") id env.breakCollector
+
+groupsOf :: Env -> IO (Set.Set (Text, Maybe Text, Int))
+groupsOf env = do
+  known <- readTVarIO (collectorOf env).known
+  pure $ Set.fromList [ (k.report.handler, withoutNumbers <$> k.report.reason, k.hits) | k <- Map.elems known ]
+
+breakTests :: TestTree
+breakTests = testGroup "breaks"
+  [ testCase "every reason of a handler counts, also when its test is over" $ withBreaks id $ \(env, _, _) execute -> do
+      -- 1, 2 and 3 use the same gas
+      execute [call "check" 3, call "check" 1, call "check" 9]
+      execute [call "check" 2, call "check" 3, call "check" 3]
+      groupsOf env >>= (@?= Set.fromList
+        [ ("check(uint256)", Just "INV-01: debt", 3), ("check(uint256)", Just "INV-02: fees", 1)
+        , ("check(uint256)", Just "INV-03: gone", 1) ])
+      reports <- Map.elems <$> readTVarIO (collectorOf env).pending
+      Set.fromList [ (b.reason, length b.txs) | b <- reports ]
+        @?= Set.fromList [(Just "INV-01: debt", 1), (Just "INV-02: fees", 2), (Just "INV-03: gone", 1)]
+      -- the events of the call are there although it reverted
+      forM_ reports $ \b -> assertBool (show b.logs) $ "Note(\"seen\", 7)" `elem` b.logs && length b.logs == 2
+      -- Echidna's own test still ends at its first failure
+      tests <- traverse readIORef env.testRefs
+      [ length t.reproducer | t <- tests, didFail t, isAssertionTest t, getAssertionFunctionName t == "check" ] @?= [1]
+  , testCase "the three calls really use the same gas" $ withBreaks id $ \(env, vm, _) _ -> do
+      used <- forM [1, 2, 3] $ \n -> do
+        (_, after) <- runReaderT (execTx vm (call "check" n)) env
+        pure (after.burned - vm.burned)
+      length (Set.fromList used) @?= 1
+  , testCase "the same assertion with other numbers is one group" $ withBreaks id $ \(env, _, _) execute -> do
+      execute [call "compare" 1, call "compare" 2, call "compare" 1234]
+      groupsOf env >>= (@?= Set.fromList [("compare(uint256)", Just "Invalid: #!=#, reason: INV-04: equal", 3)])
+  , testCase "of several assertion texts the last one is the reason, all are stored" $ withBreaks id $ \(env, _, _) execute -> do
+      execute [call0 "late"]
+      groupsOf env >>= (@?= Set.fromList [("late()", Just "INV-06: failed", 1)])
+      [b] <- Map.elems <$> readTVarIO (collectorOf env).pending
+      b.logs @?= ["AssertFail(\"INV-05: only mentioned\")", "AssertFail(\"INV-06: failed\")"]
+  , testCase "a break in a handler that this shard does not generate" $ withBreaks id $ \(env, _, _) execute -> do
+      let cluster = clusterOf env
+      isOwnCall cluster (call0 "always") @?= False
+      execute [call0 "always"]
+      groupsOf env >>= (@?= Set.fromList [("always()", Just "INV-07: always", 1)])
+  , testCase "without a reason: one report per shard, unknown" $ withBreaks id $ \(env, _, _) execute -> do
+      execute [call "silent" 1, call "silent" 2, call "silent" 0]
+      groupsOf env >>= (@?= Set.fromList [("silent(uint256)", Nothing, 2)])
+      summary <- atomically $ breakSummary (collectorOf env)
+      summary @?= "break groups: 0, breaks with unknown reason: 1"
+  , testCase "isolated and connected give the same groups" $ withSystemTempDirectory "isolated" $ \dir -> do
+      let campaign :: ([Tx] -> IO ()) -> IO ()
+          campaign execute = do
+            execute [call "check" 0, call "compare" 5, call0 "always"]
+            execute [call "check" 1, call "compare" 6, call "check" 0]
+          files = map (dir </>) ["hub", "one"]
+          groups path = do
+            (l, st) <- openRecords path "" >>= either assertFailure pure
+            closeLog l
+            pure $ fmap (\g -> (g.key, g.reports, sum g.hits, isJust g.minimized)) st.breaks
+          section c = c { stateDir = Just (dir </> "one"), statsInterval = 1, minimizerBudget = 1, minimizerShare = 1 }
+      testHub (dir </> "hub") id $ \port -> do
+        writeFile (dir </> "token") (T.unpack token0)
+        withBreaks (\c -> (section c) { hub = "ws://127.0.0.1:" <> T.pack (show port), tokenFile = Just (dir </> "token"), stateDir = Just (dir </> "two") }) $
+          \(env, _, _) execute -> withClusterAgent env $ do
+            campaign execute
+            eventually "minimized" $ (== 4) . length . filter (".json" `isSuffixOf`) <$> listDirectory (dir </> "hub/breaks/minimized")
+      withBreaks (\c -> (section c) { isolated = True }) $ \(env, _, _) execute -> do
+        assertBool "no cluster" $ not (isJust env.cluster)
+        withClusterAgent env $ do
+          campaign execute
+          eventually "minimized" $ (== 4) . length . filter (".json" `isSuffixOf`) <$> listDirectory (dir </> "one/breaks/minimized")
+      [connected, alone] <- mapM groups files
+      connected @?= alone
+      Set.fromList [ (reports, hits, minimized) | (_, reports, hits, minimized) <- Map.elems alone ] @?= Set.fromList [(1, 1, True), (1, 2, True)]
+      length alone @?= 4
+      listDirectory (dir </> "one/breaks/reproducers") >>= (@?= 4) . length
+  , testCase "after a restart the same breaks land in the same groups" $ withSystemTempDirectory "isolated" $ \dir -> do
+      let once = withBreaks (\c -> c { isolated = True, stateDir = Just dir }) $ \(env, _, _) execute ->
+            withClusterAgent env $ execute [call "check" 0, call "compare" 5]
+          state = do
+            (l, st) <- openRecords dir "" >>= either assertFailure pure
+            st <$ closeLog l
+      once
+      before <- state
+      once
+      after <- state
+      Map.keys after.breaks @?= Map.keys before.breaks
+      ([ sum g.hits | g <- Map.elems before.breaks ], [ sum g.hits | g <- Map.elems after.breaks ]) @?= ([1, 1], [2, 2])
+  , testCase "a shard without a cluster section collects nothing" $ do
+      (env, _, _) <- prepareFile "cluster/breaks.sol" testConfig { solConf = (testConfig.solConf) { testMode = "assertion", disableSlither = True } }
+      assertBool "no collector" $ not (isJust env.breakCollector)
+  ]
+  where call0 name = basicTx name [] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
 
 -- * Over the network
 
@@ -686,13 +847,13 @@ networkTests = testGroup "network"
           calls1 <- callsDone env
           eventually "fuzzing after the hub died" $ (> calls1 + 200) <$> callsDone env
           -- a break found in the meantime
-          atomically $ modifyTVar' cluster.pendingBreaks $ Map.insert "b1"
-            C.BreakReport { breakId = "b1", handler = "h", reason = Nothing, outcome = "o", txs = opened }
+          atomically $ modifyTVar' cluster.collector.pending $ Map.insert "b1"
+            C.BreakReport { breakId = "b1", handler = "h", reason = Nothing, outcome = "o", logs = [], foundAt = 0, txs = opened }
           testHub (dir </> "hub") samePort $ \_ -> do
             eventually "connected again" $ (== Connected) <$> status env
-            eventually "the break arrived" $ null <$> readTVarIO cluster.pendingBreaks
-            files <- listDirectory (dir </> "hub" </> "breaks")
-            length files @?= 2
+            eventually "the break arrived" $ null <$> readTVarIO cluster.collector.pending
+            files <- filter (".json" `isSuffixOf`) <$> listDirectory (dir </> "hub" </> "breaks")
+            length files @?= 1
             -- the other shard gets what was accepted before the restart
             fuzzing dir id "b" port $ \envB ->
               eventually "b imports it" $ (> 0) . (.importsReplayed) <$> readTVarIO (clusterOf envB).counters
@@ -706,7 +867,7 @@ networkTests = testGroup "network"
             eventually "break" $ do
               tests <- traverse readIORef envB.testRefs
               pure $ any (\t -> isAssertionTest t && didFail t && getAssertionFunctionName t == "fire") tests
-            eventually "the hub has it" $ not . null <$> listDirectory (dir </> "hub" </> "breaks")
+            eventually "the hub has it" $ any (".json" `isSuffixOf`) <$> listDirectory (dir </> "hub" </> "breaks")
             forM_ [envA, envB] $ \env -> do
               c <- readTVarIO (clusterOf env).counters
               c.importMismatches @?= 0

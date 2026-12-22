@@ -22,7 +22,7 @@ import Data.Text qualified as T
 import EVM.Types (Expr(LitAddr), VM(..), VMType(Concrete))
 import EVM.Types qualified as EVM (Env(..))
 
-import Echidna.Cluster.Hooks (handlerOf)
+import Echidna.Cluster.Breaks (handlerOf)
 import Echidna.Cluster.Points (callCoverage, markKnown)
 import Echidna.Cluster.Pool (PoolEntry(..), admit, choose, markUsed, poolCount)
 import Echidna.Execution (callseqFrom)

@@ -11,6 +11,7 @@ import Data.Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Parser)
+import Data.ByteString (ByteString)
 import Data.IORef (IORef)
 import Data.List ((\\))
 import Data.Map.Strict (Map)
@@ -25,16 +26,20 @@ import GHC.Generics (Generic)
 import EVM.Solidity (CodeType)
 import EVM.Types (Addr, VM, VMType(Concrete), W256)
 
+import Echidna.Cluster.BreakKey (BreakKey, breakKey)
 import Echidna.Cluster.Pool (ImportId, ImportPool)
 import Echidna.Cluster.Queue (PriorityQueue)
 import Echidna.Types.Coverage.PointId (CoveragePointId)
 import Echidna.Types.Signature (SolSignature)
+import Echidna.Types.Test (EchidnaTest)
 import Echidna.Types.Tx (Tx)
 
 -- * Configuration
 
 data ClusterConf = ClusterConf
-  { hub :: !Text
+  { isolated :: !Bool
+    -- ^ No hub: only collect breaks, the same way as in a cluster
+  , hub :: !Text
     -- ^ wss://host:port, or ws://host:port on loopback
   , shard :: !Text
     -- ^ Unique name of this process in the cluster
@@ -82,8 +87,10 @@ parseClusterConf = withObject "cluster" $ \o -> do
       (if "token" `elem` unknown
          then ". The token never goes into this file: use tokenFile or ECHIDNA_CLUSTER_TOKEN" else "")
     conf <- ClusterConf
-      <$> o .: "hub"
-      <*> o .: "shard"
+      -- both can also come from the launcher
+      <$> o .:? "isolated" .!= False
+      <*> o .:? "hub" .!= ""
+      <*> o .:? "shard" .!= ""
       <*> o .:? "tokenFile"
       <*> o .:? "caFile"
       <*> o .:? "stateDir"
@@ -113,14 +120,14 @@ parseClusterConf = withObject "cluster" $ \o -> do
     positive "maxReservations" conf.maxReservations
     positive "statsInterval" conf.statsInterval
     unless (conf.warmup >= 0) $ fail "cluster.warmup must not be negative"
-    unless (validShardName conf.shard) $
+    unless (T.null conf.shard || validShardName conf.shard) $
       fail "cluster.shard must be 1 to 64 letters, digits, '-', '_' or '.', and not start with '.'"
     pure conf
 {-# NOINLINE parseClusterConf #-}
 
 clusterKeys :: [Text]
 clusterKeys =
-  [ "hub", "shard", "tokenFile", "caFile", "stateDir", "allowInsecure", "allowUnproven"
+  [ "isolated", "hub", "shard", "tokenFile", "caFile", "stateDir", "allowInsecure", "allowUnproven"
   , "warmup", "minimizerShare", "minimizerBudget", "importShare", "poolProbability"
   , "trialUses", "poolSize", "candidateQueueSize", "importQueueSize", "maxReservations"
   , "statsInterval" ]
@@ -170,7 +177,7 @@ data ProvenSequence = ProvenSequence
   , certificate :: !Value
   } deriving (Eq, Show)
 
--- | A falsified test.
+-- | A call that failed an assertion, or another falsified test.
 data BreakReport = BreakReport
   { breakId :: !Text
     -- ^ Digest of shard, handler and sequence
@@ -181,9 +188,31 @@ data BreakReport = BreakReport
     -- cannot be told, which is not the same as all such breaks being equal
   , outcome :: !Text
     -- ^ Panic or revert text of the last call, too coarse to tell breaks apart
+  , logs :: ![Text]
+    -- ^ All events of the last call, also those that a revert undid
+  , foundAt :: !Double
+    -- ^ POSIX seconds
   , txs :: ![Tx]
     -- ^ The full sequence, not minimized
   } deriving (Eq, Show)
+
+reportKey :: BreakReport -> BreakKey
+reportKey b = breakKey b.handler b.reason b.breakId
+
+-- | What a failed call says about its failure.
+data FailedCall = FailedCall
+  { reason :: !(Maybe Text)
+  , outcome :: !Text
+  , logs :: [Text]
+  } deriving (Eq, Show)
+
+-- | How often a shard hit a break. A total since its process started, so that
+-- it can be sent again without being counted twice.
+data BreakHits = BreakHits
+  { group :: !Text
+  , hits :: !Int
+  , lastAt :: !Double
+  } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 -- | An import whose last call did not reach what its offer promised.
 data MismatchReport = MismatchReport
@@ -224,7 +253,6 @@ data Counters = Counters
   , minimizeFailed :: !Int
   , accepted :: !Int
     -- ^ Own sequences the hub took
-  , breaksFound :: !Int
   , candidatesDropped :: !Int
   , foreignOnlySequences :: !Int
     -- ^ Sequences kept out of the corpus: only foreign handlers found something
@@ -238,7 +266,7 @@ data Counters = Counters
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 zeroCounters :: Counters
-zeroCounters = Counters 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+zeroCounters = Counters 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 
 -- | Every call this shard executed for fuzzing, replaying and minimizing.
 totalCalls :: Counters -> Int
@@ -258,6 +286,35 @@ type Bitmap = MutablePrimArray RealWorld Int
 -- to a call, or received from the hub. What the live bitmaps have beyond it
 -- still has to be attributed.
 newtype KnownPoints = KnownPoints (MVar (Map (CodeType, W256) (Bitmap, Bitmap)))
+
+data KnownBreak = KnownBreak
+  { report :: !BreakReport
+    -- ^ The first one
+  , hits :: !Int
+    -- ^ In this process
+  , lastAt :: !Double
+  }
+
+-- | The breaks of this process. Also used without a hub, to have the breaks of
+-- isolated runs counted in the same way.
+data BreakCollector = BreakCollector
+  { shard :: !ShardName
+  , initialVm :: !(VM Concrete)
+  , handlerTests :: !(Map (Addr, ByteString) EchidnaTest)
+    -- ^ By contract and selector, for the handlers of all shards
+  , anyAssertion :: !(Maybe EchidnaTest)
+    -- ^ For all other calls
+  , known :: !(TVar (Map BreakKey KnownBreak))
+  , pending :: !(TVar (Map Text BreakReport))
+    -- ^ Not acknowledged yet
+  , toMinimize :: !(TVar (Seq BreakReport))
+  , pendingMinimized :: !(TVar (Map Text ([Tx], Value)))
+    -- ^ By the id of the break
+  , executed :: !(TVar Int)
+    -- ^ Calls in executed sequences
+  , replayed :: !(TVar Int)
+    -- ^ Calls spent on minimizing breaks
+  }
 
 data HubStatus
   = Connecting
@@ -291,8 +348,7 @@ data ClusterEnv = ClusterEnv
   , pendingSequences :: !(TVar (Map OfferId ProvenSequence))
     -- ^ Waiting for the hub to take them; survives reconnects
   , pendingAbandons :: !(TVar (Map OfferId Text))
-  , pendingBreaks :: !(TVar (Map Text BreakReport))
-    -- ^ Not acknowledged yet
+  , collector :: !BreakCollector
   , pendingMismatches :: !(TVar (Seq MismatchReport))
   , imports :: !(TVar (Seq ImportedSequence))
     -- ^ Received, not replayed yet

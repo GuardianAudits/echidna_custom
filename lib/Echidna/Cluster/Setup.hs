@@ -22,7 +22,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (decodeUtf8')
+import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Version (showVersion)
 import GHC.Clock (getMonotonicTime)
@@ -32,7 +32,9 @@ import System.FilePath ((</>))
 import Text.Printf (printf)
 import UnliftIO.Exception (tryAny)
 
-import EVM.Types (VM(..), VMType(Concrete))
+import EVM.Dapp (DappInfo(..))
+import EVM.Solidity (SolcContract(..))
+import EVM.Types (VM(..), VMType(Concrete), keccak')
 import EVM.Types qualified as EVM
 
 import Echidna.Cluster.Minimizer (initialStateHash, minimizerProven)
@@ -51,8 +53,8 @@ import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Types.World (World(..))
 import Echidna.Worker (pushCampaignEvent)
 
-mkClusterEnv :: Env -> VM Concrete -> ClusterConf -> IO ClusterEnv
-mkClusterEnv env vm conf = do
+mkClusterEnv :: Env -> VM Concrete -> ClusterConf -> BreakCollector -> IO ClusterEnv
+mkClusterEnv env vm conf collector = do
   -- exactly the calls 'genTx' can generate, in either priority class
   high <- callableContracts env env.world.highSignatureMap vm.env.contracts
   low <- case env.world.lowSignatureMap of
@@ -73,7 +75,6 @@ mkClusterEnv env vm conf = do
   minimizing <- newTVarIO mempty
   pendingSequences <- newTVarIO mempty
   pendingAbandons <- newTVarIO mempty
-  pendingBreaks <- newTVarIO mempty
   pendingMismatches <- newTVarIO mempty
   imports <- newTVarIO mempty
   pool <- newTVarIO emptyPool
@@ -87,9 +88,15 @@ mkClusterEnv env vm conf = do
 
 -- | Everything that can be checked before the contracts are compiled.
 checkCluster :: EConfig -> ClusterConf -> IO (Either String ())
+checkCluster cfg conf | conf.isolated = pure $
+  if | T.null conf.shard -> Left "shard must be set"
+     | not cfg.campaignConf.coverageEnabled -> Left "breaks are collected with coverage on, as in a cluster"
+     | otherwise -> Right ()
 checkCluster cfg conf = do
   token <- loadToken conf.tokenFile
   pure $ do
+    if T.null conf.hub || T.null conf.shard
+      then Left "hub and shard must be set" else Right ()
     address <- parseHubAddress conf.hub
     if not address.secure && not (isLoopback address.host) && not conf.allowInsecure
       then Left "cluster.hub uses ws:// to another host. Use wss://, or set allowInsecure: true"
@@ -134,6 +141,11 @@ buildReference env vm = do
       pure Nothing
   pure BuildReference
     { stateHash
+    -- a shard may have read its build from a copy, where the immutables can be
+    -- missing, so their places count as well
+    , buildHash = T.pack . show . keccak' . encodeUtf8 . T.pack $ show
+        [ (hash, show kind, Map.toList c.immutableReferences)
+        | (hash, (kind, c)) <- Map.toList env.dapp.solcByHash ]
     , forkBlock = env.cfg.rpcBlock
     , echidnaVersion = T.pack (showVersion version)
     , coverageEdges = env.cfg.campaignConf.coverageEdges
