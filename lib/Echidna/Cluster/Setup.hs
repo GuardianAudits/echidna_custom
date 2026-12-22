@@ -63,7 +63,8 @@ mkClusterEnv env vm conf collector = do
     Just sigs -> callableContracts env sigs vm.env.contracts
   startedAt <- getMonotonicTime
   -- microseconds, so that a restarted shard does not reuse an id
-  firstOffer <- round . (* 1000000) <$> getPOSIXTime
+  startedOn <- realToFrac <$> getPOSIXTime
+  let firstOffer = round (startedOn * 1000000)
   let ownHandlers = Map.fromListWith Set.union
         [ (addr, Set.fromList (NE.toList sigs)) | (addr, sigs) <- high ++ low ]
   nextOfferId <- newTVarIO firstOffer
@@ -83,6 +84,8 @@ mkClusterEnv env vm conf collector = do
   cursor <- newTVarIO 0
   hubIdent <- newTVarIO Nothing
   minimizerReserved <- newTVarIO 0
+  minimizerCosts <- newTVarIO (0, 0)
+  attributeNext <- newTVarIO False
   counters <- newTVarIO zeroCounters
   hubStatus <- newTVarIO Connecting
   stopping <- newTVarIO False

@@ -5,6 +5,7 @@
 module Echidna.Cluster.Worker
   ( clusterStep
   , withinShare
+  , expectedCost
   ) where
 
 import Control.Concurrent.STM
@@ -93,6 +94,15 @@ withinShare :: Double -> Int -> Int -> Int -> Bool
 withinShare share used total want =
   fromIntegral (used + want) <= share * fromIntegral total
 
+-- | The calls one more minimization of a sequence of this length will probably
+-- take: the average so far. Before the first one, about what the proof alone
+-- needs. The budget is only its hard limit, more than ten times the average, so
+-- waiting until that fits would keep a slow shard silent for most of an hour.
+expectedCost :: Int -> (Int, Int) -> Int -> Int
+expectedCost budget (runs, calls) len
+  | runs == 0 = min budget (4 * len)
+  | otherwise = min budget (max len (calls `div` runs))
+
 -- | Take the next import if the import budget allows its replay. Its calls,
 -- and the repeated last one, are charged here, so workers cannot overdraw.
 takeImport :: ClusterEnv -> STM (Maybe ImportedSequence)
@@ -124,7 +134,7 @@ replayImport cluster publishState vm imported
       void $ callseqFrom (FromHub ignored) publishState vm imported.txs
       now <- realToFrac <$> liftIO getPOSIXTime
       count $ \c -> c { rechecked = c.rechecked + 1 }
-      liftIO $ atomically $ queueFinding cluster Finding { txs = imported.txs, foundAt = now, foreignPrefix = Nothing, rechecks = True }
+      liftIO $ atomically $ queueFinding cluster Finding { txs = imported.txs, gained = [], foundAt = now, foreignPrefix = Nothing, rechecks = True }
   | otherwise = do
       seqLen <- asks (.cfg.campaignConf.seqLen)
       beforeLastRef <- liftIO $ newIORef Nothing

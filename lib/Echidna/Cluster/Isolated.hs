@@ -24,7 +24,7 @@ import Echidna.Cluster.Hub.State
 import Echidna.Cluster.Minimizer (minimizerProven)
 import Echidna.Cluster.Protocol
 import Echidna.Cluster.Setup (buildReference, clusterStateDir)
-import Echidna.Cluster.Worker (withinShare)
+import Echidna.Cluster.Worker (expectedCost, withinShare)
 import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Worker (CampaignEvent(..))
@@ -72,21 +72,25 @@ withLocalBreaks env conf collector campaign = do
     { protocol = protocolVersion, token = "", shard = conf.shard, runId = T.pack (show now), build, proven = minimizerProven }
   forM_ [ why | Rejected why <- answer ] $ \why -> throwIO $ userError $
     "the breaks in " <> dir <> " are not from this build: " <> T.unpack why
+  costs <- newTVarIO (0, 0)
   flip finally (closeLog hubLog) $ do
-    result <- withAsync (store (0 :: Int)) $ \_ -> withAsync (forever minimizeNext) $ \_ -> campaign
+    result <- withAsync (store (0 :: Int)) $ \_ -> withAsync (forever (minimizeNext costs)) $ \_ -> campaign
     tryAny (deliver >> report) >>= complain
     pure result
   where
   mayMinimize = minimizerProven || conf.allowUnproven
 
   -- within the same share of the calls as in a cluster
-  minimizeNext = do
+  minimizeNext costs = do
     next <- atomically $ readTVar collector.toMinimize >>= \case
       Empty -> retry
       b :<| rest -> do
         total <- readTVar collector.executed
         used <- readTVar collector.replayed
-        check $ withinShare conf.minimizerShare used (total + used) conf.minimizerBudget
+        cost <- (\c -> expectedCost conf.minimizerBudget c (length b.txs)) <$> readTVar costs
+        check $ withinShare conf.minimizerShare used (total + used) cost
         b <$ writeTVar collector.toMinimize rest
     used <- minimizeBreak env conf collector next
-    atomically $ modifyTVar' collector.replayed (+ used)
+    atomically $ do
+      modifyTVar' collector.replayed (+ used)
+      modifyTVar' costs $ \(runs, calls) -> let !r = runs + 1; !c = calls + used in (r, c)

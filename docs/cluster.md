@@ -190,7 +190,8 @@ The status line of a shard ends with its cluster state:
   coverage on this host. It stays 0 when all shards run the same setup.
 - `minimizer`: a background thread finds out which call reached the new points
   first, asks the hub, and minimizes what is wanted, one sequence at a time and
-  within `minimizerShare` of all calls. `waiting` is its backlog.
+  within `minimizerShare` of all calls. New finds and minimizations take turns,
+  and the newest find goes first. `waiting` is its backlog.
 - `drops`: sequences lost because that backlog was full (the oldest goes), and
   imports that led to nothing in `trialUses` uses.
 

@@ -64,6 +64,7 @@ finishSequence cluster origin found txs = getPOSIXTime >>= \now -> atomically $ 
   unless (fromHub || null found) $
     queueFinding cluster Finding
       { txs = take (maximum found + 1) txs
+      , gained = found
       , foundAt = realToFrac now
       , foreignPrefix = case origin of FromPool ident len -> Just (ident, len); _ -> Nothing
       , rechecks = False
@@ -98,20 +99,25 @@ countDrops :: ClusterEnv -> Int -> STM ()
 countDrops cluster dropped = unless (dropped == 0) $
   modifyTVar' cluster.counters $ \n -> n { candidatesDropped = n.candidatesDropped + dropped }
 
-mkCandidate :: [Tx] -> Int -> [CoveragePointId] -> Candidate
-mkCandidate txs ix points = Candidate
+mkCandidate :: Double -> [Tx] -> Int -> [CoveragePointId] -> Candidate
+mkCandidate foundAfter txs ix points = Candidate
   { txs = foldl' (flip seq) () upToTarget `seq` upToTarget
   , target = ix
   , points = Set.fromList points
   , handler = maybe "" handlerOf (listToMaybe (drop ix txs))
+  , foundAfter
   }
   where upToTarget = take (ix + 1) txs
 
--- | Many points early in a sequence come first: cheap to minimize, and useful.
+-- | Finds from after the warmup come first, the newest at the front. The ones
+-- from before it have by far the most points, but every shard makes them within
+-- a minute; among those, many points early in a sequence come first.
 queueCandidate :: ClusterEnv -> Candidate -> STM ()
 queueCandidate cluster c = do
   queue <- readTVar cluster.candidates
-  let priority = fromIntegral (Set.size c.points) / fromIntegral (c.target + 1)
+  let priority
+        | c.foundAfter > fromIntegral cluster.conf.warmup = 1e9 + c.foundAfter
+        | otherwise = fromIntegral (Set.size c.points) / fromIntegral (c.target + 1)
       (queue', dropped) = insertBounded cluster.conf.candidateQueueSize priority c queue
   writeTVar cluster.candidates queue'
   countDrops cluster dropped

@@ -100,7 +100,7 @@ parseClusterConf = withObject "cluster" $ \o -> do
       <*> o .:? "allowInsecure" .!= False
       <*> o .:? "allowUnproven" .!= False
       <*> o .:? "warmup" .!= 300
-      <*> o .:? "minimizerShare" .!= 0.1
+      <*> o .:? "minimizerShare" .!= 0.2
       <*> o .:? "minimizerBudget" .!= 2000
       <*> o .:? "importShare" .!= 0.1
       <*> o .:? "poolProbability" .!= 0.5
@@ -158,12 +158,16 @@ data Candidate = Candidate
   , points :: !(Set CoveragePointId)
     -- ^ What it found
   , handler :: !Text
+  , foundAfter :: !Double
+    -- ^ Seconds since the start of the campaign
   } deriving (Eq, Show)
 
 -- | An executed sequence that found something, up to the last call that did.
 -- Which points, and which call reached them first, takes a replay to tell.
 data Finding = Finding
   { txs :: ![Tx]
+  , gained :: ![Int]
+    -- ^ The calls that found something when it ran; empty if not known
   , foundAt :: !Double
     -- ^ POSIX time
   , foreignPrefix :: !(Maybe (ImportId, Int))
@@ -359,6 +363,8 @@ data ClusterEnv = ClusterEnv
     -- ^ What this shard generates, by deployed contract
   , startedAt :: !Double
     -- ^ Monotonic seconds
+  , startedOn :: !Double
+    -- ^ The same moment as POSIX time
   , nextOfferId :: !(TVar OfferId)
   , knownPoints :: !KnownPoints
   , findings :: !(TVar (Seq Finding))
@@ -388,6 +394,10 @@ data ClusterEnv = ClusterEnv
     -- ^ Identity of the hub the cursor belongs to
   , minimizerReserved :: !(TVar Int)
     -- ^ Calls promised to running minimizations
+  , minimizerCosts :: !(TVar (Int, Int))
+    -- ^ Finished minimizations and the calls they took
+  , attributeNext :: !(TVar Bool)
+    -- ^ Whose turn it is in the background thread
   , counters :: !(TVar Counters)
   , hubStatus :: !(TVar HubStatus)
   , stopping :: !(TVar Bool)

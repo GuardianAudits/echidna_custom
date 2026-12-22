@@ -51,7 +51,7 @@ import Echidna.Cluster.BreakKey
 import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary, handlerOf)
 import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent)
 import Echidna.Cluster.History
-import Echidna.Cluster.Hooks (isOwnCall)
+import Echidna.Cluster.Hooks (isOwnCall, queueCandidate)
 import Echidna.Cluster.Hub.Files (openRecords)
 import Echidna.Cluster.Hub.Log
 import Echidna.Cluster.Hub.Server
@@ -65,7 +65,7 @@ import Echidna.Cluster.Queue
 import Echidna.Cluster.Replay
 import Echidna.Cluster.Setup (buildReference, checkCluster)
 import Echidna.Cluster.Transport
-import Echidna.Cluster.Worker (clusterStep, withinShare)
+import Echidna.Cluster.Worker (clusterStep, expectedCost, withinShare)
 import Echidna.Config (parseConfig)
 import Echidna.Exec (execTx)
 import Echidna.Execution (callseqFrom)
@@ -628,13 +628,46 @@ shardTests = testGroup "shard"
           assertBool "own calls come first and in between" $ not (null ownCalls)
           ownCalls @?= take (length ownCalls) own
         _ -> assertFailure "expected one find with the import in it"
+  , testCase "a slow shard shares early, and new finds do not wait for the minimizer" $ do
+      s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
+      let cluster = clusterOf env
+          candidate = Candidate { txs = opened, target = 1, points = pts [1], handler = "borrow(uint256)", foundAfter = 0 }
+          step = backgroundStep env cluster
+          left = (,) <$> (length <$> readTVarIO cluster.findings) <*> (length . queueItems <$> readTVarIO cluster.wanted)
+      worker s $ forM_ [call "deposit" 1, call "borrow" 1] $ \tx -> callseqFrom Generated (pure ()) vm [tx]
+      atomically $ do
+        forM_ [1 .. 3] $ \n -> modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (n, candidate))
+        -- far too few calls for the whole budget of one minimization
+        modifyTVar' cluster.counters $ \c -> c { sequenceCalls = 1000 }
+      left >>= (@?= (2, 3))
+      step >>= (@?= True)
+      left >>= (@?= (2, 2))
+      step >>= (@?= True)
+      left >>= (@?= (1, 2))
+      -- the newest went first
+      waiting <- toList <$> readTVarIO cluster.findings
+      [ f.txs | f <- waiting ] @?= [[call "deposit" 1]]
+      step >>= (@?= True)
+      left >>= (@?= (1, 1))
+  , testCase "finds from after the warmup are offered before the easy ones" $ do
+      (env, _, _) <- shardConfig "a" 1 >>= prepare
+      let cluster = clusterOf env
+          found n after = Candidate { txs = opened, target = 1, points = pts [1 .. n], handler = "h", foundAfter = after }
+      atomically $ mapM_ (queueCandidate cluster) [found 5000 3, found 1 900, found 9000 4, found 2 1200]
+      queue <- drainCandidates <$> readTVarIO cluster.candidates
+      [ c.foundAfter | c <- queue ] @?= [1200, 900, 4, 3]
+  , testCase "a minimization is expected to take what the others took" $ do
+      expectedCost 2000 (0, 0) 100 @?= 400
+      expectedCost 2000 (10, 1440) 100 @?= 144
+      expectedCost 2000 (10, 100) 60 @?= 60
+      expectedCost 200 (1, 5000) 10 @?= 200
   , testCase "imports and minimizations stay within their share of the calls" $ do
       cfg <- shardConfig "b" 1
       s@(env, vm, _) <- prepare cfg { clusterConf = (\c -> c { minimizerBudget = 200 }) <$> cfg.clusterConf }
       let cluster = clusterOf env
           generate = pure (replicate 100 (call "addNoiseB" 0))
           stepOnce = clusterStep cluster (pure ()) vm generate
-          candidate = Candidate { txs = opened, target = 1, points = pts [1], handler = "borrow(uint256)" }
+          candidate = Candidate { txs = opened, target = 1, points = pts [1], handler = "borrow(uint256)", foundAfter = 0 }
       atomically $ do
         forM_ [1 .. 1000] $ \n -> modifyTVar' cluster.imports
           (<> pure ImportedSequence { number = n, origin = "a", handler = "h", points = mempty, txs = opened })
@@ -646,11 +679,11 @@ shardTests = testGroup "shard"
         liftIO $ do
           void $ backgroundStep env cluster
           c' <- readTVarIO cluster.counters
-          -- a minimization may start only when its whole budget fits into the
-          -- share, an attribution when its calls do
-          let needed = if c'.minimized > c.minimized then c.minimizerCalls + cluster.conf.minimizerBudget else c'.minimizerCalls
+          -- a minimization may start only while the share has room for what one
+          -- takes on average, an attribution when its calls fit
+          let needed = if c'.minimized > c.minimized then c.minimizerCalls + 1 else c'.minimizerCalls
           when (c'.minimized > c.minimized || c'.minimizerCalls > c.minimizerCalls) $
-            assertBool "minimizer" $ fromIntegral needed <= (0.1 * fromIntegral (C.totalCalls c) :: Double)
+            assertBool "minimizer" $ fromIntegral needed <= (cluster.conf.minimizerShare * fromIntegral (C.totalCalls c) :: Double)
         liftIO $ modifyIORef' shares ((c.importCalls, C.totalCalls c) :)
       seen <- readIORef shares
       assertBool "imports" $ and [ fromIntegral i <= 0.1 * (fromIntegral total :: Double) | (i, total) <- seen ]
@@ -663,7 +696,7 @@ shardTests = testGroup "shard"
       (env, vm, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env
           noisy = [call "addNoiseA" 0, call "deposit" 99, call "resetNoiseA" 0, call "addNoiseA" 1, call "borrow" 74998]
-          candidate = Candidate { txs = noisy, target = 4, points = pts [1], handler = "borrow(uint256)" }
+          candidate = Candidate { txs = noisy, target = 4, points = pts [1], handler = "borrow(uint256)", foundAfter = 0 }
       atomically $ do
         modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (7, candidate))
         modifyTVar' cluster.counters $ \c -> c { checkCalls = 1000000 }

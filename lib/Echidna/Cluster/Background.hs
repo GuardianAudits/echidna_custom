@@ -22,15 +22,16 @@ import Echidna.Cluster.Hooks (mkCandidate, queueCandidate)
 import Echidna.Cluster.Minimizer
 import Echidna.Cluster.Points (markKnown, missingPoints)
 import Echidna.Cluster.Queue (popBest)
-import Echidna.Cluster.Worker (withinShare)
+import Echidna.Cluster.Worker (expectedCost, withinShare)
 import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Worker (pushCampaignEvent)
 
 data Job
-  = MinimizeBreak !BreakReport
-  | Minimize !OfferId !Candidate
+  = MinimizeBreak !Int !BreakReport
+  | Minimize !Int !OfferId !Candidate
+    -- ^ With the calls reserved for it
   | Attribute !Finding
 
 backgroundLoop :: Env -> ClusterEnv -> IO ()
@@ -43,56 +44,78 @@ backgroundStep env cluster =
     Nothing -> pure False
     Just job -> True <$ runJob env cluster job
 
--- | Breaks are few and go first. Then what the hub waits for, even if it has to wait for its budget:
--- otherwise the cheap attributions would use up every call it waits for.
+-- | Minimizing and attributing take turns, and each waits for its calls when it
+-- is its turn: otherwise the cheap attributions would use up every call the
+-- minimizer waits for, or a queue of minimizations would keep every new find
+-- waiting. Breaks are few and go first among the minimizations. The newest find
+-- goes first among the finds, as the others are the easy ones of the start.
 nextJob :: ClusterEnv -> STM Job
 nextJob cluster = do
   readTVar cluster.stopping >>= check . not
   c <- readTVar cluster.counters
   reserved <- readTVar cluster.minimizerReserved
-  let budget = cluster.conf.minimizerBudget
-      afford = check . withinShare cluster.conf.minimizerShare (c.minimizerCalls + reserved) (totalCalls c)
-      reserve = afford budget >> writeTVar cluster.minimizerReserved (reserved + budget)
-  readTVar cluster.collector.toMinimize >>= \case
-    b :<| rest -> do
-      reserve
-      writeTVar cluster.collector.toMinimize rest
-      pure (MinimizeBreak b)
-    Empty -> popBest <$> readTVar cluster.wanted >>= \case
-      Just ((ident, candidate), rest) -> do
-        reserve
-        writeTVar cluster.wanted rest
-        modifyTVar' cluster.minimizing (Set.insert ident)
-        pure (Minimize ident candidate)
-      Nothing -> readTVar cluster.findings >>= \case
-        Empty -> retry
-        finding :<| rest -> do
+  costs <- readTVar cluster.minimizerCosts
+  attributeFirst <- readTVar cluster.attributeNext
+  let afford = check . withinShare cluster.conf.minimizerShare (c.minimizerCalls + reserved) (totalCalls c)
+      reserve txs = do
+        let cost = expectedCost cluster.conf.minimizerBudget costs (length txs)
+        afford cost
+        writeTVar cluster.minimizerReserved (reserved + cost)
+        writeTVar cluster.attributeNext True
+        pure cost
+      minimizeOr other = readTVar cluster.collector.toMinimize >>= \case
+        b :<| rest -> do
+          cost <- reserve b.txs
+          writeTVar cluster.collector.toMinimize rest
+          pure (MinimizeBreak cost b)
+        Empty -> popBest <$> readTVar cluster.wanted >>= \case
+          Just ((ident, candidate), rest) -> do
+            cost <- reserve candidate.txs
+            writeTVar cluster.wanted rest
+            modifyTVar' cluster.minimizing (Set.insert ident)
+            pure (Minimize cost ident candidate)
+          Nothing -> other
+      attributeOr other = readTVar cluster.findings >>= \case
+        Empty -> other
+        rest :|> finding -> do
           let cost = length finding.txs
           afford cost
           writeTVar cluster.findings rest
           writeTVar cluster.counters c { minimizerCalls = c.minimizerCalls + cost }
+          writeTVar cluster.attributeNext False
           pure (Attribute finding)
+  if attributeFirst then attributeOr (minimizeOr retry) else minimizeOr (attributeOr retry)
 
 runJob :: Env -> ClusterEnv -> Job -> IO ()
 runJob env cluster = \case
-  MinimizeBreak b -> do
+  MinimizeBreak reserved b -> do
     used <- minimizeBreak env cluster.conf cluster.collector b
     atomically $ do
-      modifyTVar' cluster.minimizerReserved (subtract cluster.conf.minimizerBudget)
+      settle cluster reserved used
       modifyTVar' cluster.counters $ \c -> c { minimizerCalls = c.minimizerCalls + used }
-  Minimize ident candidate -> minimizeWanted env cluster ident candidate
+  Minimize reserved ident candidate -> minimizeWanted env cluster reserved ident candidate
   Attribute finding -> tryAny (attribute env cluster finding) >>= \case
     Left e -> pushCampaignEvent env $ Failure $ "cluster: cannot attribute new coverage: " <> show e
     Right () -> pure ()
 
+-- | Give a reservation back, and remember what the minimization really took.
+settle :: ClusterEnv -> Int -> Int -> STM ()
+settle cluster reserved used = do
+  modifyTVar' cluster.minimizerReserved (subtract reserved)
+  modifyTVar' cluster.minimizerCosts $ \(runs, calls) ->
+    let !runs' = runs + 1; !calls' = calls + used in (runs', calls')
+
 -- | Queue one candidate per call of the sequence that is the first to reach a
--- point nobody dealt with yet. The wanted points may include some of a later
+-- point nobody dealt with yet. The wanted points may include some of another
 -- sequence; those this one reaches as well are attributed here, the others
--- stay for the later one.
+-- stay for that one. Only calls that found something when the sequence ran
+-- count: the newest find goes first, and must not get the points of an older
+-- one that still waits.
 attribute :: Env -> ClusterEnv -> Finding -> IO ()
 attribute env cluster finding = do
   missing <- Set.fromList <$> missingPoints env cluster.knownPoints
-  found <- runReaderT (findingCalls cluster.initialVm finding.txs missing) env
+  reached <- runReaderT (findingCalls cluster.initialVm finding.txs missing) env
+  let found = [ f | f@(index, _) <- reached, null finding.gained || index `elem` finding.gained ]
   markKnown env cluster.knownPoints (Set.fromList (concatMap snd found))
   when (finding.rechecks && null found) $ atomically $
     modifyTVar' cluster.counters $ \c -> c { recheckedEmpty = c.recheckedEmpty + 1 }
@@ -101,12 +124,12 @@ attribute env cluster finding = do
           { at = finding.foundAt, imported = fst <$> finding.foreignPrefix
           , prefix = maybe 0 snd finding.foreignPrefix, index, points = Set.fromList points }
     modifyTVar' cluster.attributed (attributed :)
-    queueCandidate cluster $! mkCandidate finding.txs index points
+    queueCandidate cluster $! mkCandidate (finding.foundAt - cluster.startedOn) finding.txs index points
 
 -- | Minimize a candidate and hand the result to the network thread, or give
 -- the reservation back.
-minimizeWanted :: Env -> ClusterEnv -> OfferId -> Candidate -> IO ()
-minimizeWanted env cluster ident candidate = do
+minimizeWanted :: Env -> ClusterEnv -> Int -> OfferId -> Candidate -> IO ()
+minimizeWanted env cluster reserved ident candidate = do
   let budget = cluster.conf.minimizerBudget
   -- a failure of the minimizer must not end the thread
   outcome <- tryAny $ runReaderT (runMinimizer budget cluster.initialVm candidate.txs candidate.target) env
@@ -114,7 +137,7 @@ minimizeWanted env cluster ident candidate = do
         Right r -> r
         Left e -> (NotMinimized ("minimizer crashed: " <> T.pack (show e)), budget)
   atomically $ do
-    modifyTVar' cluster.minimizerReserved (subtract budget)
+    settle cluster reserved used
     modifyTVar' cluster.minimizing (Set.delete ident)
     let account f = modifyTVar' cluster.counters $ \c -> f c { minimizerCalls = c.minimizerCalls + used }
         abandon why = do
