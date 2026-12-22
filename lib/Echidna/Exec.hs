@@ -5,6 +5,7 @@
 module Echidna.Exec
   ( execTx
   , execTxWithCov
+  , execTxWithCovObserving
   , initialVM
   , pattern Reversion
   , resetTxTransientState
@@ -292,7 +293,17 @@ execTxWithCov
   => CovSlot -- ^ private coverage slot of the calling agent
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxWithCov slot tx = do
+execTxWithCov = execTxWithCovObserving (const $ pure ())
+
+-- | Like 'execTxWithCov', and also shows the VM each time execution stops: at a
+-- query, before it is answered, and at the end, before a revert is undone.
+execTxWithCovObserving
+  :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
+  => (VM Concrete -> IO ())
+  -> CovSlot
+  -> Tx
+  -> m (VMResult Concrete, Bool)
+execTxWithCovObserving observe slot tx = do
   env <- ask
 
   liftIO $ beginTx slot
@@ -333,6 +344,7 @@ execTxWithCov slot tx = do
       ctx <- liftIO $ readIORef covContextRef
       (r, vm', ctx') <- liftIO $ loop Nothing ctx vm
       liftIO $ writeIORef covContextRef ctx'
+      liftIO $ observe vm'
       put vm'
       pure r
       where
