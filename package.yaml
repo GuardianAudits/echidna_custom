@@ -74,6 +74,7 @@ library:
     - optics
     - optics-core
     - primitive
+    - optparse-applicative
     - process
     - random
     - rosezipper

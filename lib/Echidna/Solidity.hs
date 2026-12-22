@@ -145,12 +145,7 @@ compileContracts solConf fp = do
         readCreateProcessWithExitCode
           (proc path $ (solConf.cryticArgs ++ solargs) |> x) {std_err = stderr} ""
       case ec of
-        ExitSuccess -> do
-          isProject <- doesDirectoryExist x
-          builds <- if isProject then readFoundryBuilds solConf.cryticArgs x else pure []
-          output <- mconcat <$> readSolcBatch builds "crytic-export"
-          if isProject then restoreImmutableReferences solConf.cryticArgs x output
-                       else pure output
+        ExitSuccess -> readCompiled solConf x
         ExitFailure _ -> throwM $ CompileFailure out err
 
     -- | OS-specific path to the "null" file, which accepts writes without storing them
@@ -159,6 +154,16 @@ compileContracts solConf fp = do
   -- clean up previous artifact files
   removeJsonFiles "crytic-export"
   mconcat . NE.toList <$> mapM compileOne fp
+
+-- | Read what crytic-compile left in @crytic-export@, and Foundry next to it.
+-- On its own this needs no compiler: a copy of a compiled project will do.
+readCompiled :: SolConf -> FilePath -> IO BuildOutput
+readCompiled solConf x = do
+  isProject <- doesDirectoryExist x
+  builds <- if isProject then readFoundryBuilds solConf.cryticArgs x else pure []
+  output <- mconcat <$> readSolcBatch builds "crytic-export"
+  if isProject then restoreImmutableReferences solConf.cryticArgs x output
+               else pure output
 
 removeJsonFiles :: FilePath -> IO ()
 removeJsonFiles dir =
