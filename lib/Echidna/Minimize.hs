@@ -133,8 +133,8 @@ data Certificate = Certificate
     -- ^ seconds and blocks that pass before the target's own delay
   , fullSequenceHash, minimizedSequenceHash :: Text -- ^ of the JSON, delays included
   , initialStateHash :: Maybe Text
-    -- ^ as 'Echidna.Minimize.initialStateHash'; 'Nothing' if the RPC did not
-    -- answer in time for it
+    -- ^ as 'Echidna.Minimize.initialStateHash'; 'Nothing' if it depends on fork
+    -- values that are not known. Only 'StrictState' asks the RPC for them.
   , preStateHash, postStateHash :: Maybe Text
     -- ^ before and after the target. Only for 'StrictState': the states are
     -- not compared otherwise, and hashing them costs as much as many replays.
@@ -254,12 +254,10 @@ initialStateHash vm = do
       base <- readBaseline env
       pure $ maybe (Left "the initial state is not concrete") (Right . hashBytes) (serialize (canonicalState base vm))
 
--- | How long to wait for fork values that a comparison of states needs, and
--- how long if only the hash of the initial state needs them. They are fetched
--- once per campaign.
-strictSeconds, initialSeconds :: Int
+-- | How long to wait for fork values that a comparison or the hash of a state
+-- needs. They are fetched once per campaign.
+strictSeconds :: Int
 strictSeconds = 120
-initialSeconds = 3
 
 showT :: Show a => a -> Text
 showT = T.pack . show
@@ -382,9 +380,10 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   same "the result" resF resS (keysOf (results fullRun.outcome))
   same "the logs" logF logS [Key 0 Nothing CallLog 0]
   same "the coverage" covF covS [coverageKey]
-  -- With 'TargetResult', the verdict is in. What follows describes the states.
+  -- With 'TargetResult', the verdict is in. What follows describes the states,
+  -- with what is known about the fork by now: nothing is fetched for it.
   judged <- liftIO getMonotonicTime
-  initialKnown <- resolve (if strict then strictSeconds else initialSeconds) [vm]
+  initialKnown <- resolve (if strict then strictSeconds else 0) [vm]
   described <- liftIO $ readBaseline env
   let known = if strict then base else described
       canonical = canonicalState known
