@@ -3,26 +3,30 @@
 
 module Tests.Minimize (minimizeTests) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (modifyMVar_)
-import Control.Exception (bracket, evaluate)
-import Control.Monad (forM_, forever, unless, when)
+import Control.Exception (SomeException, bracket, try)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Reader (ReaderT, runReaderT)
 import Data.Aeson (decode, encode)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, nub)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Network.Socket qualified as Socket
 import System.Directory (doesFileExist, removePathForcibly)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCaseInfo)
+import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase)
+import Test.Tasty.Providers qualified as Tasty
 import Test.Tasty.QuickCheck
-  (Gen, choose, counterexample, elements, forAll, frequency, ioProperty, label, property, testProperty, vectorOf, withMaxSuccess, (===))
+  (Gen, choose, counterexample, elements, forAll, frequency, ioProperty, property, testProperty, vectorOf, withMaxSuccess, (===))
+import Test.Tasty.Runners qualified as Tasty
 
 import EVM.ABI (AbiValue(..))
 import EVM.Dapp (DappInfo(..))
@@ -87,17 +91,27 @@ names :: [Tx] -> [Text]
 names txs = [ case tx.call of { SolCall (f, _) -> f; NoCall -> "*wait*"; _ -> "?" } | tx <- txs ]
 
 test :: String -> Assertion -> TestTree
-test name act = testCaseInfo name $ if haveSolc then "" <$ act else pure skipped
+test name = needsSolc name . testCase name
 
-skipped :: String
-skipped = "SKIPPED: needs solc 0.8.25 or later"
+needsSolc :: String -> TestTree -> TestTree
+needsSolc name t = if haveSolc then t else Tasty.singleTest name (Skipped "needs solc 0.8.25 or later")
 
+-- | Tasty only knows passed and failed. This one counts as passed, but its line
+-- says SKIPPED and why, not OK.
+newtype Skipped = Skipped String
+
+instance Tasty.IsTest Skipped where
+  run _ (Skipped why) _ = pure (Tasty.testPassed why) { Tasty.resultShortDescription = "SKIPPED" }
+  testOptions = pure []
+
+-- | True as well if solc cannot be run at all: the tests then fail and show it.
 {-# NOINLINE haveSolc #-}
 haveSolc :: Bool
 haveSolc = unsafePerformIO $ do
   ref <- newIORef False
-  withSolcVersion (Just (>= solcV (0,8,25))) (writeIORef ref True)
-  readIORef ref
+  try (withSolcVersion (Just (>= solcV (0,8,25))) (writeIORef ref True)) >>= \case
+    Left (_ :: SomeException) -> pure True
+    Right () -> readIORef ref
 
 minimizeIn :: Env -> Criterion -> [Tx] -> IO MinimizeOutcome
 minimizeIn env criterion txs = runReaderT (minimizeSequenceWith criterion 5000 vm0 txs (length txs - 1)) env
@@ -136,6 +150,14 @@ failsWith :: String -> MinimizeOutcome -> Assertion
 failsWith why = \case
   MinimizeFailed reason -> saying why (Left reason :: Either Text ())
   other -> assertFailure (show other)
+
+-- | The address of a contract that "bomb" as the first call creates and destroys
+destroyed :: IO Addr
+destroyed = do
+  (_, vm1) <- run $ execTx vm0 (call "bomb" [])
+  case vm1.tx.subState.selfdestructs of
+    LitAddr d : _ -> pure d
+    _ -> assertFailure "nothing was destroyed"
 
 -- * Tests
 
@@ -196,11 +218,22 @@ removalTests = testGroup "Removes what the target does not need"
       minimizesTo TargetResult [call "count" [], setA 7, setB 7, call "asserts" []] ["setA", "asserts"]
   , test "a failed assertion with its reason in an event" $
       minimizesTo TargetResult [call "count" [], setA 7, setB 7, call "breaks" []] ["setA", "breaks"]
+  , test "what an earlier call destroyed, if the target reverts" $ do
+      let txs = [setA 7, call "bomb" [], call "reverts" []]
+      minimizesTo TargetResult txs ["setA", "reverts"]
+      minimizesTo StrictState txs ["setA", "bomb", "reverts"]
+  , test "the final check decides, not the search" $ do
+      -- The search drops the failing calls, which changed no state. But the target
+      -- goes to a destroyed contract and is skipped, so what the checks read
+      -- after it is still the result of the call before it.
+      dead <- destroyed
+      let toDead = (call "noop" []) { dst = dead }
+          txs = [call "bomb" [], call "failing" [uint 1], call "failing" [uint 2], toDead]
+      minimizeIn env0 TargetResult txs >>= \case
+        Minimized short _ -> run (verifyMinimized vm0 txs 3 short) >>= accepted
+        other -> assertFailure (show other)
   , test "a call to a destroyed contract does not move time" $ do
-      (_, vm1) <- run $ execTx vm0 (call "bomb" [])
-      dead <- case vm1.tx.subState.selfdestructs of
-        LitAddr d : _ -> pure d
-        _ -> assertFailure "nothing was destroyed"
+      dead <- destroyed
       let toDead = waiting (100, 1) (call "noop" []) { dst = dead }
           txs = [call "bomb" [], toDead, call "late" []]
       minimizesTo StrictState txs ["bomb", "late"]
@@ -321,10 +354,7 @@ rejectionTests = testGroup "The checker rejects a wrong sequence"
           run (verifyMinimized vm0 twice 3 [wait (5, 5), setA 7, call "value" []]) >>= accepted
           rejects TargetResult twice [setA 7, wait (5, 5), setA 7, wait (1, 1), call "value" []] elsewhere
       , test "a call that was skipped did not wait" $ do
-          (_, vm1) <- run $ execTx vm0 (call "bomb" [])
-          dead <- case vm1.tx.subState.selfdestructs of
-            LitAddr d : _ -> pure d
-            _ -> assertFailure "nothing was destroyed"
+          dead <- destroyed
           let toDead = waiting (9, 9) (call "noop" []) { dst = dead }
           rejects TargetResult [call "bomb" [], toDead, setA 7, call "value" []] [wait (9, 9), setA 7, call "value" []] elsewhere
       ]
@@ -351,6 +381,17 @@ rejectionTests = testGroup "The checker rejects a wrong sequence"
           assertEqual "harness slots listed" 1 cert.preStateDiff.harnessSlots
           assertEqual "nothing else" (0, 0, 0) (cert.preStateDiff.otherSlots, cert.preStateDiff.otherContracts, cert.preStateDiff.otherFields)
           assertBool "says so" ("does not mean equal behaviour" `T.isInfixOf` cert.statement)
+  , test "different self-destructed contract only" $
+      bothWays [call "make" [uint 1], call "bomb" []] [call "bomb" []] "CallObserved"
+  , testGroup "a changed detail, though the target does the same" $ concat
+      [ [ test (name <> " of a kept call") $
+            rejects TargetResult unchanged [change (call "noop" []), call "look" []] "is not the full one with calls removed"
+        , test (name <> " of the target") $
+            rejects TargetResult unchanged [call "noop" [], change (call "look" [])] "does not end with the target call" ]
+      | let unchanged = [call "noop" [], call "look" []]
+      , (name, change) <-
+          [ ("sender", \tx -> tx { src = 0x20000 }), ("value", \tx -> tx { value = 1 }), ("gas", \tx -> tx { gas = tx.gas - 1 })
+          , ("gas price", \tx -> tx { gasprice = tx.gasprice + 1 }), ("delay", waiting (1, 1)) ] :: [(String, Tx -> Tx)] ]
   , test "a different target" $ rejects TargetResult [setA 7, call "both" []] [setA 7, call "noop" []] "does not end with the target"
   , test "a changed argument" $ rejects TargetResult [setA 7, call "noop" []] [setA 8, call "noop" []] "is not the full one with calls removed"
   , test "a changed order" $ rejects TargetResult [setA 7, setB 1, call "noop" []] [setB 1, setA 7, call "noop" []] "is not the full one with calls removed"
@@ -673,6 +714,29 @@ forkTests = testGroup "RPC fork"
         Right cert -> assertEqual "unknown" (1, 1) (cert.preStateDiff.otherSlots, cert.preStateDiff.unsure)
       -- reading alone leaves nothing behind
       runReaderT (verifyMinimizedWith StrictState vm0 [call "readRemote" [], call "remote" []] 1 [call "remote" []]) env >>= accepted
+  , test "asks the RPC nothing to describe states" $
+      -- a server that takes connections and never answers
+      bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \server -> do
+        Socket.bind server (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+        Socket.listen server 5
+        port <- Socket.socketPort server
+        forked <- forkEnv
+        let env = forked { cfg = forked.cfg { rpcUrl = Just ("http://127.0.0.1:" <> T.pack (show port)) } }
+            asked = isJust <$> timeout 200_000 (Socket.accept server)
+            txs = [call "count" [], call "noop" []]
+        -- an initial state with a slot that was written without being read
+        (_, written) <- runReaderT (execTx vm0 (call "writeRemote" [uint 5])) env
+        modifyMVar_ env.fetchSession.sharedCache $ \c -> pure c { Fetch.slotCache = mempty }
+        runReaderT (verifyMinimized written txs 1 [call "noop" []]) env >>= \case
+          Left why -> assertFailure (T.unpack why)
+          Right cert -> assertEqual "initial state" Nothing cert.initialStateHash
+        runReaderT (minimizeSequence 1000 written txs 1) env >>= \case
+          Minimized short _ -> assertEqual "calls" ["noop"] (names short)
+          other -> assertFailure (show other)
+        asked >>= assertEqual "asked" False
+        -- the same server does notice a question
+        _ <- timeout 500_000 $ resolveBaseline env 1 [written]
+        asked >>= assertEqual "asked on purpose" True
   , test "the initial state hash does not depend on what was loaded" $ do
       env <- forkEnv
       cached <- remoteLoaded env
@@ -691,18 +755,21 @@ forkTests = testGroup "RPC fork"
 refusalTests :: TestTree
 refusalTests = testGroup "Refuses to certify"
   [ test "a sequence that is not deterministic" $ do
-      -- the fork's answer changes all the time
+      -- the fork's answer changes between two replays
       env <- forkEnv
-      let change = forever $ do
-            threadDelay 20
-            modifyMVar_ env.fetchSession.sharedCache $ \c -> do
-              slots <- evaluate (Map.adjust (+ 1) (remoteAddr, 1) c.slotCache)
-              pure c { Fetch.slotCache = slots }
-      bracket (forkIO change) killThread $ \_ -> do
-        minimizeIn env TargetResult [call "copyRemote" [], call "value" []] >>= notDeterministic
-        -- also when the target does not show it
-        minimizeIn env TargetResult [call "copyRemote" [], call "noop" []] >>= notDeterministic
-        runReaderT (verifyMinimized vm0 [call "copyRemote" [], call "noop" []] 1 [call "noop" []]) env >>= saying "disagree"
+      let change = modifyMVar_ env.fetchSession.sharedCache $ \c ->
+            pure c { Fetch.slotCache = Map.adjust (+ 1) (remoteAddr, 1) c.slotCache }
+          minimize between txs = fst <$> runReaderT (minimizeInterrupted between TargetResult 5000 vm0 txs (length txs - 1)) env
+          check between = checkInterrupted between noMask env TargetResult 2 vm0 [call "copyRemote" [], call "noop" []] 1 [call "noop" []]
+      minimize change [call "copyRemote" [], call "value" []] >>= notDeterministic
+      -- also when the target does not show it
+      minimize change [call "copyRemote" [], call "noop" []] >>= notDeterministic
+      check change >>= saying "disagree"
+      -- it is the change that makes the difference
+      minimize (pure ()) [call "copyRemote" [], call "noop" []] >>= \case
+        Minimized short _ -> assertEqual "calls" ["noop"] (names short)
+        other -> assertFailure (show other)
+      check (pure ()) >>= accepted
   , test "FFI, without running it" $ do
       let marker = "minimize-ffi-was-run"
           command f = call f [AbiString marker]
@@ -724,6 +791,13 @@ refusalTests = testGroup "Refuses to certify"
       minimizeIn env0 TargetResult [(call "noop" []) { dst = 0x1234567 }] >>= failsWith "failed"
   , test "a target outside the sequence" $
       run (minimizeSequence 100 vm0 [call "noop" []] 1) >>= failsWith "outside"
+  , test "a negative target index" $ do
+      run (minimizeSequence 100 vm0 [call "noop" []] (-1)) >>= failsWith "negative"
+      run (verifyMinimized vm0 [call "noop" []] (-1) [call "noop" []]) >>= saying "negative"
+  , test "a wait as the target" $ do
+      let wait = onlyWait (waiting (10, 1) (call "noop" []))
+      run (minimizeSequence 100 vm0 [setA 7, wait] 1) >>= failsWith "not a call"
+      rejects TargetResult [setA 7, wait] [wait] "not a call"
   , test "finds the call that first touches a point" $ do
       let txs = [call "noop" [], waiting (1, 1) (call "branch" []), setA 7, onlyWait (call "noop" []), call "branch" [], call "branch" [], call "value" []]
           pointsAt i = Set.fromList <$> run (targetCoverage vm0 (take (i + 1) txs))
@@ -779,8 +853,8 @@ genSequence = do
 
 propertyTests :: TestTree
 propertyTests = testGroup "Random sequences"
-  [ testProperty (show criterion <> ": proven, and no single call can go") $ withMaxSuccess 60 $
-      forAll genSequence $ \txs -> counterexample (show (names txs)) $ if not haveSolc then label skipped True else ioProperty $ do
+  [ needsSolc name . testProperty name $ withMaxSuccess 60 $
+      forAll genSequence $ \txs -> counterexample (show (names txs)) $ ioProperty $ do
         let ix = length txs - 1
         minimizeIn env0 criterion txs >>= \case
           Minimized short cert -> do
@@ -792,7 +866,7 @@ propertyTests = testGroup "Random sequences"
                 Right _ | not cert.onlyMinimal -> counterexample "budget ran out" (property False)
                 _ -> length [ () | Right _ <- oneLess ] === 0
           other -> pure $ counterexample (show other) (property False)
-  | criterion <- [TargetResult, StrictState] ]
+  | criterion <- [TargetResult, StrictState], let name = show criterion <> ": proven, and no single call can go" ]
   where
   -- without one call before the target, or, for an equal outcome, one wait
   withoutOne criterion short = concat
