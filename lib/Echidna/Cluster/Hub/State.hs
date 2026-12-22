@@ -65,6 +65,8 @@ data HubState = HubState
   , shards :: !(Map ShardName ShardTally)
   , contacts :: !(Map ShardName Double)
     -- ^ When each shard was last heard, not kept over a restart
+  , declined :: !(Map ShardName (Map Text Int))
+    -- ^ Offers and sequences that were not wanted, by reason; not kept either
   } deriving (Eq, Show)
 
 data Reservation = Reservation
@@ -148,7 +150,7 @@ instance FromJSON LogRecord where
 emptyHub :: Text -> HubState
 emptyHub hubId = HubState
   { hubId, reference = Nothing, known = mempty, reservations = mempty, sequences = mempty
-  , breakIds = mempty, breaks = mempty, sessions = mempty, shards = mempty, contacts = mempty }
+  , breakIds = mempty, breaks = mempty, sessions = mempty, shards = mempty, contacts = mempty, declined = mempty }
 
 emptyTally :: ShardTally
 emptyTally = ShardTally 0 0 0 Nothing
@@ -251,8 +253,10 @@ step conf now input st0 = case input of
       in pump $ st { sessions = Map.insert conn session' st.sessions }
 
     Offer { offer, points = PointSet offeredPoints }
-      | Set.null new -> (st, [Send conn NotWanted { offer, retryAfter = Nothing }])
-      | Set.null free -> (st, [Send conn NotWanted { offer, retryAfter = Just (ceiling (freeAt - now)) }])
+      | Set.null new -> (decline session.shard "known points" st, [Send conn NotWanted { offer, retryAfter = Nothing }])
+      | Set.null free ->
+          ( decline session.shard "reserved by another shard" st
+          , [Send conn NotWanted { offer, retryAfter = Just (ceiling (freeAt - now)) }] )
       | otherwise ->
           let reservation = Reservation { reserved = free, expires = now + conf.reservationTimeout }
           in ( st { reservations = Map.insert (session.shard, offer) reservation st.reservations }
@@ -265,9 +269,9 @@ step conf now input st0 = case input of
 
     Sequence { offer, handler, points = PointSet points, txs, certificate }
       | not (isJust (certificateCriterion certificate) || conf.allowUnproven) ->
-          (released offer, [Send conn NotWanted { offer, retryAfter = Nothing }])
+          (decline session.shard "no proof" (released offer), [Send conn NotWanted { offer, retryAfter = Nothing }])
       | null txs || points `Set.isSubsetOf` st.known ->
-          (released offer, [Send conn NotWanted { offer, retryAfter = Nothing }])
+          (decline session.shard "nothing new in the sequence" (released offer), [Send conn NotWanted { offer, retryAfter = Nothing }])
       | otherwise ->
           let number = maybe 1 ((+ 1) . fst) (Map.lookupMax st.sequences)
               record = LogSequence
@@ -345,6 +349,9 @@ reasonText key = case key.sameAs of
   KnownReason text -> text
   UnknownReason _ -> "reason unknown"
 
+decline :: ShardName -> Text -> HubState -> HubState
+decline shard why st = st { declined = Map.insertWith (Map.unionWith (+)) shard (Map.singleton why 1) st.declined }
+
 -- | Summary for the status file.
 hubStatus :: Double -> HubState -> Value
 hubStatus now st = object
@@ -379,6 +386,7 @@ hubStatus now st = object
       , "break_groups" .= length [ () | (_, g) <- withReason, name `Set.member` g.foundBy ]
       , "breaks_with_unknown_reason" .= length [ () | (_, g) <- without, name `Set.member` g.foundBy ]
       , "import_mismatches" .= t.mismatches
+      , "declined_offers" .= Map.findWithDefault mempty name st.declined
       , "foreign_share" .= ((.foreignShare) <$> t.latest)
       , "stats" .= t.latest
       ]
