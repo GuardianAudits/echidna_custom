@@ -293,7 +293,10 @@ ui vm dict initialCorpus cliSelectedContract = do
             TimeLimitReached | workerType == FuzzWorker -> do
               tests <- traverse readIORef env.testRefs
               when (any needsShrinking tests) $ void $ do
-                let shrinkAgent = FuzzerAgent workerId workerId vm dict [] 0 stateRef False
+                -- a state of its own: the agent starts from an empty one, and
+                -- the calls and logical coverage of the campaign must stay
+                shrinkRef <- newIORef initialWorkerState
+                let shrinkAgent = FuzzerAgent workerId workerId vm dict [] 0 shrinkRef False
                 runAgent shrinkAgent bus env
             _ -> pure ()
           liftIO $ pushCampaignEvent env (WorkerEvent workerId workerType (WorkerStopped stopReason))
