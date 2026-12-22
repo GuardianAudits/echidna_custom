@@ -200,6 +200,7 @@ execTxWith executeTx tx = do
   handleErrorsAndConstruction vmResult vmBeforeTx = case (vmResult, tx.call) of
     (Reversion, _) -> do
       tracesBeforeVMReset <- gets (.traces)
+      logsBeforeVMReset <- gets (.logs)
       codeContractBeforeVMReset <- gets (.state.codeContract)
       calldataBeforeVMReset <- gets (.state.calldata)
       callvalueBeforeVMReset <- gets (.state.callvalue)
@@ -211,11 +212,13 @@ execTxWith executeTx tx = do
       #block %= \b -> advanceBlock b tx.delay
       -- Undo reset of some of the VM state.
       -- Otherwise we'd lose all information about the reverted transaction like
-      -- contract address, calldata, result and traces.
+      -- contract address, calldata, result, traces and logs. The assertion checks
+      -- read the logs, so an AssertionFailed event has to survive the revert.
       #result ?= vmResult
       #state % #calldata .= calldataBeforeVMReset
       #state % #callvalue .= callvalueBeforeVMReset
       #traces .= tracesBeforeVMReset
+      #logs .= logsBeforeVMReset
       #state % #codeContract .= codeContractBeforeVMReset
       #burned .= burnedGas
     (VMFailure x, _) -> do

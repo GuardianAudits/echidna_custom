@@ -1,3 +1,7 @@
+## Unreleased
+
+* A call that emits `AssertionFailed` and then reverts is reported as a failed assertion again. Since the event checks moved from traces to logs, the revert discarded the event before it was checked, and the call was reported as passing.
+
 ## 4.5.2
 
 * Restore built-in logical coverage from the 4.3 line: per-method total/success/fail counts, revert reasons, and argument ranges. Written to `corpusDir/logical_coverage.json`, shown on the status line (`logic:`), included in the text report, and exposed over MCP as `get_logical_coverage` and `echidna://stats/logical-coverage`. Default on; `logicalCoverageTopN` (10) applies to the text summary only; stored revert reasons are capped by `logicalCoverageMaxReasons` (10).

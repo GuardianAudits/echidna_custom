@@ -11,5 +11,8 @@ contract Test {
     // unreachable
     emit AssertionFailed("error");
   }
-  
+  // must not be blamed for the event of an earlier, reverted call
+  function plain_revert() public {
+    revert();
+  }
 }
