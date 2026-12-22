@@ -1,5 +1,6 @@
 module Echidna.Onchain
-  ( etherscanApiKey
+  ( redactRpcPaths
+  , etherscanApiKey
   , fetchChainIdFrom
   , fetchWithFallbacks
   , rpcBlockEnv
@@ -134,8 +135,9 @@ fetchWithFallbacks urls action = go 1_000_000
         (action rpcUrl)
         (\(e :: SomeException) -> pure $ EVM.Fetch.FetchError (Text.pack $ show e))
       case result of
-        EVM.Fetch.FetchError e -> do
-          cooldown <- coolRpcUrl rpcUrl e
+        EVM.Fetch.FetchError reason -> do
+          cooldown <- coolRpcUrl rpcUrl reason
+          let e = redactRpcPaths urls reason
           hPutStrLn stderr $
             "WARNING: RPC fetch failed via " <> Text.unpack (rpcEndpointLabel urls rpcUrl) <>
             "; cooling for " <> show (round cooldown :: Integer) <> "s and trying fallback: " <>
@@ -187,6 +189,17 @@ redactRpcUrl rpcUrl =
       let afterScheme = Text.drop 3 rest
           (host, path') = Text.breakOn "/" afterScheme
        in scheme <> "://" <> host <> if Text.null path' then "" else "/<redacted>"
+
+-- | Take the paths of these URLs out of an error message: they are often API
+-- keys, and HTTP exceptions show the whole request.
+redactRpcPaths :: [Text] -> Text -> Text
+redactRpcPaths urls message = foldr hide message (concatMap secrets urls)
+  where
+    hide secret = Text.replace secret "/<redacted>"
+    secrets url =
+      let path = Text.dropWhile (/= '/') . Text.drop 3 . snd $ Text.breakOn "://" url
+          (withoutQuery, query) = Text.breakOn "?" path
+      in filter ((> 1) . Text.length) [query, withoutQuery, path]
 
 rpcEndpointLabel :: [Text] -> Text -> Text
 rpcEndpointLabel urls rpcUrl =
