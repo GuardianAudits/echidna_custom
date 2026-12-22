@@ -4,6 +4,7 @@ module Echidna.Cluster.Minimizer
   , minimizerProven
   , runMinimizer
   , findingCalls
+  , findingStates
   , initialStateHash
   ) where
 
@@ -15,7 +16,7 @@ import Data.Text (Text)
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Minimize
-  (Certificate(..), Criterion(..), MinimizeOutcome(..), findingCalls, initialStateHash, minimizeSequenceWith)
+  (Certificate(..), Criterion(..), MinimizeOutcome(..), findingCalls, findingStates, initialStateHash, minimizeSequenceWith)
 import Echidna.Types.Config (Env)
 import Echidna.Types.Tx (Tx)
 

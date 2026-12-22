@@ -18,7 +18,7 @@ import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -37,6 +37,7 @@ import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
+import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
@@ -130,6 +131,8 @@ callseqFrom origin publishState vm txSeq = do
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
   foundRef <- liftIO $ newIORef (0 :: Int, [])
+  -- the background thread starts from the states before the calls that found something
+  let keepsStates = isJust env.cluster
   let
     watched vmi tx = do
       earlier <- gets (.newCoverage)
@@ -138,7 +141,8 @@ callseqFrom origin publishState vm txSeq = do
       new <- gets (.newCoverage)
       modify' $ \ws -> ws { newCoverage = earlier || new }
       (ix, _) <- liftIO $ readIORef foundRef
-      liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then ix : found else found)
+      let !before = if new && keepsStates then Just $! compactVM vmi else Nothing
+      liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, before) : found else found)
       callLogs <- liftIO $ readIORef logsRef
       forM_ env.breakCollector $ \collector -> collectBreak collector callLogs (take (ix + 1) txSeq) tx (snd r)
       pure r
@@ -172,7 +176,7 @@ callseqFrom origin publishState vm txSeq = do
     Nothing -> pure newCoverage
     Just cluster -> liftIO $ do
       (_, found) <- readIORef foundRef
-      finishSequence cluster origin found (fst <$> results)
+      finishSequence cluster origin [ (ix, before) | (ix, Just before) <- found ] (fst <$> results)
   when intoCorpus $ do
     ncallseqs <- gets (.ncallseqs)
     -- Even if this takes a bit of time, this is okay as finding new coverage

@@ -78,7 +78,7 @@ nextJob cluster = do
       attributeOr other = readTVar cluster.findings >>= \case
         Empty -> other
         rest :|> finding -> do
-          let cost = length finding.txs
+          let cost = if null finding.before then length finding.txs else length finding.before
           afford cost
           writeTVar cluster.findings rest
           writeTVar cluster.counters c { minimizerCalls = c.minimizerCalls + cost }
@@ -114,7 +114,10 @@ settle cluster reserved used = do
 attribute :: Env -> ClusterEnv -> Finding -> IO ()
 attribute env cluster finding = do
   missing <- Set.fromList <$> missingPoints env cluster.knownPoints
-  reached <- runReaderT (findingCalls cluster.initialVm finding.txs missing) env
+  let calls = [ (index, vm, tx) | (index, vm) <- zip finding.gained finding.before, tx <- take 1 (drop index finding.txs) ]
+      replay | null calls = findingCalls cluster.initialVm finding.txs missing
+             | otherwise = findingStates calls missing
+  reached <- runReaderT replay env
   let found = [ f | f@(index, _) <- reached, null finding.gained || index `elem` finding.gained ]
   markKnown env cluster.knownPoints (Set.fromList (concatMap snd found))
   when (finding.rechecks && null found) $ atomically $

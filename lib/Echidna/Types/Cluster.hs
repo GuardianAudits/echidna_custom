@@ -168,13 +168,16 @@ data Finding = Finding
   { txs :: ![Tx]
   , gained :: ![Int]
     -- ^ The calls that found something when it ran; empty if not known
+  , before :: ![VM Concrete]
+    -- ^ The state before each of those, so that only they are replayed. They
+    -- share nearly everything with each other.
   , foundAt :: !Double
     -- ^ POSIX time
   , foreignPrefix :: !(Maybe (ImportId, Int))
     -- ^ The import it starts with, and that one's length
   , rechecks :: !Bool
     -- ^ Shared before a sync, on another build
-  } deriving (Eq, Show)
+  }
 
 -- | New points and the call that was the first to reach them, for the record.
 data AttributedPoints = AttributedPoints

@@ -17,6 +17,8 @@ module Echidna.Minimize.Replay
   , runTarget
   , TouchedPoints(..)
   , coveragePointSet
+  , countPoints
+  , coverageBytes
   , coveredOf
   , compactVM
   ) where
@@ -25,11 +27,16 @@ import Control.Exception (Exception, throwIO)
 import Control.Monad (filterM, forM, unless, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (runStateT)
-import Data.Bits (testBit)
+import Data.Bits (popCount, testBit)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Builder qualified as B
+import Data.ByteString.Char8 qualified as BS8
+import Data.ByteString.Lazy qualified as LBS
 import Data.IORef
 import Data.Map qualified as Map
 import Data.Primitive.PrimArray
-  (PrimArray, foldrPrimArray, getSizeofMutablePrimArray, indexPrimArray, readPrimArray, sizeofPrimArray, unsafeFreezePrimArray)
+  (PrimArray, foldlPrimArray', foldrPrimArray, getSizeofMutablePrimArray, indexPrimArray, readPrimArray, sizeofPrimArray, unsafeFreezePrimArray)
 import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -157,6 +164,26 @@ takeCoverage env = do
   readEntries ref = Map.elems <$> readIORef ref
   -- the same points have to mean the same value
   covers = foldrPrimArray (\word rest -> word /= 0 || rest) False
+
+-- | How many points there are.
+countPoints :: TouchedPoints -> Int
+countPoints (TouchedPoints units) = sum [ count bits + count edges | (bits, edges) <- Map.elems units ]
+  where count = foldlPrimArray' (\n word -> n + popCount word) 0
+
+-- | The same points give the same bytes on every host, and different points
+-- different ones: for each unit its kind and hash, then its depth and result
+-- bits and its edges, each as the number of words with a bit set and those
+-- words with their positions.
+coverageBytes :: TouchedPoints -> ByteString
+coverageBytes (TouchedPoints units) = LBS.toStrict $ B.toLazyByteString $ foldMap unit (Map.toAscList units)
+  where
+  unit ((kind, key), (bits, edges)) =
+    text (BS8.pack (show kind)) <> text (word256Bytes key) <> wordsOf bits <> wordsOf edges
+  text t = B.word64BE (fromIntegral (BS.length t)) <> B.byteString t
+  wordsOf arr =
+    let used = [ (w, word) | w <- [0 .. sizeofPrimArray arr - 1], let word = indexPrimArray arr w, word /= 0 ]
+    in B.word64BE (fromIntegral (length used))
+       <> foldMap (\(w, word) -> B.word64BE (fromIntegral w) <> B.word64BE (fromIntegral word)) used
 
 -- | All the points, which is expensive.
 coveragePointSet :: TouchedPoints -> Set CoveragePointId

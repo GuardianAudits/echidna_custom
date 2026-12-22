@@ -15,7 +15,7 @@ import Control.Concurrent.STM
 import Control.Monad (unless, when)
 import Control.Monad.Reader (MonadIO, liftIO)
 import Data.ByteString qualified as BS
-import Data.List (foldl')
+import Data.List (foldl', sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (listToMaybe)
 import Data.Sequence ((|>))
@@ -23,6 +23,8 @@ import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Vector qualified as V
+
+import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.ABI (encodeSig, hashSig, signatureCall)
 import Echidna.Cluster.Breaks (handlerOf, selectorBytes)
@@ -49,12 +51,13 @@ isOwnCall cluster tx = case tx.call of
 finishSequence
   :: ClusterEnv
   -> SequenceOrigin
-  -> [Int] -- ^ Indices of the calls that found something
+  -> [(Int, VM Concrete)] -- ^ The calls that found something, and the state before each
   -> [Tx]
   -> IO Bool
-finishSequence cluster origin found txs = getPOSIXTime >>= \now -> atomically $ do
+finishSequence cluster origin foundStates txs = getPOSIXTime >>= \now -> atomically $ do
   let
     calls = V.fromList txs
+    (found, before) = unzip (sortOn fst foundStates)
     foundOwn = filter (isOwnCall cluster . (calls V.!)) found
     intoCorpus = case origin of
       StartupCorpus -> not (null found)
@@ -65,6 +68,7 @@ finishSequence cluster origin found txs = getPOSIXTime >>= \now -> atomically $ 
     queueFinding cluster Finding
       { txs = take (maximum found + 1) txs
       , gained = found
+      , before
       , foundAt = realToFrac now
       , foreignPrefix = case origin of FromPool ident len -> Just (ident, len); _ -> Nothing
       , rechecks = False

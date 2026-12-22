@@ -136,7 +136,7 @@ replayImport cluster publishState vm imported
       void $ callseqFrom (FromHub ignored) publishState vm imported.txs
       now <- realToFrac <$> liftIO getPOSIXTime
       count $ \c -> c { rechecked = c.rechecked + 1 }
-      liftIO $ atomically $ queueFinding cluster Finding { txs = imported.txs, gained = [], foundAt = now, foreignPrefix = Nothing, rechecks = True }
+      liftIO $ atomically $ queueFinding cluster Finding { txs = imported.txs, gained = [], before = [], foundAt = now, foreignPrefix = Nothing, rechecks = True }
   | otherwise = do
       seqLen <- asks (.cfg.campaignConf.seqLen)
       beforeLastRef <- liftIO $ newIORef Nothing

@@ -55,6 +55,7 @@ module Echidna.Minimize
   , verifyMinimizedWith
   , targetCoverage
   , findingCalls
+  , findingStates
   , initialStateHash
     -- * For tests and measurements
   , SearchReport(..)
@@ -255,6 +256,26 @@ findingCalls vm0 txs wanted0 = do
     (_, _, found) <- foldM go (vm0, wanted0, []) (zip [0..] txs)
     pure (reverse found)
 
+-- | The same for calls whose state before is known, so that nothing else has to
+-- be replayed. The calls are in the order of the sequence.
+findingStates
+  :: (MonadIO m, MonadThrow m, MonadReader Env m)
+  => [(Int, VM Concrete, Tx)] -> Set CoveragePointId -> m [(Int, [CoveragePointId])]
+findingStates calls wanted0 = do
+  env <- ask
+  liftIO $ do
+    qs <- newQueriesWithFFI
+    env' <- privateEnv env
+    let
+      go _ [] = pure []
+      go wanted ((i, vm, tx) : rest)
+        | Set.null wanted = pure []
+        | otherwise = do
+            void $ execPrivate env' qs vm tx
+            new <- coveredOf env' wanted
+            (if Set.null new then id else ((i, Set.toAscList new) :)) <$> go (wanted `Set.difference` new) rest
+    go wanted0 calls
+
 -- | A hash of everything in the VM that can influence a transaction. Hosts that
 -- deployed the same build at the same fork block get the same hash, whatever
 -- each has loaded from the RPC: values equal to the fork's are left out. 'Left'
@@ -326,9 +347,6 @@ coverageKey = Key 0 Nothing CallCoverage 0
 callEntries :: Outcome -> Entries
 callEntries o = resultEntries o.result ++ logEntries o.logs ++ observedEntries o.after
 
-coverageBytes :: Set CoveragePointId -> ByteString
-coverageBytes = BS8.pack . unlines . map show . Set.toAscList
-
 -- | The checker. The mask is there for the mutation tests; anything but
 -- 'noMask' proves nothing.
 checkMinimized
@@ -397,9 +415,8 @@ checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedT
     both f = (,) <$> f fullRun <*> f shortRun
   (resF, resS) <- both $ bytesOf "the result" . results . (.outcome)
   (logF, logS) <- both $ bytesOf "a log" . logEntries . (.outcome.logs)
-  let shortPoints = coveragePointSet shortRun.outcome.coverage
-      covF = coverageBytes (coveragePointSet fullRun.outcome.coverage)
-      covS = coverageBytes shortPoints
+  let covF = coverageBytes fullRun.outcome.coverage
+      covS = coverageBytes shortRun.outcome.coverage
       keysOf es = map fst es
   same "the result" resF resS (keysOf (results fullRun.outcome))
   same "the logs" logF logS [Key 0 Nothing CallLog 0]
@@ -437,7 +454,7 @@ checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedT
         , resultHash = hashBytes resS
         , logsHash = hashBytes logS
         , coverageHash = hashBytes covS
-        , coveragePoints = Set.size shortPoints
+        , coveragePoints = countPoints shortRun.outcome.coverage
         , fullGas = fullRun.outcome.gasBurned
         , minimizedGas = shortRun.outcome.gasBurned
         , preStateDiff = diff (.before)
