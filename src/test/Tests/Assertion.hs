@@ -24,6 +24,7 @@ assertionTests = testGroup "Assertion-based Integration Testing"
     , testContract "assert/revert.sol"   (Just "assert/config.yaml")
       [ ("assert_revert passed",       solvedUsing "assert_revert" "AssertionFailed(..)")
       , ("assert_unreachable failed",  passed      "assert_unreachable")
+      , ("plain_revert failed",        passed      "plain_revert")
       ]
 
     -- Reverting transactions must still advance the block clock (PR #1554).

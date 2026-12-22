@@ -346,7 +346,10 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
         (result, vm') <- execFunc vm tx
         env <- ask
         let
-          !txEventDiffs = force $ extractEventValues env.dapp (vm { logs = [] }) vm'
+          -- Values from the events of a reverted call stay out of the dictionary.
+          !txEventDiffs = case vm'.result of
+            Just (VMFailure _) -> Map.empty
+            _ -> force $ extractEventValues env.dapp (vm { logs = [] }) vm'
           !eventDiffs' = force $ Map.unionWith Set.union txEventDiffs eventDiffs
         modify' $ \workerState -> workerState { totalGas = workerState.totalGas + fromIntegral (vm'.burned - vm.burned) }
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
