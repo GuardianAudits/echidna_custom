@@ -72,6 +72,7 @@ module Echidna.Minimize.State
   , Baseline(..)
   , readBaseline
   , resolveBaseline
+  , unknownOnFork
   , canonicalState
   , resultEntries
   , logEntries
@@ -91,7 +92,7 @@ import Data.Char (intToDigit)
 import Data.Foldable (toList)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -240,6 +241,16 @@ resolveBaseline env seconds vms = case env.cfg.rpcUrl of
   forkContracts f = f.env.contracts
   -- the only accounts not loaded from the fork that can equal the fork's
   looksEmpty c = not c.external && c.balance == Lit 0 && c.nonce == Just 0 && hasNoCode c
+
+-- | Whether a storage slot was present on one side only and the fork's value of
+-- it is not known, because it was written without being read. The two sides may
+-- then be equal after all.
+unknownOnFork :: Baseline -> Difference -> Bool
+unknownOnFork base d = case (base, d.key.account) of
+  (Fork { contracts, slots }, Just a) ->
+    d.key.field == AccStorage && (isNothing d.left || isNothing d.right)
+      && Map.member a contracts && not (Map.member (a, d.key.index) slots)
+  _ -> False
 
 hasNoCode :: Contract -> Bool
 hasNoCode c = case c.code of

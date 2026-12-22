@@ -662,6 +662,15 @@ forkTests = testGroup "RPC fork"
             assertEqual "block" (Just 1) cert.forkBlock
           other -> assertFailure (show other)
       runReaderT (verifyMinimized vm0 txs 4 [call "remote" []]) env >>= saying "CallResult"
+      -- a slot that is written but never read is listed as a difference
+      runReaderT (verifyMinimized vm0 [call "writeRemote" [uint 5], call "noop" []] 1 [call "noop" []]) env >>= \case
+        Left why -> assertFailure (T.unpack why)
+        Right cert -> assertEqual "known" (1, 0) (cert.preStateDiff.otherSlots, cert.preStateDiff.unsure)
+      unasked <- forkEnv
+      modifyMVar_ unasked.fetchSession.sharedCache $ \c -> pure c { Fetch.slotCache = mempty }
+      runReaderT (verifyMinimized vm0 [call "writeRemote" [uint 5], call "noop" []] 1 [call "noop" []]) unasked >>= \case
+        Left why -> assertFailure (T.unpack why)
+        Right cert -> assertEqual "unknown" (1, 1) (cert.preStateDiff.otherSlots, cert.preStateDiff.unsure)
       -- reading alone leaves nothing behind
       runReaderT (verifyMinimizedWith StrictState vm0 [call "readRemote" [], call "remote" []] 1 [call "remote" []]) env >>= accepted
   , test "the initial state hash does not depend on what was loaded" $ do

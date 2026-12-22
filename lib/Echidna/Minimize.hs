@@ -110,6 +110,10 @@ data StateDiff = StateDiff
   , otherSlots :: Int       -- ^ storage slots of every other contract
   , otherContracts :: Int   -- ^ contracts besides the harness that differ in anything
   , otherFields :: Int      -- ^ balances, nonces, code, block and cheatcode state
+  , unsure :: Int
+    -- ^ How many of these are slots whose fork value is not known, because they
+    -- were written without being read: they may have been given the fork's own
+    -- value. 'StrictState' fetches those values first.
   , examples :: [Text]
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
@@ -142,10 +146,6 @@ data Certificate = Certificate
     -- ^ gas the target burned. Not part of either criterion: on a fork it
     -- depends on which slots were loaded before.
   , preStateDiff, postStateDiff :: StateDiff
-  , differencesExact :: Bool
-    -- ^ False if the fork's value is not known for something that a call wrote
-    -- without reading it. The listed differences may then include writes of the
-    -- fork's own value. What the target does is compared all the same.
   , queries :: [Text]            -- ^ kinds of outside queries during the replays
   , forkBlock :: Maybe Word64
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
@@ -385,9 +385,9 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
   -- With 'TargetResult', the verdict is in. What follows describes the states.
   judged <- liftIO getMonotonicTime
   initialKnown <- resolve (if strict then strictSeconds else initialSeconds) [vm]
-  differencesExact <- resolve 0 reached
   described <- liftIO $ readBaseline env
-  let canonical = canonicalState (if strict then base else described)
+  let known = if strict then base else described
+      canonical = canonicalState known
   initial <- bytesOf "the initial state" (canonical vm)
   (preStateHash, postStateHash) <- if not strict then pure (Nothing, Nothing) else do
     (preF, preS) <- both $ bytesOf "the state before the target" . canonical . (.before)
@@ -397,7 +397,7 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
     pure (Just (hashBytes preS), Just (hashBytes postS))
   let fullWait = totalWait fullRun.waits
       minimizedWait = totalWait shortRun.waits
-      diff get = stateDiff env (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
+      diff get = stateDiff env known (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
       cert = Certificate
         { criterion
         , statement = statementOf criterion fullWait minimizedWait
@@ -419,7 +419,6 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
         , minimizedGas = shortRun.outcome.gasBurned
         , preStateDiff = diff (.before)
         , postStateDiff = diff (.outcome.after)
-        , differencesExact
         , queries = map (T.pack . show) (Set.toAscList seen)
         , forkBlock = env.cfg.rpcBlock <* env.cfg.rpcUrl
         }
@@ -432,12 +431,13 @@ checkTimed times mask env0 criterion fullRuns vm txs ix short = guardedText "a r
 hashJSON :: ToJSON a => a -> Text
 hashJSON = hashBytes . LBS.toStrict . encode
 
-stateDiff :: Env -> [Difference] -> StateDiff
-stateDiff env ds = StateDiff
+stateDiff :: Env -> Baseline -> [Difference] -> StateDiff
+stateDiff env base ds = StateDiff
   { harnessSlots = length [ () | k <- keys, isStorage k, k.account == harness ]
   , otherSlots = length [ () | k <- keys, isStorage k, k.account /= harness ]
   , otherContracts = Set.size (Set.fromList [ a | k <- keys, a@(Just _) <- [k.account], a /= harness ])
   , otherFields = length [ () | k <- keys, not (isStorage k) ]
+  , unsure = length (filter (unknownOnFork base) ds)
   , examples = map (ppDifference "full" "minimized") (take 5 ds)
   }
   where
