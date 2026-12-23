@@ -17,7 +17,7 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 import EVM.Fetch qualified as Fetch
 
 import Echidna ()
-import Echidna.Onchain (fetchWithFallbacks, redactRpcPaths, safeFetchSlotFrom)
+import Echidna.Onchain (fetchWithFallbacks, redactRpcPaths, rpcFailureCooldown, safeFetchSlotFrom)
 
 onchainTests :: TestTree
 onchainTests = testGroup "On-chain RPC"
@@ -81,6 +81,14 @@ onchainTests = testGroup "On-chain RPC"
           pure $ Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
         assertFetchSuccess after
         assertEqual "no cooldown for the interrupted URL" [primary] =<< readIORef attempts
+
+  , testCase "an endpoint that refuses the key is left alone for long" $ do
+      let refused = "HttpExceptionRequest Request { host = \"rpc.example\" } (StatusCodeException (Response {responseStatus = Status {statusCode = 401, statusMessage = \"Unauthorized\"}}) \"Access token missing or invalid\")"
+      assertEqual "refused" 3600 $ rpcFailureCooldown refused
+      assertEqual "forbidden" 3600 $ rpcFailureCooldown "Status {statusCode = 403, statusMessage = \"Forbidden\"}"
+      assertEqual "the monthly limit" 86400 $ rpcFailureCooldown "statusCode = 429 Monthly capacity limit exceeded"
+      assertEqual "too many requests" 600 $ rpcFailureCooldown "Status {statusCode = 429, statusMessage = \"Too Many Requests\"}"
+      assertEqual "anything else" 30 $ rpcFailureCooldown "connection reset by peer"
 
   , testCase "keys in URLs stay out of error messages" $ do
       let shown = redactRpcPaths ["https://rpc.example/v2/s3cret?key=abc"]

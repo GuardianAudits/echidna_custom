@@ -4,6 +4,7 @@ module Echidna.Onchain
   , fetchChainIdFrom
   , fetchWithFallbacks
   , rpcBlockEnv
+  , rpcFailureCooldown
   , rpcFallbackUrlsEnv
   , rpcUrlEnv
   , safeFetchContractFrom
@@ -183,10 +184,13 @@ clearRpcCooldown rpcUrl =
   modifyMVar rpcFailureCooldowns $ \cooldowns ->
     pure (Map.delete rpcUrl cooldowns, ())
 
+-- | How many seconds to leave an endpoint alone after a failure. A refused key
+-- does not come back within seconds, and each attempt holds up a worker.
 rpcFailureCooldown :: Text -> NominalDiffTime
 rpcFailureCooldown reason
   | any (`Text.isInfixOf` lower) ["monthly capacity", "capacity limit", "billing", "quota"] = 86_400
   | any (`Text.isInfixOf` lower) ["429", "rate limit", "ratelimit", "too many", "limit exceeded"] = 600
+  | any (`Text.isInfixOf` lower) ["statuscode = 401", "statuscode = 403", "unauthorized", "forbidden", "api key disabled"] = 3_600
   | otherwise = 30
   where
     lower = Text.toLower reason
