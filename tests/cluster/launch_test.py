@@ -414,7 +414,8 @@ class Cluster(Hosts):
         # the hub dies and comes back
         def pids(of):
             out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
-            return [int(l.split()[0]) for l in out.split("\n") if of in l and "echidna.bin" in l]
+            # a static build runs as it is, another one through the loader in its bundle
+            return [int(l.split()[0]) for l in out.split("\n") if of in l and os.path.basename(l.split()[1]) == "echidna"]
         before = self.hub(run)
         [hub] = pids("--cluster-serve " + home)
         os.kill(hub, signal.SIGKILL)
