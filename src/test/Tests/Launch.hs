@@ -124,4 +124,9 @@ launchTests = testGroup "Cluster launcher"
       missingHandlers output (Whitelist ["Breaks.check(uint256)", "Checks.note(uint256)"]) @?= []
       missingHandlers output (Whitelist ["Breaks.check(uint8)", "Breaks.late()", "Gone.late()"]) @?= ["Breaks.check(uint8)", "Gone.late()"]
       missingHandlers output (Blacklist ["Gone.late()"]) @?= []
+  , testCase "a handler with a struct is found under the filter's name" $ do
+      output <- compileContracts testConfig.solConf ("cluster/structs.sol" :| [])
+      missingHandlers output (Whitelist ["Structs.order(uint256,(uint256,uint256[]),(bool,address)[])"]) @?= []
+      missingHandlers output (Whitelist ["Structs.order(uint256,(uint256,uint256),(bool,address)[])"])
+        @?= ["Structs.order(uint256,(uint256,uint256),(bool,address)[])"]
   ]

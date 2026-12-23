@@ -39,6 +39,7 @@ import UnliftIO.Exception (finally, tryAny)
 
 import EVM.Solidity (BuildOutput(..), Contracts(..), Method(..), SolcContract(..))
 
+import Echidna.ABI (encodeSigWithName)
 import Echidna.Cluster.History
 import Echidna.Cluster.Hub.Log (parseLog)
 import Echidna.Cluster.Hub.State (LogRecord(..))
@@ -103,7 +104,8 @@ missingHandlers output = \case
   where
   Contracts contracts = output.contracts
   existing = Set.fromList
-    [ T.takeWhileEnd (/= ':') c.contractName <> "." <> method.methodSignature
+    -- written as the filter does: hevm's own signature is another for structs
+    [ encodeSigWithName c.contractName (method.name, snd <$> method.inputs)
     | c <- Map.elems contracts, method <- Map.elems c.abiMap ]
 
 sync :: ([String] -> FilePath -> IO EConfig) -> FilePath -> Manifest -> String -> IO ExitCode
