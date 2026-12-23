@@ -1,3 +1,5 @@
+Releases of distro-echidna, for fuzzing on many hosts, are in [CHANGELOG-distro.md](CHANGELOG-distro.md).
+
 ## Unreleased
 
 * A call that emits `AssertionFailed` and then reverts is reported as a failed assertion again. Since the event checks moved from traces to logs, the revert discarded the event before it was checked, and the call was reported as passing.

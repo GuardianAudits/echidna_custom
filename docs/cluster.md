@@ -98,8 +98,8 @@ those they have, except the connection, are kept. All other options go to every
 shard. The pool file has a host per line, the preferred ones first:
 
 ```
-con1 workers=6 mem=9G rts=-M8G
-con2 dir=/data/echidna-runs     # default: echidna-runs in the home directory
+host1 workers=6 mem=9G rts=-M8G
+host2 dir=/data/echidna-runs     # default: echidna-runs in the home directory
 ```
 
 A host is taken if it is x86-64 Linux, runs no fuzzer and no other cluster, has

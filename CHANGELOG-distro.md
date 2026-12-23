@@ -1,0 +1,86 @@
+# distro-echidna
+
+Echidna that fuzzes one suite on many hosts. Each release is an Echidna version
+plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
+Without a `cluster` section or a `--cluster-...` option it fuzzes like that
+Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
+
+## 4.5.2.1
+
+### Start a suite on many hosts with one command
+
+`--cluster-configs PREFIX --cluster-pool FILE` starts one shard for every YAML
+file with that prefix, each on a free host of its own.
+
+* Compiles the suite once and copies the build and this Echidna to all hosts over ssh; the hosts need no compiler and no Echidna
+* Takes only hosts that are idle and have enough memory and disk, and starts nothing if there are too few. `--cluster-dry-run` only shows the plan, `--cluster-claim-cmd` reserves hosts with your own command
+* `--cluster-status` shows every shard, `--cluster-stop` stops them, collects their results and releases the hosts. The run goes on when the terminal is closed
+* A missing shard is reported with the end of its log
+
+### Shards share what they find
+
+A shard that reaches new coverage sends the calls that lead there through a hub,
+and the other shards continue from there with their own handlers.
+
+* Each received sequence is mixed into a sequence of the shard's own corpus, whole and in order, used once and then dropped. It never enters the corpus by itself
+* The hub only accepts shards with the same Echidna, build, chain, fork block and initial state
+* A shard goes on fuzzing when the hub is away. One that cannot compute its initial state at the start, because the RPC does not answer, joins later
+* `echidna-hub` runs a hub by hand, with TLS and a token, for shards that are not started by the launcher
+
+### Only short sequences with a proof are shared
+
+A new minimizer removes every call and wait the find does not need. It then
+replays the full and the short sequence and shares the short one only if the
+last call ends in the same result, data, logs and coverage.
+
+* Runs in one background thread within `minimizerShare` of all calls (default 0.1)
+* The newest finds go first, and a search ends after two minutes with the best sequence so far
+
+### All breaks in one place
+
+* Every failed assertion counts, also the later ones of a handler whose test is already over
+* Breaks with the same handler and reason are one group, with its hits, shards, times, full sequence and a minimized one
+* `--cluster-note` puts a note next to a group
+
+### Change the suite while it runs
+
+`--cluster-sync RUN` moves all shards to another commit of the suite. The new
+build is prepared while the old one goes on, and nothing changes if it fails.
+
+* Shards keep their corpus. Sequences shared before are proven again on the new build
+* Known breaks are replayed and shown as open, changed or not reproduced. No group is dropped
+* `--cluster-pin` protects a run from this
+
+### Compare connected and separate shards
+
+* `--cluster-isolated` starts the same shards without a hub and collects their breaks in the same way
+* `points.jsonl` records when each shard reached which coverage, so the coverage of all shards together can be computed
+
+### Suites on a fork
+
+* An endpoint that refuses the key is left alone for an hour instead of 30 seconds
+* An RPC fetch can be interrupted, and a time limit no longer counts as a failure of the endpoint
+* RPC URLs in failover warnings no longer show the key
+* Each contract of the fork is decoded once instead of for every sequence
+
+### Memory and results
+
+* The input of every keccak is no longer kept until the end of a call. A suite with a long `setUp` went from 8.6 GB to 2.6 GB with one worker
+* The final report keeps the call count and the logical coverage of a campaign that ends while a break is being shrunk
+* A call that emits `AssertionFailed` and then reverts is reported as a failed assertion again (from `main`)
+
+### Other new options
+
+`--reuse-build` reads an existing build instead of compiling, and
+`--coverage-formats` overrides the config file.
+
+### Platforms
+
+Linux and macOS, each for x86-64 and ARM64. The archives contain `echidna` and
+`echidna-hub`. The launcher and its hosts have to be x86-64 Linux; it has only
+been used there.
+
+### Known limits
+
+* Sharing has not shown a clear gain in short runs. With 8 shards on one suite for 50 minutes, connected shards made 95% of the calls of separate ones and covered about 0.1% more instructions. Longer runs have not been compared
+* `minimizerShare` counts calls, not time. A shard that makes only a few calls per second needs a long time before it can afford its first minimization, and shares late

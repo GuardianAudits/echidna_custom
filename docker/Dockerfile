@@ -97,7 +97,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 RUN curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.1/install.sh | bash
 COPY --from=builder-solvers /solvers/bin/z3 /solvers/bin/bitwuzla /usr/local/bin/
-COPY --from=builder-echidna /root/.local/bin/echidna /usr/local/bin/echidna
+COPY --from=builder-echidna /root/.local/bin/echidna /root/.local/bin/echidna-hub /usr/local/bin/
 RUN ln -s /usr/local/bin/echidna /usr/local/bin/echidna-test
 COPY --from=builder-python3 /venv /venv
 # Copy Foundry tools from builder stage

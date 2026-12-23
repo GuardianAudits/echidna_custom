@@ -188,9 +188,10 @@
         in if pkgs.stdenv.isDarwin
         then pkgs.runCommand "echidna-stripNixRefs" {} ''
           mkdir -p $out/bin
-          cp ${pkgs.haskell.lib.dontCheck echidna-static}/bin/echidna $out/bin/
+          for program in echidna echidna-hub; do
+          cp ${pkgs.haskell.lib.dontCheck echidna-static}/bin/$program $out/bin/
           # rewrite /nix/... library paths to point to /usr/lib
-          exe="$out/bin/echidna"
+          exe="$out/bin/$program"
           chmod 777 "$exe"
           for lib in $(${otool} -L "$exe" | awk '/nix\/store/{ print $1 }'); do
             case "$lib" in
@@ -210,6 +211,7 @@
           # re-sign binary
           CODESIGN_ALLOCATE=${codesign_allocate} ${codesign} -f -s - "$exe"
           chmod 555 "$exe"
+          done
         '' else echidna-static;
 
         # if we pass a library folder to ghc via --extra-lib-dirs that contains
