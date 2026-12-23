@@ -17,6 +17,7 @@ import Data.Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as LBS
 import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -56,7 +57,7 @@ import EVM.Solidity (BuildOutput(..), SourceCache(..))
 import Echidna.Cluster.History (annotate, readHistory)
 import Echidna.Cluster.Hub.Log (parseLog)
 import Echidna.Cluster.Hub.Server
-import Echidna.Cluster.Hub.State (HubConf(..), applyRecord, emptyHub, hubStatus)
+import Echidna.Cluster.Hub.State (HubConf(..), LogRecord, applyRecord, emptyHub, hubStatus)
 import Echidna.Cluster.Launch.Scripts
 import Echidna.Cluster.Setup (loadToken)
 import Echidna.Solidity (compileContracts)
@@ -856,16 +857,23 @@ breaksOfRun home m = do
   where
   stored
     | not m.isolated = hubSummary home
-    | otherwise = do
-        logs <- forConcurrently m.shards $ \s -> do
-          let collected = home </> "results" </> T.unpack s.name </> "state" </> "hub.log"
-          exists <- doesFileExist collected
-          content <- if exists then BS.readFile collected
-            else fetch s `orElseIO` ""
-          case parseLog content of
-            Right (records, _) -> pure records
-            Left why -> [] <$ hPutStrLn stderr ("cluster: " <> s.host <> ": cannot read its breaks, " <> why)
-        pure $ hubStatus 0 $ foldl' (flip applyRecord) (emptyHub "") (concat logs)
+    | otherwise = hubStatus 0 . foldl' (flip applyRecord) (emptyHub "") <$> recordsOfRun home m (const True)
+
+-- | What the hub, or without one each shard, wrote down, from the lines of the
+-- logs that are wanted. The log of a long run is large.
+recordsOfRun :: FilePath -> Manifest -> (BS.ByteString -> Bool) -> IO [LogRecord]
+recordsOfRun home m wanted
+  | not m.isolated = BS.readFile (home </> "hub" </> "hub.log") >>= parsed "the hub"
+  | otherwise = fmap concat $ forConcurrently m.shards $ \s -> do
+      let collected = home </> "results" </> T.unpack s.name </> "state" </> "hub.log"
+      exists <- doesFileExist collected
+      (if exists then BS.readFile collected else fetch s `orElseIO` "") >>= parsed s.host
+  where
+  parsed whose content = case parseLog (BSC.unlines (filter wanted (complete content))) of
+    Right (records, _) -> pure records
+    Left why -> [] <$ hPutStrLn stderr ("cluster: " <> whose <> ": cannot read its breaks, " <> why)
+  -- the last line may still be in the writing
+  complete = BSC.lines . fst . BS.breakEnd (== 0x0a)
   fetch s = withCreateProcess (remoteCommand m.ssh s.host breakLogScript [s.dir]) { std_out = CreatePipe } $ \_ out _ p ->
     maybe (pure "") BS.hGetContents out <* waitForProcess p
 
@@ -916,15 +924,22 @@ after key l = listToMaybe [ rest | i <- [0 .. length l - 1], Just rest <- [strip
 
 showStatus :: FilePath -> Manifest -> IO ExitCode
 showStatus home m = do
+  (text, fine) <- describeStatus home m
+  mapM_ putStrLn text
+  pure $ if fine then ExitSuccess else ExitFailure 1
+
+-- | The state of a run as text, and whether it is as it should be.
+describeStatus :: FilePath -> Manifest -> IO ([String], Bool)
+describeStatus home m = do
   probes <- forConcurrently m.shards $ \s -> (s,) <$> probe m s
   hub <- hubShards home
   summary <- breaksOfRun home m
   hubProbe <- if m.isolated then pure Nothing else fmap (\(_, out, _) -> out) . Just <$> local probeScript [home, hubUnit m.run m.generation]
   stopped <- doesFileExist (home </> "stopped")
-  putStrLn $ "run " <> m.run <> (if stopped then " (stopped)" else "") <> (if m.isolated then ", isolated" else "")
-    <> (if m.generation == 1 then "" else ", generation " <> show m.generation)
-    <> maybe "" ((", commit " <>) . T.unpack) m.commit <> (if m.pinned then ", pinned" else "")
-    <> (if m.isolated then "" else ", hub " <> (if maybe False (isJust . lookup "alive" . keyValues) hubProbe then "running" else "NOT RUNNING"))
+  let title = "run " <> m.run <> (if stopped then " (stopped)" else "") <> (if m.isolated then ", isolated" else "")
+        <> (if m.generation == 1 then "" else ", generation " <> show m.generation)
+        <> maybe "" ((", commit " <>) . T.unpack) m.commit <> (if m.pinned then ", pinned" else "")
+        <> (if m.isolated then "" else ", hub " <> (if maybe False (isJust . lookup "alive" . keyValues) hubProbe then "running" else "NOT RUNNING"))
   let shown = maybe "-" show
       table = ["HOST", "CONFIG", "STATE", "CALLS/S", "COVERAGE", "SENT", "RECEIVED", "MISMATCHES", "BREAKS", "LAST CONTACT"] :
         [ [ s.host, s.config, p.condition
@@ -935,9 +950,8 @@ showStatus home m = do
           , maybe "-" (<> " s ago") (show <$> (h >>= (.contact))) ]
         | (s, p) <- probes, let h = Map.lookup s.name hub ]
       widths = foldr (zipWith max . map length) (repeat 0) table
-  forM_ table $ \row -> putStrLn $ dropWhileEnd isSpace $ unwords [ take w (c <> repeat ' ') <> " " | (w, c) <- zip widths row ]
-  mapM_ putStrLn (showBreaks summary)
-  pure $ if stopped || all ((.running) . snd) probes then ExitSuccess else ExitFailure 1
+      rows = [ dropWhileEnd isSpace $ unwords [ take w (c <> repeat ' ') <> " " | (w, c) <- zip widths row ] | row <- table ]
+  pure (title : rows <> showBreaks summary, stopped || all ((.running) . snd) probes)
 
 -- | Interrupt the shards of this run, fetch what they wrote, then stop the hub
 -- and release the hosts. Can be repeated; a host that did not work stays

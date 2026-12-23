@@ -120,8 +120,23 @@ files are copied with the suite.
 - `--cluster-status RUN` shows the state, `--cluster-stop RUN` stops the shards,
   collects what they wrote in `~/echidna-runs/RUN/results` and releases the
   hosts. The run goes on when the launcher's terminal is closed.
+- `--cluster-mcp RUN` lets an agent read the run, see below.
 - The launcher is no shard, unless it is in the pool and
   `--cluster-allow-launcher` is given.
+
+## Reading a run with an agent
+
+`echidna --cluster-mcp RUN` is an MCP server over standard input and output. It
+opens no port; from another computer it is started through ssh:
+
+```sh
+claude mcp add fuzzing -- ssh HOST echidna --cluster-mcp latest
+```
+
+`latest` is the newest run at the time of each question. The tools are
+`get_status`, `list_breaks` and `get_break`, which gives the failure, the events
+of the failing call and the minimized sequence, or with `sequence: full` the
+original one. They only read, and also work for isolated and stopped runs.
 
 ## Changing the suite of a running cluster
 

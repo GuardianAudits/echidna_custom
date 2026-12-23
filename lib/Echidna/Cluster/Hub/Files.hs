@@ -5,6 +5,7 @@ module Echidna.Cluster.Hub.Files
   , openRecords
   , storeRecords
   , writeStatus
+  , breakFile
   ) where
 
 import Control.Monad (forM_, unless)

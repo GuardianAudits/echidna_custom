@@ -44,6 +44,7 @@ import Echidna
 import Echidna.Campaign (isSuccessful)
 import Echidna.Cluster.Client (withClusterAgent)
 import Echidna.Cluster.Launch (Control, LaunchOptions, control, controlParser, launch, launchOptionsParser)
+import Echidna.Cluster.Launch.MCP (McpCommand, mcpParser, serveMcp)
 import Echidna.Cluster.Launch.Sync (SyncCommand, runSync, syncParser)
 import Echidna.Cluster.Replay (replayServer)
 import Echidna.Cluster.Setup (checkCluster)
@@ -84,6 +85,7 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
   execParser optsParser >>= \case
     Control command -> control command >>= exitWith
     Update command -> runSync loadAs command >>= exitWith
+    ServeMcp command -> serveMcp command >>= exitWith
     Fuzz opts (Just cluster) -> do
       args <- getArgs
       launch cluster args (NE.toList opts.cliFilePath) opts.cliRpcUrl (loadWith opts) >>= exitWith
@@ -265,6 +267,7 @@ data Command
   = Fuzz Options (Maybe LaunchOptions)
   | Control Control
   | Update SyncCommand
+  | ServeMcp McpCommand
 
 optsParser :: ParserInfo Command
 optsParser = info (helper <*> versionOption <*> command') $ fullDesc
@@ -272,7 +275,7 @@ optsParser = info (helper <*> versionOption <*> command') $ fullDesc
   <> header "Echidna"
 
 command' :: Parser Command
-command' = Control <$> controlParser <|> Update <$> syncParser <|> Fuzz <$> options <*> optional launchOptionsParser
+command' = Control <$> controlParser <|> Update <$> syncParser <|> ServeMcp <$> mcpParser <|> Fuzz <$> options <*> optional launchOptionsParser
 
 formats :: ReadM [CoverageFileType]
 formats = eitherReader $ \s -> if s == "none" then Right [] else
