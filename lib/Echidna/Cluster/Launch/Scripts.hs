@@ -197,7 +197,7 @@ probeScript = unlines
 
 -- | 1: directory. The end of a log, for people.
 tailScript :: String
-tailScript = "cd \"$1\" && tail -n 15 log"
+tailScript = "cd \"$1\" && { grep -a 'cluster: ' log | tail -n 3; tail -n 15 log; }"
 
 -- | 1: directory. The breaks an isolated shard stored.
 breakLogScript :: String

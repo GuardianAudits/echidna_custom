@@ -6,6 +6,7 @@
 -- it, and nothing that happens here can stop them.
 module Echidna.Cluster.Client
   ( withClusterAgent
+  , withClusterAgentUsing
   , SavedState(..)
   , saveState
   , restoreState
@@ -38,6 +39,8 @@ import System.Timeout (timeout)
 import UnliftIO.Async (race_, withAsync)
 import UnliftIO.Exception (Exception, finally, fromException, throwIO, tryAny)
 
+import EVM.Types (VM, VMType(Concrete))
+
 import Echidna.Cluster.Background (backgroundLoop)
 import Echidna.Cluster.Breaks (acknowledgeBreak, hitTotals, localKey, sendAgain)
 import Echidna.Cluster.Hooks (queueCandidate)
@@ -58,20 +61,35 @@ import Echidna.Worker (pushCampaignEvent)
 -- An isolated shard gets its files for the breaks instead.
 -- Afterwards the thread gets a few seconds to deliver what is left.
 withClusterAgent :: Env -> IO a -> IO a
-withClusterAgent env campaign = case env.cluster of
+withClusterAgent env = withClusterAgentUsing (hashInitialState env) env
+
+-- | With another way to hash the initial state; for tests.
+withClusterAgentUsing :: (VM Concrete -> IO (Either Text Text)) -> Env -> IO a -> IO a
+withClusterAgentUsing hashState env campaign = case env.cluster of
   Nothing | Just conf <- env.cfg.clusterConf, Just collector <- env.breakCollector ->
               withPointsLog env (clusterStateDir env.cfg conf) 60 (pure []) $
                 withLocalBreaks env conf collector campaign
           | otherwise -> campaign
   Just cluster -> do
     let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
-    build <- buildReference env cluster.initialVm
-    forM_ build.stateHash $ \hash -> tryAny $ restoreState stateFile hash cluster
+    reference <- newTVarIO =<< buildReferenceWith env =<< hashState cluster.initialVm
+    let restore build = forM_ build.stateHash $ \hash -> tryAny $ restoreState stateFile hash cluster
+        -- the hub refuses a shard without a hash, so there is no use in
+        -- talking to it before there is one
+        currentBuild = readTVarIO reference >>= \build -> if isJust build.stateHash then pure build else
+          hashState cluster.initialVm >>= \case
+            Left why -> throwIO $ NoStateHash why
+            Right hash -> do
+              let build' = build { stateHash = Just hash } :: BuildReference
+              restore build'
+              atomically $ writeTVar reference build'
+              pure build'
+    restore =<< readTVarIO reference
     queueRechecks (clusterStateDir env.cfg cluster.conf </> recheckFile) cluster
-    let save = forM_ build.stateHash $ \hash -> saveState stateFile hash cluster
+    let save = readTVarIO reference >>= \build -> forM_ build.stateHash $ \hash -> saveState stateFile hash cluster
         finds = atomically $ reverse <$> swapTVar cluster.attributed []
     withPointsLog env (clusterStateDir env.cfg cluster.conf) 60 finds $ withAsync (saverLoop env save) $ \_ ->
-      withAsync (networkLoop env cluster build) $ \_ ->
+      withAsync (networkLoop env cluster currentBuild) $ \_ ->
         withAsync (backgroundLoop env cluster) $ \_ ->
           (campaign <* finish cluster) `finally` tryAny save
 
@@ -100,8 +118,16 @@ instance Show RefusedByHub where
 
 instance Exception RefusedByHub
 
-networkLoop :: Env -> ClusterEnv -> BuildReference -> IO ()
-networkLoop env cluster build = do
+-- | The state could not be hashed yet, mostly because the RPC did not answer.
+newtype NoStateHash = NoStateHash Text
+
+instance Show NoStateHash where
+  show (NoStateHash why) = "cannot hash the initial state yet, trying again: " <> T.unpack why
+
+instance Exception NoStateHash
+
+networkLoop :: Env -> ClusterEnv -> IO BuildReference -> IO ()
+networkLoop env cluster currentBuild = do
   salt <- randomIO :: IO Int
   started <- getPOSIXTime
   go (T.pack (show started <> "/" <> show salt)) 0
@@ -135,6 +161,7 @@ networkLoop env cluster build = do
     forM_ open $ queueCandidate cluster
 
   connectOnce runId = do
+    build <- currentBuild
     token <- loadToken cluster.conf.tokenFile >>= either (throwIO . userError) pure
     address <- either (throwIO . userError) pure (parseHubAddress cluster.conf.hub)
     withHubConnection address cluster.conf.caFile $ \conn -> do
@@ -350,7 +377,8 @@ restoreState path stateHash cluster = do
     Just saved | saved.stateHash == stateHash -> atomically $ do
       writeTVar cluster.hubIdent saved.hub
       writeTVar cluster.cursor saved.cursor
-      writeTVar cluster.imports (Seq.fromList saved.imports)
+      -- a shard that got its hash late may have some to check again already
+      modifyTVar' cluster.imports (Seq.fromList saved.imports <>)
       writeTVar cluster.pool saved.pool
       -- not hit yet in this process
       modifyTVar' cluster.collector.known $ \known -> Map.union known $ Map.fromList

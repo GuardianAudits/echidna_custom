@@ -10,6 +10,8 @@ module Echidna.Cluster.Setup
   , clusterStatus
   , shardStats
   , buildReference
+  , buildReferenceWith
+  , hashInitialState
   ) where
 
 import Control.Concurrent.STM
@@ -140,13 +142,21 @@ clusterStateDir cfg conf = case (conf.stateDir, cfg.campaignConf.corpusDir) of
   (_, Just dir) -> dir </> "cluster"
   _ -> "echidna-cluster-" <> T.unpack conf.shard
 
+-- | What the hub compares the initial states by. It needs the RPC, so it can
+-- fail now and work later; what was fetched meanwhile is kept.
+hashInitialState :: Env -> VM Concrete -> IO (Either Text Text)
+hashInitialState env vm =
+  either (Left . T.pack . show) id <$> tryAny (evaluate . force =<< runReaderT (initialStateHash vm) env)
+
 buildReference :: Env -> VM Concrete -> IO BuildReference
-buildReference env vm = do
-  hashed <- tryAny $ evaluate . force =<< runReaderT (initialStateHash vm) env
-  stateHash <- case either (Left . T.pack . show) id hashed of
+buildReference env vm = hashInitialState env vm >>= buildReferenceWith env
+
+buildReferenceWith :: Env -> Either Text Text -> IO BuildReference
+buildReferenceWith env hashed = do
+  stateHash <- case hashed of
     Right h -> pure (Just h)
     Left why -> do
-      pushCampaignEvent env $ Failure $ "cluster: cannot hash the initial state, the hub will refuse this shard: " <> T.unpack why
+      pushCampaignEvent env $ Failure $ "cluster: cannot hash the initial state: " <> T.unpack why
       pure Nothing
   pure BuildReference
     { stateHash

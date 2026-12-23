@@ -29,7 +29,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import System.Directory (listDirectory)
+import System.Directory (doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (readProcessWithExitCode)
@@ -49,7 +49,7 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Cluster.Background (backgroundStep)
 import Echidna.Cluster.BreakKey
 import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary, handlerOf)
-import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent)
+import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent, withClusterAgentUsing)
 import Echidna.Cluster.History
 import Echidna.Cluster.Hooks (isOwnCall, queueCandidate, queueFinding)
 import Echidna.Cluster.Hub.Files (openRecords)
@@ -63,7 +63,7 @@ import Echidna.Cluster.Pool
 import Echidna.Cluster.Protocol
 import Echidna.Cluster.Queue
 import Echidna.Cluster.Replay
-import Echidna.Cluster.Setup (buildReference, checkCluster)
+import Echidna.Cluster.Setup (buildReference, checkCluster, hashInitialState)
 import Echidna.Cluster.Transport
 import Echidna.Cluster.Worker (clusterStep, expectedCost, withinShare)
 import Echidna.Config (parseConfig)
@@ -1027,7 +1027,10 @@ fuzzing :: FilePath -> (EConfig -> EConfig) -> Text -> Int -> (Env -> IO a) -> I
 fuzzing = fuzzingFile "cluster/lending.sol"
 
 fuzzingFile :: FilePath -> FilePath -> (EConfig -> EConfig) -> Text -> Int -> (Env -> IO a) -> IO a
-fuzzingFile file dir change name port action = do
+fuzzingFile = fuzzingWith withClusterAgent
+
+fuzzingWith :: (forall b. Env -> IO b -> IO b) -> FilePath -> FilePath -> (EConfig -> EConfig) -> Text -> Int -> (Env -> IO a) -> IO a
+fuzzingWith agentFor file dir change name port action = do
   cfg <- shardConfig (T.unpack name) port
   (env, vm, dict) <- prepareFile file $ change cfg
     { clusterConf = (\c -> c { tokenFile = Just (dir </> "token"), stateDir = Just (dir </> T.unpack name) }) <$> cfg.clusterConf }
@@ -1036,7 +1039,7 @@ fuzzingFile file dir change name port action = do
   let agent = FuzzerAgent
         { fuzzerId = 0, covSlot = 0, initialVm = vm, initialDict = dict, initialCorpus = []
         , testLimit = maxBound, stateRef, emitStopEvent = False }
-  withClusterAgent env $ Async.withAsync (runAgent agent env.bus env) $ \_ -> action env
+  agentFor env $ Async.withAsync (runAgent agent env.bus env) $ \_ -> action env
 
 status :: Env -> IO HubStatus
 status env = readTVarIO (clusterOf env).hubStatus
@@ -1046,7 +1049,22 @@ callsDone env = (.sequenceCalls) <$> readTVarIO (clusterOf env).counters
 
 networkTests :: TestTree
 networkTests = testGroup "network"
-  [ testCase "fuzzing goes on without the hub, and the shard comes back to it" $
+  [ testCase "a shard joins later if the RPC did not answer for its initial state at the start" $
+      withSystemTempDirectory "cluster" $ \dir -> testHub (dir </> "hub") id $ \port -> do
+        asked <- newIORef (0 :: Int)
+        let slow :: Env -> IO b -> IO b
+            slow env = withClusterAgentUsing (\vm -> do
+              n <- atomicModifyIORef' asked (\n -> (n + 1, n + 1))
+              if n <= 2 then pure (Left "the RPC did not answer in time") else hashInitialState env vm) env
+        fuzzingWith slow "cluster/lending.sol" dir id "a" port $ \env -> do
+          eventually "joined" $ (== Connected) <$> status env
+          readIORef asked >>= (@?= 3)
+          calls <- callsDone env
+          eventually "fuzzing" $ (> calls) <$> callsDone env
+          eventually "saves its place" $ doesFileExist (dir </> "a" </> "state.json")
+        -- the hash is known now, and not computed again
+        readIORef asked >>= (@?= 3)
+  , testCase "fuzzing goes on without the hub, and the shard comes back to it" $
       withSystemTempDirectory "cluster" $ \dir -> do
         -- both hubs must use the same port
         port <- testHub (dir </> "probe") id pure
