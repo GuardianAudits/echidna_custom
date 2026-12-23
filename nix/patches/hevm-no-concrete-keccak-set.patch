@@ -1,0 +1,16 @@
+--- a/src/EVM.hs
++++ b/src/EVM.hs
+@@ -497,9 +497,10 @@
+                       whenSymbolicElse
+                         (pure $ Keccak orig)
+                         (do
+-                          let kc = keccak' bs
+-                          modifying #keccakPreImgs (insert (bs, kc))
+-                          pure $ Lit kc
++                          -- Not recorded in keccakPreImgs: Echidna clears that set
++                          -- between transactions and never reads it, but a long call
++                          -- (a setUp above all) kept every hashed buffer alive.
++                          pure $ Lit (keccak' bs)
+                         )
+                     buf -> pure $ Keccak buf
+                   next

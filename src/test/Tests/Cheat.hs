@@ -1,6 +1,14 @@
 module Tests.Cheat (cheatTests) where
 
+import Control.Monad.ST (stToIO)
+import Control.Monad.State.Strict (runStateT)
+import Data.ByteString qualified as BS
 import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
+
+import EVM.Effects (defaultConfig)
+import EVM.Exec qualified
+import EVM.Types (Expr(..), VM(..), VMResult(..), VMType(..), keccak')
 
 import Common (testContract', solcV, solved, passed)
 import Echidna.Types.Worker (WorkerType(..))
@@ -8,7 +16,17 @@ import Echidna.Types.Worker (WorkerType(..))
 cheatTests :: TestTree
 cheatTests =
   testGroup "Cheatcodes Tests"
-    [ testContract' "cheat/ffi.sol" (Just "TestFFI") (Just (> solcV (0,5,0))) (Just "cheat/ffi.yaml") False FuzzWorker
+    [ testCase "a call does not keep what it hashed" $ do
+        -- hevm collected the input of every keccak until the call ended: a long
+        -- setUp held gigabytes. PUSH1 32 PUSH1 0 SHA3, MSTORE, RETURN the hash.
+        vm <- stToIO $ EVM.Exec.vmForEthrunCreation $
+          BS.pack [0x60, 0x20, 0x60, 0, 0x20, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3]
+        (result, vm') <- stToIO $ runStateT (EVM.Exec.exec defaultConfig) (vm :: VM Concrete)
+        case result of
+          VMSuccess (ConcreteBuf out) -> assertEqual "the hash" (keccak' (BS.replicate 32 0)) (word out)
+          _ -> assertBool "the code ran" False
+        assertBool "inputs kept" (null vm'.keccakPreImgs)
+    , testContract' "cheat/ffi.sol" (Just "TestFFI") (Just (> solcV (0,5,0))) (Just "cheat/ffi.yaml") False FuzzWorker
         [ ("echidna_ffi passed", solved "echidna_ffi") ]
     , testContract' "cheat/ffi2.sol" (Just "TestFFI") (Just (> solcV (0,5,0))) (Just "cheat/ffi.yaml") False FuzzWorker
         [ ("echidna_ffi passed", solved "echidna_ffi") ]
@@ -42,3 +60,5 @@ cheatTests =
         , ("echidna_failed_cheat_keeps_gas failed",  passed "echidna_failed_cheat_keeps_gas")
         ]
     ]
+  where
+  word = BS.foldl' (\acc b -> acc * 256 + fromIntegral b) 0

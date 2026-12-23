@@ -80,6 +80,7 @@
               ./nix/patches/hevm-total-byte-rendering.patch
               ./nix/patches/hevm-cheat-call-gas-cap.patch
               ./nix/patches/hevm-memory-geometric-growth.patch
+              ./nix/patches/hevm-no-concrete-keccak-set.patch
             ] ++ extraPatches;
           }) { secp256k1 = pkgs.secp256k1; })
           ([

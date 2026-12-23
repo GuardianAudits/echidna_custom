@@ -1,6 +1,7 @@
 ## Unreleased
 
 * A call that emits `AssertionFailed` and then reverts is reported as a failed assertion again. Since the event checks moved from traces to logs, the revert discarded the event before it was checked, and the call was reported as passing.
+* hevm no longer keeps the input of every keccak until the end of a call. Only symbolic execution of hevm itself reads that set, and Echidna cleared it between transactions, but a long `setUp` held several gigabytes. A suite that took 8.6 GB with one worker now takes 2.6 GB
 
 ## 4.5.2
 
