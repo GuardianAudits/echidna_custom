@@ -20,6 +20,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     strategy:
+      fail-fast: false # so that only a failed platform has to run again
       matrix:
         include:
           - os: ubuntu-latest

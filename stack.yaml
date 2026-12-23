@@ -10,6 +10,9 @@ extra-deps:
 - git: https://github.com/gustavo-grieco/haskell-mcp-server.git
   commit: 9fd60af428b96ae4bc63a133b3960ed934494189
 
+# the version of nixpkgs; the older one of the resolver lacks defaultSupported and defaultShared
+- tls-2.1.8
+
 - smt2-parser-0.1.0.1@sha256:1e1a4565915ed851c13d1e6b8bb5185cf5d454da3b43170825d53e221f753d77,1421
 - spawn-0.3@sha256:b91e01d8f2b076841410ae284b32046f91471943dc799c1af77d666c72101f02,1162
 - spool-0.1@sha256:77780cbfc2c0be23ff2ea9e474062f3df97fcd9db946ee0b3508280a923b83e2,1461
