@@ -158,7 +158,21 @@ struct Watcher {
     frames: Vec<Frame>,
     seen: Seen,
     logs: Vec<Log>,
+    /// The slots that were read and written since `record()`, in this order.
+    accesses: Option<Accesses>,
     abort: Option<Unsupported>,
+}
+
+#[derive(Default)]
+struct Accesses {
+    reads: Vec<(Address, U256)>,
+    writes: Vec<(Address, U256)>,
+}
+
+/// The slots of one account, each one where it came first.
+fn slots_of(address: Address, accesses: &[(Address, U256)]) -> Vec<U256> {
+    let mut seen = HashSet::<U256>::default();
+    accesses.iter().filter(|(a, slot)| *a == address && seen.insert(*slot)).map(|(_, slot)| *slot).collect()
 }
 
 impl Watcher {
@@ -201,12 +215,7 @@ impl Watcher {
             return self.give_up(interp, Unsupported::Cheatcode(selector));
         };
         match self.run_cheat(interp, message.depth - 1, cheat, &input) {
-            Ok(output) => {
-                // Without an answer to decode, Solidity first asks for the size
-                // of the cheatcodes' code, which is free in hevm too.
-                let asked = if output.is_empty() { WARM } else { 0 };
-                Some(done(message.gas_limit + WARM + asked, output))
-            }
+            Ok(output) => Some(done(message.gas_limit + WARM, output)),
             Err(why) => self.give_up(interp, why),
         }
     }
@@ -268,6 +277,15 @@ impl Watcher {
                 return Ok(cheats::key_address(&key).into_word().into());
             }
             Cheat::Label => return Ok(Bytes::new()),
+            Cheat::Record => {
+                self.accesses = Some(Accesses::default());
+                return Ok(Bytes::new());
+            }
+            Cheat::Accesses => {
+                let address = addr(0)?;
+                let of = |list: fn(&Accesses) -> &[(Address, U256)]| self.accesses.as_ref().map_or(Vec::new(), |a| slots_of(address, list(a)));
+                return Ok(cheats::abi_two_lists(&of(|a| &a.reads), &of(|a| &a.writes)));
+            }
             Cheat::ToStringUint => word(0)?.to_string(),
             Cheat::ToStringInt => alloy_primitives::I256::from_raw(word(0)?).to_string(),
             Cheat::ToStringAddress => addr(0)?.to_checksum(None),
@@ -298,7 +316,7 @@ fn is_precompile(address: &Address) -> bool {
 /// cheatcodes and the console, so it goes back.
 const WARM: u64 = 100;
 
-const WATCHED: [u8; 2] = [op::JUMPDEST, op::JUMPI];
+const WATCHED: [u8; 5] = [op::JUMPDEST, op::JUMPI, op::SLOAD, op::SSTORE, op::EXTCODESIZE];
 
 impl Inspector<T> for Watcher {
     fn inspector_config(&self) -> InspectorConfig {
@@ -323,6 +341,26 @@ impl Inspector<T> for Watcher {
                 let next = interp.pc() + 1;
                 if interp.original_bytecode_slice().get(next) != Some(&op::JUMPDEST) {
                     self.enter(next, interp.message().depth)
+                }
+            }
+            // hevm notes a write as a read too.
+            opcode @ (op::SLOAD | op::SSTORE) if self.accesses.is_some() => {
+                let write = opcode == op::SSTORE;
+                if let (Some(slot), false) = (interp.stack().peek(0), write && interp.is_static()) {
+                    let access = (interp.message().destination, slot);
+                    let accesses = self.accesses.as_mut().unwrap();
+                    accesses.reads.push(access);
+                    if write {
+                        accesses.writes.push(access);
+                    }
+                }
+            }
+            // Solidity asks whether there is code before some calls. For the
+            // cheatcodes and the console that is free in hevm.
+            op::EXTCODESIZE => {
+                let asked = interp.stack().peek(0).map(|word| Address::from_word(B256::from(word)));
+                if asked == Some(CHEATCODE) || asked == Some(CONSOLE) {
+                    interp.gas_mut().erase_cost(WARM);
                 }
             }
             _ => {}
@@ -522,6 +560,7 @@ impl Machine {
             frames: Vec::new(),
             seen: Seen::default(),
             logs: Vec::new(),
+            accesses: None,
             abort: None,
         };
         Self {
@@ -548,18 +587,9 @@ impl Machine {
     /// Runs one call. On success its changes stay, otherwise nothing changes.
     pub fn call(&mut self, block: Block, tx: Tx) -> Result<Done, Unsupported> {
         self.changes.clear();
-        let (sender, gas_price) = (tx.sender, tx.gas_price);
         let result = self.run(block, tx);
         match &result {
             Ok(done) if done.stop.is_success() => {
-                if !gas_price.is_zero() {
-                    // hevm pays the sender for the gas that is left. It also pays
-                    // refunds, which are not known here.
-                    let money = gas_price.wrapping_mul(U256::from(done.gas_left));
-                    if let Ok(mut account) = self.evm.state_mut().account(&sender) {
-                        account.add_balance(money);
-                    }
-                }
                 self.changes = changes(self.evm.state_mut());
                 self.evm.state_mut().commit_transaction();
             }
@@ -612,6 +642,7 @@ impl Machine {
         let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
         let watcher = self.watcher.insert(*self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above"));
         let logs = std::mem::take(&mut watcher.logs);
+        watcher.accesses = None;
         if let Some(why) = watcher.abort.take() {
             return Err(why);
         }

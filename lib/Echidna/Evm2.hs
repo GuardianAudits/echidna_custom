@@ -461,8 +461,8 @@ noteTotals evm2 = do
 -- | What differs, evm2 first and hevm second. Gas is left out: hevm counts it
 -- a little differently, which only a contract that reads it can see. With gas
 -- prices it also shows in the balance of the senders, so that is left out then.
-sameOutcome :: Env -> (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
-sameOutcome env (r1, vm1) (r2, vm2) = concat
+sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
+sameOutcome (r1, vm1) (r2, vm2) = concat
   [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]
   , [ "events: " <> show (length vm1.logs) <> " / " <> show (length vm2.logs) | vm1.logs /= vm2.logs ]
   , [ "time" | (vm1.block.timestamp, vm1.block.number) /= (vm2.block.timestamp, vm2.block.number) ]
@@ -477,14 +477,13 @@ sameOutcome env (r1, vm1) (r2, vm2) = concat
     only who = Merge.mapMaybeMissing $ \a c -> if c.external || trivial c then Nothing else Just
       [ "only " <> who <> " has " <> show a <> ": balance " <> show (forceWord c.balance) <> ", "
         <> show (BS.length (codeOf c)) <> " bytes of code, " <> show (Map.size $ nonZero $ stored c) <> " slots" ]
-    paysGas a = env.cfg.txConf.maxGasprice > 0 && any ((a ==) . LitAddr) env.cfg.solConf.sender
     trivial c = forceWord c.balance == 0 && BS.null (codeOf c) && Map.null (nonZero $ stored c)
     nonZero = Map.filter (/= 0)
     both = Merge.zipWithMaybeMatched $ \a c d ->
       let (s, t) | c.external = (Map.intersection (stored c) (stored d), Map.intersection (stored d) (stored c))
                  | otherwise = (nonZero $ stored c, nonZero $ stored d)
           slots = Map.keys $ Map.filter id $ Merge.merge (Merge.mapMissing $ \_ _ -> True) (Merge.mapMissing $ \_ _ -> True) (Merge.zipWithMatched $ \_ -> (/=)) s t
-          diffs = [ "balance" | forceWord c.balance /= forceWord d.balance, not (paysGas a) ]
+          diffs = [ "balance" | forceWord c.balance /= forceWord d.balance ]
             ++ [ "nonce" | c.nonce /= d.nonce ] ++ [ "code" | codeOf c /= codeOf d ]
             ++ [ "slots " <> show (take 3 slots) <> " of " <> show (length slots) | not (null slots) ]
       in if null diffs then Nothing else Just [show a <> ": " <> d' | d' <- diffs]

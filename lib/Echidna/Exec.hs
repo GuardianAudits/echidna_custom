@@ -49,7 +49,7 @@ import Echidna.Evm2 (callEvm2, noteCompared, noteRefused, sameOutcome, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeTypeOf, lookupUsingCodehashOrInsert)
-import Echidna.SymExec.Symbolic (forceBuf)
+import Echidna.SymExec.Symbolic (forceBuf, forceWord)
 import Echidna.Transaction
 import Echidna.Types (ExecException(..), fromEVM, emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..))
@@ -58,7 +58,7 @@ import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry, isJumpOp, n
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
-import Echidna.Types.Tx (TxCall(..), Tx(call, dst, delay), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
+import Echidna.Types.Tx (TxCall(..), Tx(call, dst, delay, gasprice), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
 import Echidna.Utility (getTimestamp, timePrefix)
 
 -- | Broad categories of execution failures: reversions, illegal operations, and ???.
@@ -118,6 +118,7 @@ execTxWith executeTx tx = do
       _ -> do
         #env % #contracts %= Map.map rememberStorage
         vmResult <- runFully
+        when (tx.gasprice /= 0) takeGasMoneyBack
         handleErrorsAndConstruction vmResult vmBeforeTx
         fromEVM clearTStorages
         pure vmResult
@@ -126,6 +127,14 @@ execTxWith executeTx tx = do
   rememberStorage c
     | ptrEq c.origStorage c.storage = c
     | otherwise = c { origStorage = c.storage } :: Contract
+  -- At the end hevm pays the sender for the gas that was not used. No money was
+  -- taken for gas before, so senders would get richer with every call.
+  takeGasMoneyBack = do
+    vm <- get
+    let used = vm.tx.gaslimit - vm.state.gas
+        refunds = min (used `quot` 5) (sum $ snd <$> vm.tx.subState.refunds)
+        paid = fromIntegral (vm.tx.gaslimit - max (used - refunds) vm.tx.txdataFloorGas) * vm.tx.gasprice
+    #env % #contracts % ix vm.tx.origin % #balance %= \balance -> Lit (forceWord balance - paid)
   runFully = do
     config <- asks (.cfg)
     -- TODO: Is the latest block a good default? It makes fuzzing hard to reproduce. Rethink this.
@@ -335,7 +344,7 @@ execTxWithCovObserving observe slot tx = do
               vm' <- get
               now <- counts
               let missed = if grew' then Just (show (fst now - fst before) <> " instructions, " <> show (snd now - snd before) <> " jumps") else Nothing
-              liftIO $ noteCompared evm2 tx missed $ sameOutcome env (r, after) (r', vm')
+              liftIO $ noteCompared evm2 tx missed $ sameOutcome (r, after) (r', vm')
               -- Go on with evm2's end, so that the machine keeps its state and
               -- a mistake in it shows in one of the next calls.
               put after

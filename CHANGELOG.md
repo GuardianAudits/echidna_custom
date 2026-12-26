@@ -5,6 +5,8 @@ Releases of distro-echidna, for fuzzing on many hosts, are in [CHANGELOG-distro.
 * A call that emits `AssertionFailed` and then reverts is reported as a failed assertion again. Since the event checks moved from traces to logs, the revert discarded the event before it was checked, and the call was reported as passing.
 * hevm no longer keeps the input of every keccak until the end of a call. Only symbolic execution of hevm itself reads that set, and Echidna cleared it between transactions, but a long `setUp` held several gigabytes. A suite that took 8.6 GB with one worker now takes 2.6 GB
 
+* With `maxGasprice` above 0, a sender no longer gets the price of the unused gas at the end of each call. Echidna never takes money for gas, so senders became richer with every call.
+
 ## 4.5.2
 
 * Restore built-in logical coverage from the 4.3 line: per-method total/success/fail counts, revert reasons, and argument ranges. Written to `corpusDir/logical_coverage.json`, shown on the status line (`logic:`), included in the text report, and exposed over MCP as `get_logical_coverage` and `echidna://stats/logical-coverage`. Default on; `logicalCoverageTopN` (10) applies to the text summary only; stored revert reasons are capped by `logicalCoverageMaxReasons` (10).

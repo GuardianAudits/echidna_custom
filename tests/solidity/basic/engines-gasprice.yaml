@@ -1,0 +1,7 @@
+testMode: assertion
+engine: compare
+seqLen: 30
+testLimit: 1000
+seed: 7
+shrinkLimit: 1
+maxGasprice: 1000

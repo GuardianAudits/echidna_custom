@@ -23,6 +23,14 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
       ]
+  , run "recorded storage accesses, both engines" "basic/engines-record.sol" "Record" "basic/engines-record.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      ]
+  , run "calls with a gas price, both engines" "basic/engines-gasprice.sol" "GasPrice" "basic/engines-gasprice.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      ]
   , run "sequences of evm2 run in hevm as well" "basic/Engines.sol" "Engines" "basic/engines-check.yaml"
       [ ("no sequence was checked", noted "checked in hevm, same")
       , ("hevm ends a sequence differently", fmap not . noted "DIFFERENT")

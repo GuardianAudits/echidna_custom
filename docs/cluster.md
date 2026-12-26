@@ -81,7 +81,8 @@ worker does nothing else until it is done. With evm2 this costs far more fuzzing
 than before. The hub's minimized sequence does not need it, so set
 `shrinkLimit: 1`.
 
-Every `engineCheck`-th sequence of a worker (default 1000) runs in hevm as well. A
+Every `engineCheck`-th sequence of a worker (default 1000) runs in hevm as well. So do
+the 2nd, 10th and 100th of the first worker, so that a mistake shows early. A
 line `sequences checked in hevm, DIFFERENT` in a shard's log is a mistake in one of
 the engines and worth a report.
 

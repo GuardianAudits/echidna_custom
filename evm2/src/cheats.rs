@@ -15,7 +15,7 @@ pub const CONSOLE: Address = address!("000000000000000000636F6e736F6c652e6c6f67"
 #[derive(Clone, Copy, Debug)]
 pub enum Cheat {
     Warp, Roll, Deal, Prank, StartPrank, StopPrank, Load, Store, Sign, Addr, Label,
-    ToStringUint, ToStringInt, ToStringAddress, ToStringBool, ToStringBytes32, ToStringBytes,
+    ToStringUint, ToStringInt, ToStringAddress, ToStringBool, ToStringBytes32, ToStringBytes, Record, Accesses,
 }
 
 static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
@@ -28,6 +28,7 @@ static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
         ("toString(uint256)", ToStringUint), ("toString(int256)", ToStringInt),
         ("toString(address)", ToStringAddress), ("toString(bool)", ToStringBool),
         ("toString(bytes32)", ToStringBytes32), ("toString(bytes)", ToStringBytes),
+        ("record()", Record), ("accesses(address)", Accesses),
     ]
     .into_iter()
     .map(|(signature, cheat)| (selector(signature), cheat))
@@ -65,6 +66,14 @@ pub fn abi_string(text: &str) -> Bytes {
     out.extend(text.as_bytes());
     out.resize(64 + text.len().div_ceil(32) * 32, 0);
     out.into()
+}
+
+/// Two arrays of words, `(bytes32[], bytes32[])`.
+pub fn abi_two_lists(first: &[U256], second: &[U256]) -> Bytes {
+    let number = |n: usize| U256::from(n);
+    let head = [number(64), number(96 + 32 * first.len()), number(first.len())];
+    let words = head.iter().chain(first).chain([&number(second.len())]).chain(second).flat_map(|w| w.to_be_bytes::<32>()).collect::<Vec<_>>();
+    words.into()
 }
 
 pub fn key(secret: U256) -> Option<SigningKey> {

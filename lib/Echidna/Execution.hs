@@ -151,11 +151,14 @@ callseqFrom origin publishState vm txSeq = do
       callLogs <- liftIO $ readIORef logsRef
       forM_ env.breakCollector $ \collector -> collectBreak collector vm0 callLogs (take (ix + 1) txSeq) tx (snd r)
       pure r
-  -- With evm2, every so many sequences one is run in hevm as well.
+  -- With evm2, every so many sequences one is run in hevm as well, and some of
+  -- the first worker's early ones, so that a wrong engine shows soon.
   nth <- (+ 1) <$> gets (.ncallseqs)
+  workerId <- gets (.workerId)
   let checked = case env.evm2 of
-        Just evm2 | conf.engine == FastEvm && conf.engineCheck > 0 && nth `mod` conf.engineCheck == 0 -> Just evm2
+        Just evm2 | conf.engine == FastEvm && conf.engineCheck > 0 && (nth `mod` conf.engineCheck == 0 || early) -> Just evm2
         _ -> Nothing
+      early = workerId == 0 && nth `elem` [2, 10, 100]
   endsRef <- liftIO $ newIORef []
   let
     run = maybe execFunc (const watched) env.breakCollector
@@ -297,7 +300,7 @@ checkInHevm evm2 private = go (1 :: Int)
   go n vm ((tx, fast) : rest) = do
     answer <- tryAny $ do
       slow <- runReaderT (execTx vm tx) private
-      differences <- evaluate $ force $ sameOutcome private fast slow
+      differences <- evaluate $ force $ sameOutcome fast slow
       pure (differences, snd slow)
     case answer of
       Right ([], vm') -> go (n + 1) vm' rest
