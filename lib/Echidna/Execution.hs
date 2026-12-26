@@ -380,7 +380,9 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
   go vm executedSoFar eventDiffs toExecute = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
-    updateTests (updateOpenTest vm0 vm (reverse executedSoFar))
+    let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
+    updateTests $ \test ->
+      if otherFunction lastCall test then pure Nothing else updateOpenTest vm0 vm (reverse executedSoFar) test
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     case toExecute of
@@ -400,6 +402,15 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
         -- of each transaction - `m ([(Tx, result, VM)])`
         (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' remainingTxs
         pure ((tx, result) : remaining, vm'', eventDiffs'')
+
+-- | The test for the assertions of one function cannot fail after a call of a
+-- function with another name. Saying so here saves every such test a hash of
+-- its signature after every call, which was most of the time of a cheap call
+-- in a contract with many functions.
+otherFunction :: Maybe TxCall -> EchidnaTest -> Bool
+otherFunction (Just (SolCall (called, _))) test
+  | AssertionTest False (name, _) _ <- test.testType = called /= name
+otherFunction _ _ = False
 
 -- | Update tests based on the return value from the given function.
 -- Nothing skips the update.
