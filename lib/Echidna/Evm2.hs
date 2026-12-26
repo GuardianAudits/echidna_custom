@@ -41,7 +41,7 @@ import Prelude hiding (foldl')
 import System.IO (hPutStrLn, stderr)
 import Optics.Core
 
-import EVM (cheatCode, initialContract)
+import EVM (initialContract)
 import EVM.Fetch qualified
 import EVM.Types hiding (Env)
 
@@ -435,10 +435,9 @@ sameOutcome (r1, vm1) (r2, vm2) = concat
   [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]
   , [ "events: " <> show (length vm1.logs) <> " / " <> show (length vm2.logs) | vm1.logs /= vm2.logs ]
   , [ "time" | (vm1.block.timestamp, vm1.block.number) /= (vm2.block.timestamp, vm2.block.number) ]
-  , concat $ Map.elems $ Merge.merge one one both (accounts vm1) (accounts vm2)
+  , concat $ Map.elems $ Merge.merge one one both vm1.env.contracts vm2.env.contracts
   ]
   where
-    accounts vm = Map.delete cheatCode vm.env.contracts
     brief = \case
       VMSuccess out -> "ok " <> show out
       VMFailure (Revert out) -> "revert " <> show out

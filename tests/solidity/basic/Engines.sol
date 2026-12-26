@@ -93,6 +93,11 @@ contract Engines {
     function storeEmpty(address x, uint256 v) external { x = address(uint160(uint256(keccak256(abi.encode(x))))); vm.deal(x, 1); vm.store(x, bytes32(uint256(7)), bytes32(v)); require(uint256(vm.load(x, bytes32(uint256(7)))) == v); many[36] = x.code.length; }
     function loadEmpty(address x) external { x = address(uint160(uint256(keccak256(abi.encode(x))))); many[37] = uint256(vm.load(x, bytes32(uint256(7)))); }
     function storeCheat(uint256 v) external { vm.store(address(vm), bytes32(uint256(7)), bytes32(v)); many[38] = address(vm).code.length; }
+    function loadCheat() external { many[39] = uint256(vm.load(address(vm), bytes32(uint256(7)))); }
+    // nothing touches these addresses, so hevm keeps their slots too
+    function bare(uint8 k) internal pure returns (address) { return address(uint160(uint256(keccak256(abi.encode(k % 3, "bare"))))); }
+    function storeBare(uint8 k, uint256 v) external { vm.store(bare(k), bytes32(uint256(7)), bytes32(v)); }
+    function loadBare(uint8 k) external { many[41] = uint256(vm.load(bare(k), bytes32(uint256(7)))); }
 
     // hevm looks at the balance of this contract, not of x
     function prankRichCreate(address x, uint96 v) external { v %= 1000; vm.deal(address(this), v); vm.deal(x, uint256(v) + 1); vm.prank(x); try new Who{value: v}() returns (Who w) { many[40] = uint160(w.last()); } catch { many[40] = 1; } a.hit(); }

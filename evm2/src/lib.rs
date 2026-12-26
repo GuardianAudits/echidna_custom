@@ -439,7 +439,7 @@ fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
         let same = before.as_ref().is_none_or(|before| before.as_ref() == Some(&info));
         // An address that was only touched is not an account, unless it has slots now.
         let nothing = same || before == Some(None) && info.is_empty();
-        if nothing && slots.is_empty() || address == CHEATCODE {
+        if nothing && slots.is_empty() {
             continue;
         }
         let new_code = before.is_some_and(|before| before.map(|b| b.code_hash).unwrap_or(KECCAK256_EMPTY) != info.code_hash);
