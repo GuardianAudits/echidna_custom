@@ -2,6 +2,7 @@
 pub mod cheats;
 pub mod coverage;
 mod ffi;
+mod stack;
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U256, keccak256, map::{HashMap, HashSet}};
 use cheats::{CHEATCODE, CONSOLE, Cheat};
@@ -491,6 +492,8 @@ pub struct Machine {
     missing: Missing,
     /// A call is running.
     busy: Arc<AtomicBool>,
+    /// Where the contracts run.
+    stack: stack::Stack,
 }
 
 impl Machine {
@@ -516,7 +519,15 @@ impl Machine {
             logs: Vec::new(),
             abort: None,
         };
-        Self { evm, base, watcher: Some(Box::new(watcher)), changes: Vec::new(), missing, busy: Default::default() }
+        Self {
+            evm,
+            base,
+            watcher: Some(Box::new(watcher)),
+            changes: Vec::new(),
+            missing,
+            busy: Default::default(),
+            stack: stack::Stack::new(),
+        }
     }
 
     /// Back to the starting state, except for what `patch` says.
@@ -581,9 +592,7 @@ impl Machine {
             ..Default::default()
         };
         self.evm.set_inspector(self.watcher.take().expect("between calls"));
-        // Nested calls nest on the machine's stack too, about 3 kB each, and
-        // threads of a static build have little: 128 kB with musl.
-        let result = stacker::grow(16 << 20, || Host::execute_message(&mut self.evm, &mut message));
+        let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
         let watcher = self.watcher.insert(*self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above"));
         let logs = std::mem::take(&mut watcher.logs);
         if let Some(why) = watcher.abort.take() {

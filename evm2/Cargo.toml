@@ -9,8 +9,15 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "secp256k1", "blst", "portable", "bn"] }
 alloy-primitives = { version = "1", features = ["map-foldhash", "asm-keccak"] }
-stacker = "0.1"
 k256 = { version = "0.13", features = ["ecdsa"] }
+
+# for the stack of a machine, see src/stack.rs
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+psm = "0.1"
+
+[target.'cfg(not(unix))'.dependencies]
+stacker = "0.1"
 
 [dev-dependencies]
 serde_json = "1"

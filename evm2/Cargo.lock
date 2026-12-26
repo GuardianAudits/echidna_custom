@@ -1349,6 +1349,8 @@ dependencies = [
  "alloy-primitives",
  "evm2",
  "k256 0.13.4",
+ "libc",
+ "psm",
  "serde_json",
  "stacker",
 ]
