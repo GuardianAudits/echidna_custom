@@ -38,6 +38,8 @@
 -- * Per contract, @codehash@, @opIxMap@ and @codeOps@: functions of @code@.
 --   Every place that sets @code@ (@initialContract@, @replaceCode@,
 --   @replaceCodeEtch@) computes them from the new code.
+-- * Per contract, @origStorage@: every call starts by setting it to the
+--   storage, see 'Echidna.Exec.execTx'.
 --
 -- == Values that are not loaded
 --
@@ -121,7 +123,6 @@ data Field
   | AccCode | AccNonce | AccBalance
   | AccExternal -- ^ decides what an absent slot means
   | AccCollides -- ^ storage map not empty on an otherwise empty account; read by CREATE
-  | AccOrigStorage -- ^ never refreshed between calls here; feeds SSTORE gas
   | AccStorage | AccTStorage
   -- What a call does
   | CallResult | CallLog | CallObserved | CallCoverage
@@ -164,7 +165,7 @@ ppKey :: Key -> Text
 ppKey k = fork <> maybe "" (\a -> "contract " <> showT a <> " ") k.account <> showT k.field <> ix
   where
   fork = if k.scope == 0 then "" else "fork " <> showT (k.scope - 1) <> " "
-  ix | k.field `elem` [AccStorage, AccOrigStorage, AccTStorage] = " slot " <> showT k.index
+  ix | k.field `elem` [AccStorage, AccTStorage] = " slot " <> showT k.index
      | k.field == CallLog = " #" <> showT (toInteger k.index)
      | otherwise = ""
 
@@ -317,8 +318,7 @@ contractsEntries base i = concatMap one . Map.toAscList
   one (a, _) = [(Key i Nothing AccCode 0, Opaque (showT a))]
 
 contractEntries :: Baseline -> Int -> Addr -> Contract -> Entries
-contractEntries base i a c = header ++ slotsOf AccOrigStorage zero c.origStorage
-                                    ++ slotsOf AccStorage slotBase c.storage
+contractEntries base i a c = header ++ slotsOf AccStorage slotBase c.storage
                                     ++ slotsOf AccTStorage zero c.tStorage
   where
   k f = Key i (Just a) f

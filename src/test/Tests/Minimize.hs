@@ -530,7 +530,6 @@ stateFaults =
   , (AccBalance, "balance", onAccount harness $ \c -> c { balance = Lit 1 })
   , (AccExternal, "external", onAccount harness $ \c -> c { external = True })
   , (AccCollides, "touched slot of an account without nonce and code", onSlots user (Map.insert 1 0))
-  , (AccOrigStorage, "original storage", onAccount harness $ \c -> c { origStorage = ConcreteStore (Map.singleton 1 1) })
   , (AccStorage, "one slot", onSlots harness (Map.insert 0 99))
   , (AccStorage, "one slot lost", onSlots harness (Map.delete 4))
   , (AccTStorage, "transient slot", onAccount harness $ \c -> c { tStorage = ConcreteStore (Map.singleton 0 1) })
