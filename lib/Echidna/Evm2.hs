@@ -36,7 +36,7 @@ import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Vector qualified as V
 import Data.Word (Word64)
 import Foreign (Ptr, alloca, castPtr, nullPtr, peek, plusPtr, withArrayLen)
-import Foreign.C.Types (CSize(..))
+import Foreign.C.Types (CSize)
 import Prelude hiding (foldl')
 import System.IO (hPutStrLn, stderr)
 import Optics.Core
@@ -46,6 +46,7 @@ import EVM.Fetch qualified
 import EVM.Types hiding (Env)
 
 import Echidna.Events (emptyEvents)
+import Echidna.Evm2.Foreign
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
 import Echidna.Transaction (hasSelfdestructed, setupTx)
@@ -55,14 +56,6 @@ import Echidna.Types.Coverage (CovEntry(..), recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Evm2
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
-
-foreign import ccall safe "evm2_base_new" c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
-foreign import ccall safe "evm2_learn_slot" c_learnSlot :: Ptr Base -> Ptr Word64 -> IO ()
-foreign import ccall safe "evm2_learn_account" c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO ()
-foreign import ccall safe "evm2_machine_new" c_machineNew :: Ptr Base -> IO (Ptr Machine)
-foreign import ccall safe "evm2_machine_reset" c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO ()
-foreign import ccall safe "evm2_machine_call" c_machineCall :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
-foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 
 type Contracts = Map (Expr EAddr) Contract
 

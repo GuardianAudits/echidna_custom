@@ -50,6 +50,7 @@ import Echidna.Cluster.Replay (replayServer)
 import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
 import Echidna.Evm2 (noteTotals)
+import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
 import Echidna.Output.Corpus
@@ -458,7 +459,7 @@ options = Options . NE.fromList
 
 versionOption :: Parser (a -> a)
 versionOption = infoOption
-                  ("Echidna " ++ showVersion version ++ " with evm2")
+                  ("Echidna " ++ showVersion version ++ if Evm2.available then " with evm2" else "")
                   (long "version" <> help "Show version")
 
 overrideConfig :: EConfig -> Options -> IO EConfig

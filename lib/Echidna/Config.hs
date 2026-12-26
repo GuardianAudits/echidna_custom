@@ -15,6 +15,7 @@ import Data.Yaml qualified as Y
 import EVM.Solvers (Solver(..))
 import EVM.Types (Addr, VM(..), W256)
 
+import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Mutator.Corpus (defaultMutationConsts)
 import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
@@ -148,11 +149,14 @@ instance FromJSON EConfigWithUsage where
         <*> engine
         where
         engine = v ..:? "engine" >>= \case
-          Nothing                -> pure FastEvm
+          Nothing                -> pure $ if Evm2.available then FastEvm else Hevm
           Just ("hevm" :: String) -> pure Hevm
-          Just "evm2"            -> pure FastEvm
-          Just "compare"         -> pure CompareEngines
+          Just "evm2"            -> needsEvm2 FastEvm
+          Just "compare"         -> needsEvm2 CompareEngines
           Just s                 -> fail $ "Unrecognized engine: " <> s
+        needsEvm2 e
+          | Evm2.available = pure e
+          | otherwise = fail "This Echidna was built without the evm2 engine (cabal flag evm2); use engine: hevm"
         smtSolver = v ..:? "symExecSMTSolver" >>= \case
           Just ("z3" :: String)  -> pure Z3
           Just "cvc5"            -> pure CVC5

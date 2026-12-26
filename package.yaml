@@ -40,7 +40,6 @@ default-extensions:
 
 library:
   source-dirs: lib/
-  extra-libraries: echidna_evm2
   other-modules:
     - Echidna.Encoding
     - Paths_echidna
@@ -105,6 +104,9 @@ library:
     - condition: "!os(windows)"
       dependencies:
         - unix
+    - condition: flag(evm2)
+      extra-libraries: echidna_evm2
+      cpp-options: -DEVM2
 
 executables:
   echidna:
@@ -204,5 +206,12 @@ tests:
 flags:
   static:
     description: Pass -static to ghc when linking the stack binary.
+    manual: true
+    default: false
+  evm2:
+    description: >-
+      Link the evm2 engine and use it by default. It needs libechidna_evm2.a:
+      run `cargo build --release` in evm2/ and pass
+      --extra-lib-dirs=evm2/target/release (as an absolute path) to cabal.
     manual: true
     default: false
