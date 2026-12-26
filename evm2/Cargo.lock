@@ -1350,6 +1350,7 @@ dependencies = [
  "evm2",
  "k256 0.13.4",
  "serde_json",
+ "stacker",
 ]
 
 [[package]]

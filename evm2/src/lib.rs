@@ -16,7 +16,7 @@ use evm2::{
         MessageResult, MessageResultExt, op,
     },
 };
-use std::{fmt, sync::{Arc, Mutex, RwLock}};
+use std::{fmt, sync::{Arc, Mutex, RwLock, atomic::AtomicBool}};
 
 type T = BaseEvmTypes;
 
@@ -89,12 +89,12 @@ impl Database for Db {
     type Error = Unsupported;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Unsupported> {
-        if let Some(account) = self.patch.0.get(address).or_else(|| self.base.accounts.get(address)) {
-            return Ok(account.info.clone());
-        }
         if *address == CHEATCODE {
             // Solidity checks that there is code before it calls a cheatcode.
             return Ok(Some(AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0])))));
+        }
+        if let Some(account) = self.patch.0.get(address).or_else(|| self.base.accounts.get(address)) {
+            return Ok(account.info.clone());
         }
         if is_precompile(address) || *address == CONSOLE {
             return Ok(None);
@@ -140,6 +140,7 @@ struct Frame {
     /// hevm's `overrideCaller` and `resetCaller`: they belong to the frame that called `prank`.
     prank: Option<Address>,
     once: bool,
+    running: bool,
 }
 
 /// Watches the call: cheatcodes, pranks, coverage, events.
@@ -166,6 +167,18 @@ impl Watcher {
         frame.block = self.seen.enter(frame.unit, depth, frame.block, pc);
     }
 
+    /// A frame that ran out of gas or did something forbidden stopped
+    /// somewhere in its last block. That block does not count as reached.
+    fn broke_off(&mut self, depth: u16, stop: InstrStop) {
+        use InstrStop::*;
+        if let Some(frame) = self.frames.get_mut(depth as usize)
+            && std::mem::take(&mut frame.running)
+            && !matches!(stop, Stop | Return | SelfDestruct | Revert | InvalidFEOpcode | OpcodeNotFound | InvalidJump)
+        {
+            self.seen.retract(frame.unit, frame.block, depth);
+        }
+    }
+
     fn give_up(&mut self, interp: &mut Interpreter<'_, '_, T>, why: Unsupported) -> Option<MessageResult<T>> {
         self.abort = Some(why.clone());
         interp.fail(ExecutionError::Fatal(why.to_string().into()));
@@ -179,7 +192,7 @@ impl Watcher {
             return self.give_up(interp, Unsupported::Cheatcode(selector));
         };
         match self.run_cheat(interp, message.depth - 1, cheat, &input) {
-            Ok(output) => Some(done(message.gas_limit, output)),
+            Ok(output) => Some(done(message.gas_limit + WARM, output)),
             Err(why) => self.give_up(interp, why),
         }
     }
@@ -203,8 +216,6 @@ impl Watcher {
                 evm.set_block(block);
                 return Ok(Bytes::new());
             }
-            Cheat::GetBlockTimestamp => return Ok(evm.block().timestamp.to_be_bytes_vec().into()),
-            Cheat::GetBlockNumber => return Ok(evm.block().number.to_be_bytes_vec().into()),
             Cheat::Deal => {
                 evm.state_mut().account(&addr(0)?).map_err(|_| bad())?.set_balance(word(1)?);
                 return Ok(Bytes::new());
@@ -269,6 +280,10 @@ fn is_precompile(address: &Address) -> bool {
     (word >= U256::ONE && word <= U256::from(0x11)) || word == U256::from(0x100)
 }
 
+/// What the EVM took for calling a known address; hevm charges nothing for
+/// cheatcodes and the console, so it goes back.
+const WARM: u64 = 100;
+
 const WATCHED: [u8; 2] = [op::JUMPDEST, op::JUMPI];
 
 impl Inspector<T> for Watcher {
@@ -281,7 +296,7 @@ impl Inspector<T> for Watcher {
         let depth = message.depth;
         let code = &message.code;
         let unit = self.seen.unit(&self.base.codes, message.kind.is_create(), code.hash_slow(), code.original_byte_slice());
-        *self.frame(depth) = Frame { unit, block: coverage::START, ..Frame::default() };
+        *self.frame(depth) = Frame { unit, block: coverage::START, running: true, ..Frame::default() };
         self.enter(0, depth);
     }
 
@@ -312,7 +327,7 @@ impl Inspector<T> for Watcher {
             return self.cheat(interp, message);
         }
         if message.call_target == CONSOLE {
-            return Some(done(message.gas_limit, Bytes::new()));
+            return Some(done(message.gas_limit + WARM, Bytes::new()));
         }
         if is_precompile(&message.call_target) {
             return None;
@@ -355,6 +370,14 @@ impl Inspector<T> for Watcher {
         message.call_target = address;
         message.code_address = address;
         None
+    }
+
+    fn call_end(&mut self, _: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.broke_off(message.depth, result.stop);
+    }
+
+    fn create_end(&mut self, _: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.broke_off(message.depth, result.stop);
     }
 
     fn selfdestruct(&mut self, _: &Address, _: &Address, _: &U256, _: &mut Evm<'_, T>) {
@@ -414,7 +437,9 @@ fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
         let slots = changed.remove(&address).unwrap_or_default();
         let Some(info) = info else { continue };
         let same = before.as_ref().is_none_or(|before| before.as_ref() == Some(&info));
-        if same && slots.is_empty() || before == Some(None) && info.is_empty() {
+        // An address that was only touched is not an account, unless it has slots now.
+        let nothing = same || before == Some(None) && info.is_empty();
+        if nothing && slots.is_empty() || address == CHEATCODE {
             continue;
         }
         let new_code = before.is_some_and(|before| before.map(|b| b.code_hash).unwrap_or(KECCAK256_EMPTY) != info.code_hash);
@@ -456,6 +481,8 @@ pub struct Machine {
     /// The changes of the last successful call.
     changes: Vec<Change>,
     missing: Missing,
+    /// A call is running.
+    busy: Arc<AtomicBool>,
 }
 
 impl Machine {
@@ -481,7 +508,7 @@ impl Machine {
             logs: Vec::new(),
             abort: None,
         };
-        Self { evm, base, watcher: Some(Box::new(watcher)), changes: Vec::new(), missing }
+        Self { evm, base, watcher: Some(Box::new(watcher)), changes: Vec::new(), missing, busy: Default::default() }
     }
 
     /// Back to the starting state, except for what `patch` says.
@@ -520,7 +547,7 @@ impl Machine {
         env.origin = tx.sender;
         env.gas_price = tx.gas_price;
         let state = self.evm.state_mut();
-        for address in [tx.sender, tx.target, block.coinbase] {
+        for address in [tx.sender, tx.target, block.coinbase, CHEATCODE, CONSOLE] {
             state.prewarm(&address);
         }
         self.missing.lock().unwrap().take();
@@ -546,14 +573,18 @@ impl Machine {
             ..Default::default()
         };
         self.evm.set_inspector(self.watcher.take().expect("between calls"));
-        let result = Host::execute_message(&mut self.evm, &mut message);
+        // Nested calls nest on the machine's stack too, about 3 kB each, and
+        // threads of a static build have little: 128 kB with musl.
+        let result = stacker::grow(16 << 20, || Host::execute_message(&mut self.evm, &mut message));
         let watcher = self.watcher.insert(*self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above"));
         let logs = std::mem::take(&mut watcher.logs);
         if let Some(why) = watcher.abort.take() {
             return Err(why);
         }
-        let missing = self.missing.lock().unwrap().take();
-        let result = result.map_err(|error| missing.unwrap_or_else(|| panic!("evm2 failed: {error}")))?;
+        if let Some(why) = self.missing.lock().unwrap().take() {
+            return Err(why);
+        }
+        let result = result.unwrap_or_else(|error| panic!("evm2 failed: {error}"));
         if !matches!(result.stop, InstrStop::Stop | InstrStop::Return | InstrStop::Revert) {
             return Err(Unsupported::Stopped(result.stop));
         }

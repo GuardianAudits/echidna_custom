@@ -89,6 +89,19 @@ contract Engines {
     function fails(uint256 x) external { many[32] = x; emit AssertionFailed("only sometimes"); if (x % 2 == 0) revert("after the event"); }
     function deep(uint8 n) external returns (uint256) { if (n % 30 == 0) return 1; many[33] = n % 30; return 1 + this.deep(n % 30 - 1); }
     function copies(uint256 x) external { bytes memory c = address(a).code; many[34] = uint256(keccak256(c)); assembly { returndatacopy(0, 0, returndatasize()) mstore(0, x) mcopy(32, 0, 32) sstore(99, mload(32)) } }
+    // hevm forgets the storage of an empty account that is touched, so not an empty one
+    function storeEmpty(address x, uint256 v) external { x = address(uint160(uint256(keccak256(abi.encode(x))))); vm.deal(x, 1); vm.store(x, bytes32(uint256(7)), bytes32(v)); require(uint256(vm.load(x, bytes32(uint256(7)))) == v); many[36] = x.code.length; }
+    function loadEmpty(address x) external { x = address(uint160(uint256(keccak256(abi.encode(x))))); many[37] = uint256(vm.load(x, bytes32(uint256(7)))); }
+    function storeCheat(uint256 v) external { vm.store(address(vm), bytes32(uint256(7)), bytes32(v)); many[38] = address(vm).code.length; }
+
+    // hevm looks at the balance of this contract, not of x
+    function prankRichCreate(address x, uint96 v) external { v %= 1000; vm.deal(address(this), v); vm.deal(x, uint256(v) + 1); vm.prank(x); try new Who{value: v}() returns (Who w) { many[40] = uint160(w.last()); } catch { many[40] = 1; } a.hit(); }
+
+    function burn(uint256 n) external { for (uint256 i; i < n; i++) many[42] = i; }
+    function rec(uint256 n) external returns (uint256) { return n == 0 ? 0 : 1 + this.rec(n - 1); }
+    function recurse(uint16 n) external { many[45] = this.rec(n % 300); }
+    function bottom() external { try this.endless() {} catch {} many[46]++; }
+    function endless() external { this.endless(); }
     receive() external payable { many[35]++; }
 }
 

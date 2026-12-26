@@ -331,6 +331,9 @@ execTxWithCovObserving observe slot tx = do
               now <- counts
               let missed = if grew' then Just (show (fst now - fst before) <> " instructions, " <> show (snd now - snd before) <> " jumps") else Nothing
               liftIO $ noteCompared evm2 tx missed $ sameOutcome (r, after) (r', vm')
+              -- Go on with evm2's end, so that the machine keeps its state and
+              -- a mistake in it shows in one of the next calls.
+              put after
               pure (r', grew || grew')
           | otherwise -> do
               liftIO $ observe end

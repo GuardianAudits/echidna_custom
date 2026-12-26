@@ -2,7 +2,7 @@
 //! every jump, here each piece and jump is reported once per worker and depth.
 use alloy_primitives::{B256, map::HashMap};
 use evm2::interpreter::op;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}};
 
 /// Straight code from `start`: it can only be entered there, and `last` is its last instruction.
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ impl Code {
 
 /// Analysed codes, shared by all workers.
 #[derive(Default)]
-pub struct Codes(RwLock<HashMap<(bool, B256), Arc<Code>>>);
+pub struct Codes(RwLock<HashMap<(bool, B256), Arc<Code>>>, AtomicUsize);
 
 impl Codes {
     fn get(&self, creation: bool, hash: B256, bytes: &[u8]) -> Arc<Code> {
@@ -73,8 +73,9 @@ impl Codes {
         let code = Arc::new(Code::new(creation, bytes));
         let mut codes = self.0.write().unwrap();
         // Constructor arguments make creation codes that never come back.
-        if codes.len() > 8000 {
+        if self.1.fetch_add(bytes.len(), Ordering::Relaxed) > 40 << 20 {
             codes.clear();
+            self.1.store(0, Ordering::Relaxed);
         }
         codes.insert((creation, hash), code.clone());
         code
@@ -140,6 +141,15 @@ impl Seen {
             }
         }
         at
+    }
+
+    /// The block was not finished; it counts when it is reached again.
+    pub fn retract(&mut self, unit: u32, block: u32, depth: u16) {
+        let entry = (unit, block, depth);
+        if let Some(at) = self.blocks.iter().rposition(|known| *known == entry) {
+            self.blocks.swap_remove(at);
+            self.units[unit as usize].depths[block as usize] &= !(1 << depth);
+        }
     }
 
     /// The call is given back to hevm, which reports its coverage itself.

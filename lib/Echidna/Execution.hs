@@ -35,6 +35,7 @@ import Echidna.ABI
 import Echidna.Cluster.Breaks (collectBreak, collectFalsified)
 import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
+import Echidna.Evm2 (noteUnconfirmed)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
@@ -341,7 +342,7 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
   go vm executedSoFar eventDiffs toExecute = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
-    updateTests (updateOpenTest vm (reverse executedSoFar))
+    updateTests (updateOpenTest vm0 vm (reverse executedSoFar))
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     case toExecute of
@@ -387,14 +388,15 @@ findFailedTests = do
 -- | Update an open test after checking if it is falsified by the 'reproducer'
 updateOpenTest
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
-  => VM Concrete -- ^ VM after applying potential reproducer
+  => VM Concrete -- ^ VM before the potential reproducer
+  -> VM Concrete -- ^ VM after applying potential reproducer
   -> [Tx] -- ^ potential reproducer
   -> EchidnaTest
   -> m (Maybe EchidnaTest)
-updateOpenTest vm reproducer test = do
+updateOpenTest vm0 fastVm reproducer test = do
   case test.state of
     Open -> do
-      (testValue, vm') <- checkETest test vm
+      (vm, testValue, vm') <- confirmed =<< checkETest test fastVm
       let result = getResultFromVM vm'
       case testValue of
         BoolValue False -> do
@@ -430,3 +432,21 @@ updateOpenTest vm reproducer test = do
     _ ->
       -- not an open test, skip
       pure Nothing
+  where
+  -- What evm2 found counts only when hevm ends the whole sequence the same way.
+  confirmed (value, vm') = do
+    engine <- asks (.evm2)
+    let found = case value of
+          BoolValue ok -> not ok
+          IntValue _ -> True
+          _ -> False
+    case engine of
+      Just evm2 | found && not (null reproducer) && better value -> do
+        vm <- foldM (\v tx -> snd <$> execTx v tx) vm0 reproducer
+        (value', vm'') <- checkETest test vm
+        unless (value' == value) $ liftIO $ noteUnconfirmed evm2 test
+        pure (vm, value', vm'')
+      _ -> pure (fastVm, value, vm')
+  better value = case (value, test.value) of
+    (IntValue new, IntValue old) -> new > old
+    _ -> True

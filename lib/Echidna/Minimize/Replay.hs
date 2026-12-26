@@ -90,7 +90,7 @@ privateEnv env = do
   codehashMap <- newIORef =<< readIORef env.codehashMap
   pure env { cfg = env.cfg { solConf = env.cfg.solConf { quiet = True } }
            , coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints
-           , hitCountUsed, hitCountBudget = 0, codehashMap }
+           , hitCountUsed, hitCountBudget = 0, codehashMap, evm2 = Nothing }
 
 -- | Execute one transaction like the campaign does (see
 -- 'Echidna.Execution.execTxOptC'). The first argument must be a 'privateEnv'.

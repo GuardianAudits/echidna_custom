@@ -456,7 +456,7 @@ options = Options . NE.fromList
 
 versionOption :: Parser (a -> a)
 versionOption = infoOption
-                  ("Echidna " ++ showVersion version)
+                  ("Echidna " ++ showVersion version ++ " with evm2")
                   (long "version" <> help "Show version")
 
 overrideConfig :: EConfig -> Options -> IO EConfig

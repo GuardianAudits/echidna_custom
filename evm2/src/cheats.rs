@@ -15,7 +15,6 @@ pub const CONSOLE: Address = address!("000000000000000000636F6e736F6c652e6c6f67"
 #[derive(Clone, Copy, Debug)]
 pub enum Cheat {
     Warp, Roll, Deal, Prank, StartPrank, StopPrank, Load, Store, Sign, Addr, Label,
-    GetBlockTimestamp, GetBlockNumber,
     ToStringUint, ToStringInt, ToStringAddress, ToStringBool, ToStringBytes32, ToStringBytes,
 }
 
@@ -26,7 +25,6 @@ static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
         ("prank(address)", Prank), ("startPrank(address)", StartPrank), ("stopPrank()", StopPrank),
         ("load(address,bytes32)", Load), ("store(address,bytes32,bytes32)", Store),
         ("sign(uint256,bytes32)", Sign), ("addr(uint256)", Addr), ("label(address,string)", Label),
-        ("getBlockTimestamp()", GetBlockTimestamp), ("getBlockNumber()", GetBlockNumber),
         ("toString(uint256)", ToStringUint), ("toString(int256)", ToStringInt),
         ("toString(address)", ToStringAddress), ("toString(bool)", ToStringBool),
         ("toString(bytes32)", ToStringBytes32), ("toString(bytes)", ToStringBytes),

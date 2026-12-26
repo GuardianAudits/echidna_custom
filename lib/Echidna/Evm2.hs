@@ -11,6 +11,7 @@ module Echidna.Evm2
   , sameOutcome
   , noteRefused
   , noteCompared
+  , noteUnconfirmed
   ) where
 
 import Control.Concurrent.MVar (modifyMVar, newMVar)
@@ -30,6 +31,7 @@ import Data.Maybe (fromMaybe)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Primitive.PrimVar (fetchAddInt)
 import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Vector qualified as V
 import Data.Word (Word64)
 import Foreign (Ptr, alloca, castPtr, nullPtr, peek, plusPtr, withArrayLen)
@@ -38,7 +40,7 @@ import Prelude hiding (foldl')
 import System.IO (hPutStrLn, stderr)
 import Optics.Core
 
-import EVM (initialContract)
+import EVM (cheatCode, initialContract)
 import EVM.Fetch qualified
 import EVM.Types hiding (Env)
 
@@ -51,6 +53,7 @@ import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage (CovEntry(..), recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Evm2
+import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
 
 foreign import ccall safe "evm2_base_new" c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
@@ -211,6 +214,8 @@ callEvm2 env evm2 slot entryOf tx vm0
       let vm = vm0 & #traces .~ emptyEvents
       sync shared worker vm.env.contracts
       set <- execStateT (setupTx tx) vm
+      -- until the answer is in, nothing is known about the machine's state
+      writeIORef worker.holds Map.empty
       let run = withWords (input set) $ \p n -> alloca $ \len -> do
             out <- c_machineCall worker.machine p n len
             size <- peek len
@@ -218,7 +223,7 @@ callEvm2 env evm2 slot entryOf tx vm0
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
-              Left (Refused why) -> pure (Left why)
+              Left (Refused why) -> pure (Left why) -- its state is that before the call
               Right done -> pure (Right done)
       run
   | otherwise = pure (Left "kind of call")
@@ -269,7 +274,7 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
               & #state % #callvalue .~ set.state.callvalue
               & #state % #codeContract .~ set.state.codeContract
           | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
-    lift $ unless reverted $ writeIORef worker.holds contracts
+    lift $ writeIORef worker.holds $ if reverted then vm.env.contracts else contracts
     grew <- getCoverage env worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
   1 -> do
@@ -284,7 +289,10 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
     pure $ Left $ Missing $ do
       value <- fetchSlot env a slot
       withWords (address a . num slot . num value) $ \p _ -> c_learnSlot shared.base p
-  3 -> Left . Refused . T.unpack . T.pack . show <$> getBytes
+  3 -> do
+    why <- getBytes
+    lift $ writeIORef worker.holds vm.env.contracts
+    pure $ Left $ Refused $ T.unpack $ decodeUtf8Lenient why
   _ -> do
     -- the machine broke and is a new one
     lift $ writeIORef worker.holds shared.start
@@ -297,11 +305,14 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
       nonce <- word64
       code <- if testBit flags 0 then getBytes else pure ""
       slots <- times $ (,) <$> getNum <*> getNum
-      let old | testBit flags 1 = initialContract (RuntimeCode (ConcreteRuntimeCode code))
-              | otherwise = fromMaybe emptyAccount $
+      let fresh = initialContract (RuntimeCode (ConcreteRuntimeCode code))
+          old | testBit flags 1 = fresh
+              | testBit flags 0 = fresh { storage = known.storage } :: Contract
+              | otherwise = known
+          known = fromMaybe emptyAccount $
                   case Map.lookup (LitAddr a) vm.env.contracts of
                     Nothing -> Map.lookup a learned
-                    known -> known
+                    have -> have
           !storage = if null slots then old.storage else ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) (stored old) slots
           !new = old { balance, nonce = Just (fromIntegral nonce), storage } :: Contract
       pure (a, new)
@@ -386,6 +397,10 @@ noteCompared evm2 tx missed differences = do
   unless (null differences) $ note evm2 ("evm2: DIFFERENT: " <> name) $ take 6 $ map (take 300) differences
   where name = case tx.call of { SolCall (f, _) -> T.unpack f; _ -> "call" }
 
+-- | A failure that is not there in hevm: not reported as a finding.
+noteUnconfirmed :: Evm2 -> EchidnaTest -> IO ()
+noteUnconfirmed evm2 test = note evm2 ("evm2: hevm does not confirm the failure of " <> show test.testType) []
+
 note :: Evm2 -> String -> [String] -> IO ()
 note evm2 what details = do
   n <- atomicModifyIORef' evm2.notes $ \m ->
@@ -394,14 +409,17 @@ note evm2 what details = do
     hPutStrLn stderr $ unlines $ (what <> " (" <> show n <> ")") : map ("  " <>) details
 
 -- | The differences between two ends of the same call.
+-- | What differs. Gas is left out: hevm counts it a little differently, which
+-- only a contract that reads it can see.
 sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
 sameOutcome (r1, vm1) (r2, vm2) = concat
   [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]
   , [ "events: " <> show (length vm1.logs) <> " / " <> show (length vm2.logs) | vm1.logs /= vm2.logs ]
   , [ "time" | (vm1.block.timestamp, vm1.block.number) /= (vm2.block.timestamp, vm2.block.number) ]
-  , concat $ Map.elems $ Merge.merge one one both vm1.env.contracts vm2.env.contracts
+  , concat $ Map.elems $ Merge.merge one one both (accounts vm1) (accounts vm2)
   ]
   where
+    accounts vm = Map.delete cheatCode vm.env.contracts
     brief = \case
       VMSuccess out -> "ok " <> show out
       VMFailure (Revert out) -> "revert " <> show out

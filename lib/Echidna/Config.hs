@@ -148,7 +148,7 @@ instance FromJSON EConfigWithUsage where
         <*> engine
         where
         engine = v ..:? "engine" >>= \case
-          Nothing                -> pure Hevm
+          Nothing                -> pure FastEvm
           Just ("hevm" :: String) -> pure Hevm
           Just "evm2"            -> pure FastEvm
           Just "compare"         -> pure CompareEngines

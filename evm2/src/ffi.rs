@@ -3,7 +3,7 @@
 use crate::{Account, Base, Block, Machine, Patch, Tx, Unsupported};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
-use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::Arc};
+use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::{Arc, atomic::Ordering}};
 
 struct Reader<'a>(&'a [u64]);
 
@@ -134,6 +134,9 @@ pub unsafe extern "C" fn evm2_machine_call(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
+    // Two threads on one machine would be a mistake of the caller, and a silent one.
+    let busy = unsafe { &(*machine).busy }.clone();
+    assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine");
     let machine = unsafe { &mut *machine };
     let input = unsafe { reader(input, len) };
     let out = catch_unwind(AssertUnwindSafe(|| call(machine, input))).unwrap_or_else(|_| {
@@ -143,6 +146,7 @@ pub unsafe extern "C" fn evm2_machine_call(
         out.u64(4);
         out
     });
+    busy.store(false, Ordering::Release);
     let out = out.0.into_boxed_slice();
     unsafe { *out_len = out.len() };
     Box::into_raw(out).cast()

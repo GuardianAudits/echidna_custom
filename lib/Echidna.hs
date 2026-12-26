@@ -150,7 +150,10 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coveragePoints <- newPrimVar 0
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
-  let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
+  -- evm2 reports what was reached, not how often. No counts is better than
+  -- the few calls that hevm ran.
+  let hitCountBudget | cfg.campaignConf.engine == Hevm = hitCountBudgetFor cfg.campaignConf.hitCounts
+                     | otherwise = 0
   corpusRef <- newIORef mempty
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   -- One coverage slot per agent (fuzz workers and the optional symbolic
