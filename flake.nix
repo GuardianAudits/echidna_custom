@@ -87,6 +87,7 @@
               ./nix/patches/hevm-cheat-call-gas-cap.patch
               ./nix/patches/hevm-memory-geometric-growth.patch
               ./nix/patches/hevm-no-concrete-keccak-set.patch
+              ./nix/patches/hevm-touched-accounts-set.patch
             ] ++ extraPatches;
           }) { secp256k1 = pkgs.secp256k1; })
           ([

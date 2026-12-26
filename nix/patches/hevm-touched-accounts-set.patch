@@ -1,0 +1,16 @@
+--- a/src/EVM.hs
++++ b/src/EVM.hs
+@@ -1743,10 +1743,11 @@
+   modifying (#env % #contracts)
+     (Map.filterWithKey (\k _ -> (k `notElem` destroyedAddresses)))
+   -- then, clear any remaining empty and touched addresses
+-  touchedAddresses <- use (#tx % #subState % #touchedAccounts)
++  -- (a long call touches accounts millions of times, so not a list here)
++  touchedAddresses <- fromList <$> use (#tx % #subState % #touchedAccounts)
+   modifying (#env % #contracts)
+     (Map.filterWithKey
+-      (\k a -> not ((k `elem` touchedAddresses) && accountEmpty a)))
++      (\k a -> not ((k `member` touchedAddresses) && accountEmpty a)))
+ 
+ -- | Loads the selected contract as the current contract to execute
+ loadContract :: Expr EAddr -> State (VM t) ()

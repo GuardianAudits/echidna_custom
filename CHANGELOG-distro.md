@@ -33,7 +33,7 @@ started through ssh, also for a run that is going on already.
 
 * `--cluster-sync` no longer refuses a suite whose config files name handlers with struct arguments
 * The coverage files at the end of a run no longer take many minutes on a big suite, where Echidna looked as if it hung: all formats 72 s, before 665 s. The files are the same. What takes longest, finding the lines that can run at all, is done once per run, also for the line coverage of the MCP server
-* A long `setUp` no longer runs out of memory: with coverage on, every instruction kept 32 bytes until the call ended, which on a big suite was more than 9 GB
+* A long `setUp` no longer runs out of memory: with coverage on, every instruction kept 32 bytes until the call ended, which on a big suite was more than 9 GB. And the end of such a call no longer takes minutes in hevm, which searched a list of all touched accounts for each contract
 * Echidna reads the sequences of an earlier corpus one by one when it replays them. Before, it held all of them decoded in memory, and a corpus of 14,000 sequences ended it before the first call
 
 ## 4.5.2.1
