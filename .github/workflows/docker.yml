@@ -6,6 +6,8 @@ on:
       - master
     tags:
       - '*'
+      # the image is built without evm2, the engine of these releases
+      - '!distro-echidna-v*'
 
 permissions: {}
 
