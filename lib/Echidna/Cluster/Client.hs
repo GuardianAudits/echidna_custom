@@ -73,7 +73,9 @@ withClusterAgentUsing hashState env campaign = case env.cluster of
   Just cluster -> do
     let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
     reference <- newTVarIO =<< buildReferenceWith env =<< hashState cluster.initialVm
-    let restore build = forM_ build.stateHash $ \hash -> tryAny $ restoreState stateFile hash cluster
+    let restore build = forM_ build.stateHash $ \hash -> tryAny (restoreState stateFile hash cluster) >>= \case
+          Right (Just why) -> pushCampaignEvent env . ServerLog $ "cluster: " <> why
+          _ -> pure ()
         -- the hub refuses a shard without a hash, so there is no use in
         -- talking to it before there is one
         currentBuild = readTVarIO reference >>= \build -> if isJust build.stateHash then pure build else
@@ -370,11 +372,19 @@ saveState path stateHash cluster = do
   encodeFile (path <.> "tmp") saved
   renameFile (path <.> "tmp") path
 
-restoreState :: FilePath -> Text -> ClusterEnv -> IO ()
+-- | Says so if the state is of no use here.
+restoreState :: FilePath -> Text -> ClusterEnv -> IO (Maybe String)
 restoreState path stateHash cluster = do
   exists <- doesFileExist path
-  when exists $ decodeFileStrict' @SavedState path >>= \case
-    Just saved | saved.stateHash == stateHash -> atomically $ do
+  if not exists then pure Nothing else decodeFileStrict' @SavedState path >>= \case
+    Nothing -> pure $ Just $ "cannot read " <> path <> ", starting without it"
+    Just saved | saved.stateHash /= stateHash -> do
+      -- found is found; the hub has to hear of it whatever the build was
+      let unsent = Map.restrictKeys saved.breaks saved.unsentBreaks
+      atomically $ modifyTVar' cluster.collector.pending (<> unsent)
+      pure $ Just $ "the saved state is of another build and is not used, except for "
+        <> show (Map.size unsent) <> " breaks that the hub did not have yet"
+    Just saved -> fmap (const Nothing) . atomically $ do
       writeTVar cluster.hubIdent saved.hub
       writeTVar cluster.cursor saved.cursor
       -- a shard that got its hash late may have some to check again already
@@ -384,7 +394,6 @@ restoreState path stateHash cluster = do
       modifyTVar' cluster.collector.known $ \known -> Map.union known $ Map.fromList
         [ (localKey b, KnownBreak { report = b, hits = 0, lastAt = b.foundAt }) | b <- Map.elems saved.breaks ]
       modifyTVar' cluster.collector.pending (<> Map.restrictKeys saved.breaks saved.unsentBreaks)
-    _ -> pure ()
 
 -- | Sequences this shard shared before the suite was updated, one list of
 -- calls each. They have to earn their place again.
