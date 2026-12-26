@@ -18,6 +18,7 @@ engine" in [docs/cluster.md](docs/cluster.md).
 * Property and optimization tests are checked in evm2 too. Such a check leaves nothing behind, and a failure still counts only when hevm confirms it
 * `vm.assume` and the `vm.assert*` checks of numbers, addresses, `bytes32` and `bool` run in evm2 as long as they hold. If one does not hold, hevm runs that call. The log names the cheatcodes that evm2 leaves to hevm
 * The minimizer finds out in evm2 which call of a find reached what, and searches with evm2. Before, a shard with many finds never got to send any
+* `gas/s` and `gas_used` are right with hevm too: the gas of an inner call was counted once for every level of calls around it. Old hevm figures are too high, on a suite with deep calls about three times. `engine: compare` also names functions whose gas differs
 * `--cluster-status` shows the engine of each shard. Shards with different engines can share a hub
 * Every 1000th sequence also runs in hevm, and a difference is printed (`engineCheck`)
 * Set `shrinkLimit: 1`: shrinking still runs in hevm and holds up the worker

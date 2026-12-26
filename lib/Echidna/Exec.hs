@@ -46,7 +46,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (askEvm2, callEvm2, countsIn, noteCompared, noteRefused, sameOutcome, workerOf)
+import Echidna.Evm2 (askEvm2, callEvm2, countsIn, noteCompared, noteGas, noteRefused, sameOutcome, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeTypeOf, lookupUsingCodehashOrInsert)
@@ -118,7 +118,11 @@ execTxWith executeTx tx = do
       NoCall -> pure $ VMSuccess (ConcreteBuf "")
       _ -> do
         #env % #contracts %= Map.map rememberStorage
+        ready <- get
         vmResult <- runFully
+        -- hevm adds the gas of an inner call to `burned` once for every level
+        -- of calls around it. What is left of the gas counts it once.
+        modify' $ \end -> end { burned = ready.burned + (ready.state.gas - min ready.state.gas end.state.gas) }
         when (tx.gasprice /= 0) takeGasMoneyBack
         handleErrorsAndConstruction vmResult vmBeforeTx
         fromEVM clearTStorages
@@ -298,7 +302,7 @@ execQuestion slot vm tx = do
     (Just (r, after), Just evm2) | env.cfg.campaignConf.engine == CompareEngines -> do
       (r', after') <- execTx vm tx
       -- evm2 took the changes back
-      liftIO $ noteCompared evm2 tx Nothing $ sameOutcome (r, after) (r', after' { env = after.env })
+      liftIO $ noteCompared evm2 tx False $ sameOutcome (r, after) (r', after' { env = after.env })
       pure (r', after')
     (Just (r, after), _) -> pure (r, clearTxBookkeeping after)
     _ -> execTx vm tx
@@ -358,13 +362,10 @@ execTxWithCovObserving observe slot tx = do
           execTxInHevm observe slot tx
         Right (end, r, after, grew)
           | env.cfg.campaignConf.engine == CompareEngines -> do
-              let counts = liftIO $ (,) <$> atomicReadInt env.coveragePoints <*> atomicReadInt env.coverageEdgePoints
-              before <- counts
               (r', grew') <- execTxInHevm observe slot tx
               vm' <- get
-              now <- counts
-              let missed = if grew' then Just (show (fst now - fst before) <> " instructions, " <> show (snd now - snd before) <> " jumps") else Nothing
-              liftIO $ noteCompared evm2 tx missed $ sameOutcome (r, after) (r', vm')
+              liftIO $ noteCompared evm2 tx grew' $ sameOutcome (r, after) (r', vm')
+              liftIO $ noteGas evm2 tx (after.burned - vm.burned) (vm'.burned - vm.burned)
               -- Go on with evm2's end, so that the machine keeps its state and
               -- a mistake in it shows in one of the next calls.
               put after

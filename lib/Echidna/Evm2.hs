@@ -17,6 +17,7 @@ module Echidna.Evm2
   , sameOutcome
   , noteRefused
   , noteCompared
+  , noteGas
   , noteUnconfirmed
   , noteChecked
   , noteTotals
@@ -503,15 +504,21 @@ rpcBlockOf env = maybe EVM.Fetch.Latest (EVM.Fetch.BlockNumber . fromIntegral) e
 noteRefused :: Evm2 -> String -> IO ()
 noteRefused evm2 why = note evm2 ("evm2: call given to hevm: " <> why) []
 
-noteCompared :: Evm2 -> Tx -> Maybe String -> [String] -> IO ()
+noteCompared :: Evm2 -> Tx -> Bool -> [String] -> IO ()
 noteCompared evm2 tx missed differences = do
   note evm2 "evm2: calls compared" []
-  forM_ missed $ \what -> note evm2 ("evm2: coverage only seen by hevm: " <> name) [what]
+  when missed $ note evm2 ("evm2: coverage only seen by hevm: " <> name) []
   unless (null differences) $ note evm2 ("evm2: DIFFERENT: " <> name) $ take 6 $ map (take 300) differences
   where name = callName tx
 
 callName :: Tx -> String
 callName tx = case tx.call of { SolCall (f, _) -> T.unpack f; _ -> "call" }
+
+-- | The gas of a call in both engines. A difference is counted apart from the
+-- others: only a contract that reads its gas can see it.
+noteGas :: Evm2 -> Tx -> Word64 -> Word64 -> IO ()
+noteGas evm2 tx ours theirs = when (ours /= theirs) $
+  note evm2 ("evm2: gas differs from hevm: " <> callName tx) [show ours <> " / " <> show theirs]
 
 -- | A failure that is not there in hevm: not reported as a finding.
 noteUnconfirmed :: Evm2 -> String -> IO ()
@@ -544,9 +551,9 @@ noteTotals evm2 = do
   unless (Map.null notes) $ hPutStrLn stderr $ unlines $
     "evm2: totals" : [ "  " <> show n <> " x " <> what | (what, n) <- Map.toList notes ]
 
--- | What differs, evm2 first and hevm second. Gas is left out: hevm counts it
--- a little differently, which only a contract that reads it can see. With gas
--- prices it also shows in the balance of the senders, so that is left out then.
+-- | What differs, evm2 first and hevm second. Gas has its own count, see
+-- noteGas. With a gas price it also shows in the balance of the senders, so
+-- that is left out then.
 sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
 sameOutcome (r1, vm1) (r2, vm2) = concat
   [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]

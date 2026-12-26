@@ -30,6 +30,8 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
   [ run "both engines on every call" "basic/Engines.sol" "Engines" "basic/engines-compare.yaml"
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
+      , ("nested calls cost different gas", fmap not . noted "gas differs from hevm: deep")
+      , ("nested calls cost different gas", fmap not . noted "gas differs from hevm: rec")
       ]
   , run "stores at accounts without code, both engines" "basic/engines-stores.sol" "Stores" "basic/engines-stores.yaml"
       [ ("no call was compared", noted "calls compared")
