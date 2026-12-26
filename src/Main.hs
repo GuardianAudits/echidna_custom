@@ -49,6 +49,7 @@ import Echidna.Cluster.Launch.Sync (SyncCommand, runSync, syncParser)
 import Echidna.Cluster.Replay (replayServer)
 import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
+import Echidna.Evm2 (noteTotals)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
 import Echidna.Output.Corpus
@@ -130,6 +131,7 @@ fuzz opts@Options{..} = do
   -- start ui and run tests
   campaignStates <- withClusterAgent env $
     runReaderT (ui vm dict initialCorpus cliSelectedContract) env
+  mapM_ noteTotals env.evm2
 
   tests <- traverse readIORef env.testRefs
 

@@ -12,6 +12,7 @@ module Echidna.Evm2
   , noteRefused
   , noteCompared
   , noteUnconfirmed
+  , noteTotals
   ) where
 
 import Control.Concurrent.MVar (modifyMVar, newMVar)
@@ -66,6 +67,12 @@ foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 
 type Contracts = Map (Expr EAddr) Contract
 
+-- | The same object in memory. Both are evaluated first: a computation that
+-- has not run yet is never the same as its result, and that would make every
+-- state look new.
+same :: a -> a -> Bool
+same !a !b = ptrEq a b
+
 -- * Writing: numbers are four 64-bit words, lowest first; bytes are a length
 -- and then words.
 
@@ -93,10 +100,10 @@ account old new =
   . (fromIntegral (Map.size slots) :)
   . \end -> Map.foldrWithKey (\k v -> num k . num v) end slots
   where
-    newCode = maybe True (\o -> not (ptrEq o.code new.code) && codeOf o /= codeOf new) old
+    newCode = maybe True (\o -> not (same o.code new.code) && codeOf o /= codeOf new) old
     (whole, slots) = case old of
       Nothing -> (True, stored new)
-      Just o | ptrEq o.storage new.storage -> (False, Map.empty)
+      Just o | same o.storage new.storage -> (False, Map.empty)
              | Map.isSubmapOfBy (\_ _ -> True) before now ->
                  (False, Map.differenceWith (\n b -> if n == b then Nothing else Just n) now before)
              | otherwise -> (True, now)
@@ -173,19 +180,25 @@ workerFor shared ref = readIORef ref >>= \case
   Just worker -> pure worker
   Nothing -> do
     machine <- c_machineNew shared.base
-    holds <- newIORef shared.start
+    holds <- newIORef $! shared.start
     units <- newIORef IntMap.empty
     let worker = Worker { machine, holds, units }
     writeIORef ref (Just worker)
     pure worker
 
+-- | Note which contracts the machine has now. They are compared by pointer,
+-- so it has to be the map itself, not a computation that gives it.
+hold :: Worker -> Contracts -> IO ()
+hold worker !contracts = writeIORef worker.holds contracts
+
 -- | Bring the machine to these contracts. Usually it has them already, from
 -- the call before, or they are those of the starting state.
-sync :: Shared -> Worker -> Contracts -> IO ()
-sync shared worker !contracts = do
+sync :: Evm2 -> Shared -> Worker -> Contracts -> IO ()
+sync evm2 shared worker !contracts = do
   held <- readIORef worker.holds
-  unless (ptrEq held contracts) $ do
-    if ptrEq contracts shared.start then c_machineReset worker.machine nullPtr 0 else do
+  unless (same held contracts) $ do
+    if same contracts shared.start then c_machineReset worker.machine nullPtr 0 else do
+      note evm2 "evm2: state sent to the machine" []
       learned <- readIORef shared.learned
       let changes = Merge.merge
             (Merge.mapMissing $ \_ _ -> \end -> 0 : end)
@@ -194,10 +207,10 @@ sync shared worker !contracts = do
             shared.start contracts
       withWords ((fromIntegral (Map.size changes) :)
         . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . c) end changes) (c_machineReset worker.machine)
-    writeIORef worker.holds contracts
+    hold worker contracts
   where
-    unchanged a b = ptrEq a b
-      || ptrEq a.storage b.storage && a.balance == b.balance && a.nonce == b.nonce && a.code == b.code
+    unchanged a b = same a b
+      || same a.storage b.storage && a.balance == b.balance && a.nonce == b.nonce && a.code == b.code
 
 -- * Calls
 
@@ -212,10 +225,10 @@ callEvm2 env evm2 slot entryOf tx vm0
       shared <- sharedFor evm2 vm0
       worker <- workerFor shared ref
       let vm = vm0 & #traces .~ emptyEvents
-      sync shared worker vm.env.contracts
+      sync evm2 shared worker vm.env.contracts
       set <- execStateT (setupTx tx) vm
       -- until the answer is in, nothing is known about the machine's state
-      writeIORef worker.holds Map.empty
+      hold worker Map.empty
       let run = withWords (input set) $ \p n -> alloca $ \len -> do
             out <- c_machineCall worker.machine p n len
             size <- peek len
@@ -274,7 +287,7 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
               & #state % #callvalue .~ set.state.callvalue
               & #state % #codeContract .~ set.state.codeContract
           | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
-    lift $ writeIORef worker.holds $ if reverted then vm.env.contracts else contracts
+    lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- getCoverage env worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
   1 -> do
@@ -291,11 +304,11 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
       withWords (address a . num slot . num value) $ \p _ -> c_learnSlot shared.base p
   3 -> do
     why <- getBytes
-    lift $ writeIORef worker.holds vm.env.contracts
+    lift $ hold worker vm.env.contracts
     pure $ Left $ Refused $ T.unpack $ decodeUtf8Lenient why
   _ -> do
     -- the machine broke and is a new one
-    lift $ writeIORef worker.holds shared.start
+    lift $ hold worker shared.start
     pure $ Left $ Refused "evm2 panicked"
   where
     getChange learned = do
@@ -408,7 +421,13 @@ note evm2 what details = do
   when (n `elem` takeWhile (<= n) (iterate (* 10) (1 :: Int))) $
     hPutStrLn stderr $ unlines $ (what <> " (" <> show n <> ")") : map ("  " <>) details
 
--- | The differences between two ends of the same call.
+-- | All counts, for the end of a campaign.
+noteTotals :: Evm2 -> IO ()
+noteTotals evm2 = do
+  notes <- readIORef evm2.notes
+  unless (Map.null notes) $ hPutStrLn stderr $ unlines $
+    "evm2: totals" : [ "  " <> show n <> " x " <> what | (what, n) <- Map.toList notes ]
+
 -- | What differs. Gas is left out: hevm counts it a little differently, which
 -- only a contract that reads it can see.
 sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
