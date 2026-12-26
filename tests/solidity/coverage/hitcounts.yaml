@@ -1,0 +1,5 @@
+coverage: true
+seqLen: 10
+testLimit: 5000
+# only hevm counts how often a line ran
+engine: hevm

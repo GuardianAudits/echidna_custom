@@ -35,7 +35,7 @@ coverageTests = testGroup "Coverage tests"
       [ ("creation units keyed by creation code", codeUnits 3 2)
       , ("unique codehashes count owners",        uniqueCodehashes 2)]
 
-  , testContract "coverage/hitcounts.sol"     (Just "coverage/boolean.yaml")
+  , testContract "coverage/hitcounts.sol"     (Just "coverage/hitcounts.yaml")
       [ ("hit counts agree with coverage",        hitCountInvariants)
       , ("line executions reported",             lineExecutionsReported)]
 
