@@ -43,6 +43,7 @@ import EVM.Types qualified as EVM
 import Common (loadSolTests, solcV, testConfig, withSolcVersion)
 import Echidna ()
 import Echidna.Exec (execTx)
+import Echidna.Evm2 (newEvm2)
 import Echidna.Minimize
 import Echidna.Minimize.Replay (Outcome(..), TouchedPoints(..), compactVM, coveragePointSet, newQueries, privateEnv, runTarget)
 import Echidna.Minimize.State
@@ -662,7 +663,9 @@ forkEnv = do
     { Fetch.contractCache = Map.singleton remoteAddr (Fetch.RPCContract (ByteStringS code) 1 5)
     , Fetch.slotCache = Map.fromList [((remoteAddr, 0), 7), ((remoteAddr, 1), 8)] }
   modifyMVar_ session.failedContracts $ pure . Set.insert noCodeAddr
-  pure env0 { cfg = env0.cfg { rpcUrl = Just "http://127.0.0.1:9", rpcBlock = Just 1 }, fetchSession = session }
+  -- the engine remembers what the fork answered
+  evm2 <- traverse (const (newEvm2 1)) env0.evm2
+  pure env0 { evm2, cfg = env0.cfg { rpcUrl = Just "http://127.0.0.1:9", rpcBlock = Just 1 }, fetchSession = session }
 
 remoteLoaded :: Env -> IO Contract
 remoteLoaded env = do
@@ -796,7 +799,7 @@ refusalTests :: TestTree
 refusalTests = testGroup "Refuses to certify"
   [ test "a sequence that is not deterministic" $ do
       -- the fork's answer changes between two replays
-      env <- forkEnv
+      env <- (\env -> env { evm2 = Nothing }) <$> forkEnv
       let change = modifyMVar_ env.fetchSession.sharedCache $ \c ->
             pure c { Fetch.slotCache = Map.adjust (+ 1) (remoteAddr, 1) c.slotCache }
           minimize between txs = fst <$> runReaderT (minimizeInterrupted between TargetResult 5000 vm0 txs (length txs - 1)) env

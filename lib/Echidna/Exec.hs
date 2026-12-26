@@ -45,7 +45,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (callEvm2, noteCompared, noteRefused, sameOutcome)
+import Echidna.Evm2 (callEvm2, noteCompared, noteRefused, sameOutcome, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeTypeOf, lookupUsingCodehashOrInsert)
@@ -322,7 +322,7 @@ execTxWithCovObserving observe slot tx = do
     Just evm2 -> do
       vm <- get
       let entryOf contract = (.covEntry) <$> lookupContractCoverage env slot contract (RuntimeCode (ConcreteRuntimeCode ""))
-      fast <- liftIO $ callEvm2 env evm2 slot.slotIx entryOf tx vm
+      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) entryOf tx vm
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why

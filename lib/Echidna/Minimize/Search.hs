@@ -29,6 +29,7 @@ import GHC.Clock (getMonotonicTime)
 
 import EVM.Types (VM(..), VMType(..), W256)
 
+import Echidna.Evm2 (Evm2)
 import Echidna.Minimize.Replay
 import Echidna.Minimize.State
 import Echidna.Transaction (hasSelfdestructed)
@@ -44,6 +45,8 @@ data Limits = Limits
   { spent :: !(IORef Int) -- ^ real calls replayed so far
   , limit :: !(IORef Int) -- ^ stop searching when 'spent' reaches this
   , deadline :: !Double   -- ^ or at this time, see 'getMonotonicTime'
+  , engine :: !(Maybe Evm2)
+    -- ^ runs the calls before the target; the target itself always runs in hevm
   }
 
 -- | The calls before the target, with the state before each of them and, last,
@@ -95,7 +98,7 @@ exhausted limits = do
 step :: Env -> Queries -> Limits -> VM Concrete -> Tx -> IO (VM Concrete)
 step env queries limits vm tx = do
   if isReal tx then modifyIORef' limits.spent (+ 1) else pure ()
-  (_, vm') <- execPrivate env queries vm tx
+  (_, vm') <- execFast limits.engine env queries vm tx
   pure $! compactVM vm'
 
 replayLine :: Env -> Queries -> Limits -> VM Concrete -> [Tx] -> IO Line

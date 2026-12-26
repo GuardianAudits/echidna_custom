@@ -35,7 +35,9 @@
 --
 -- Both rest on the EVM interpreter being deterministic and on the outside world
 -- standing still. The full sequence is replayed twice, which finds some
--- violations but proves neither. In particular, all replays take the answers of
+-- violations but proves neither. If the campaign runs in evm2, the search and
+-- the first of these replays run the calls before the target in evm2 as well;
+-- the target, and everything a certificate rests on, always runs in hevm. In particular, all replays take the answers of
 -- the RPC from the session's cache, so an RPC that answers differently the next
 -- time, or on another host, goes unnoticed: a host that receives a sequence has
 -- to replay it. There is no certificate if the sequence runs an FFI command
@@ -361,14 +363,15 @@ checkInterrupted
   :: IO () -> Mask -> Env -> Criterion -> Int
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
 checkInterrupted between mask env0 criterion fullRuns vm txs ix short =
-  newIORef (0, 0) >>= \times -> checkTimed times between mask env0 criterion fullRuns vm txs ix short
+  newIORef (0, 0) >>= \times -> checkTimed times between Nothing mask env0 criterion fullRuns vm txs ix short
 
 -- | Also adds up the seconds spent on replays with their comparison, and on
--- the rest: hashing and describing the states.
+-- the rest: hashing and describing the states. What the target did in an
+-- earlier replay, after calls in evm2, has to be the same again.
 checkTimed
-  :: IORef (Double, Double) -> IO () -> Mask -> Env -> Criterion -> Int
+  :: IORef (Double, Double) -> IO () -> Maybe Outcome -> Mask -> Env -> Criterion -> Int
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
-checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
+checkTimed times between earlier mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
   started <- liftIO getMonotonicTime
   (full, target) <- ExceptT . pure $ splitTarget txs ix
   shortInit <- case splitLast short of
@@ -395,6 +398,10 @@ checkTimed times between mask env0 criterion fullRuns vm txs ix short = guardedT
   fullRun <- case runs of
     r : again -> do
       ExceptT . pure $ mapM_ (sameRun mask base ("full", r) . ("again",)) again
+      -- a target that runs nothing leaves what the call before it left, and the
+      -- search does not keep that
+      let leftOver k = k.field == CallObserved
+      ExceptT . pure $ mapM_ (compareOutcomes (\k -> mask k || leftOver k) ("full", r.outcome) . ("after calls in evm2",)) earlier
       pure r
     [] -> throwError "no replay of the full sequence"
   let states name get = compareStates mask base name ("full", get fullRun) ("minimized", get shortRun)
@@ -589,7 +596,7 @@ minimizeWithReport
 minimizeWithReport = minimizeInterrupted (pure ())
 
 -- | Runs an action between the two replays of the full sequence, so that a test
--- can change what they see.
+-- can change what they see; not with evm2.
 minimizeInterrupted
   :: (MonadIO m, MonadThrow m, MonadReader Env m)
   => IO () -> Criterion -> Int -> VM Concrete -> [Tx] -> Int -> m (MinimizeOutcome, Maybe SearchReport)
@@ -597,7 +604,8 @@ minimizeInterrupted between criterion budget vm txs ix = do
   env <- ask
   liftIO $ either ((, Nothing) . MinimizeFailed) id <$> guardedText "a replay failed" (run env)
   where
-  run env0 = runExceptT $ do
+  -- equal states can only be shown with those of hevm
+  run env0 = let engine = if criterion == TargetResult then env0.evm2 else Nothing in runExceptT $ do
     (full, target) <- ExceptT . pure $ splitTarget txs ix
     ExceptT . pure $ pinned env0
     let fullReal = realCalls full + 1
@@ -610,20 +618,22 @@ minimizeInterrupted between criterion budget vm txs ix = do
     spent <- liftIO $ newIORef 0
     limit <- liftIO $ newIORef maxBound
     let
-      limits = Limits { spent, limit, deadline = started + searchSecondsAllowed }
+      limits = Limits { spent, limit, deadline = started + searchSecondsAllowed, engine }
       replayFull = do
         line <- replayLine env qs limits vm full
         modifyIORef' spent (+ 1)
         outcome <- runTarget env qs (V.last line.states) target
         pure (line, outcome)
     (line, outcome) <- liftIO replayFull
-    (line', outcome') <- liftIO (between >> replayFull)
+    -- With a fast engine the final check is the second replay, in hevm.
+    again <- if isJust engine then pure Nothing else liftIO (between >> Just <$> replayFull)
     replayed <- liftIO getMonotonicTime
     when (criterion == StrictState) . void . liftIO $
       resolveBaseline env strictSeconds [V.last line.states, outcome.after]
     base <- liftIO $ readBaseline env
     let asRun l o = FreshRun { before = V.last l.states, outcome = o, waits = [] }
-    case sameRun noMask base ("first", asRun line outcome) ("second", asRun line' outcome') of
+        repeated = maybe (Right ()) (sameRun noMask base ("first", asRun line outcome) . ("second",) . uncurry asRun) again
+    case repeated of
       Left why -> pure (NotDeterministic why, Nothing)
       Right () -> do
         cheap <- liftIO $ dropUnneeded env qs limits line
@@ -644,7 +654,7 @@ minimizeInterrupted between criterion budget vm txs ix = do
             , replaySeconds = replayed - started, searchSeconds = searched - replayed, checkSeconds, describeSeconds }
           firstProven _ [] = throwError "no sequence passed the final check, not even the full one"
           firstProven n ((_, (s, complete)) : rest) =
-            liftIO (checkTimed times (pure ()) noMask env0 criterion 1 vm txs ix s) >>= \case
+            liftIO (checkTimed times (pure ()) (outcome <$ engine) noMask env0 criterion 1 vm txs ix s) >>= \case
               Left why | null rest -> throwError $ "the final check rejected the full sequence: " <> why
                        | otherwise -> firstProven (n + fullReal + realCalls s) rest
               Right cert -> do

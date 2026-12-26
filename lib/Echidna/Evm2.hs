@@ -8,6 +8,8 @@ module Echidna.Evm2
   ( Evm2
   , newEvm2
   , callEvm2
+  , workerOf
+  , replayEvm2
   , sameOutcome
   , noteRefused
   , noteCompared
@@ -16,7 +18,7 @@ module Echidna.Evm2
   , noteTotals
   ) where
 
-import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar)
+import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
 import Control.Monad (forM_, replicateM, unless, void, when)
 import Control.Monad.State.Strict (StateT(..), evalStateT, execStateT, lift)
 import Data.Bits (bit, testBit)
@@ -26,6 +28,7 @@ import Data.DoubleWord (Word128(..), Word160(..), Word256(..))
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Foldable (foldl')
+import Data.Functor ((<&>))
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -150,9 +153,14 @@ times one = int >>= (`replicateM` one)
 
 -- * State
 
--- | One worker each may use the engine; deployment and replays stay in hevm.
+-- | A machine for each fuzz worker and one for replays; deployment stays in hevm.
 newEvm2 :: Int -> IO Evm2
-newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing) <*> newIORef Map.empty
+newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing)
+  <*> (newMVar =<< newIORef Nothing) <*> newIORef Map.empty
+
+-- | The machine of the fuzz worker with this coverage slot, if it has one.
+workerOf :: Evm2 -> Int -> Maybe (IORef (Maybe Worker))
+workerOf evm2 slot = evm2.workers V.!? slot
 
 -- | The first call decides which state is the starting state.
 sharedFor :: Env -> Evm2 -> VM Concrete -> IO Shared
@@ -211,14 +219,22 @@ sync evm2 shared worker !contracts = do
 
 -- * Calls
 
+-- | Run a call only for its result and the state after it, or 'Nothing' when
+-- hevm has to do it.
+replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
+replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
+  callEvm2 env evm2 (Just worker) (const (pure Nothing)) tx vm <&> \case
+    Right (_, result, after, _) -> Just (result, after)
+    Left _ -> Nothing
+
 -- | Run a call, or 'Nothing' when hevm has to do it. The 'VM' is that before
 -- the call. The first result is the 'VM' at the end of the call, before a
 -- revert is undone; the last one says whether coverage grew.
 callEvm2
-  :: Env -> Evm2 -> Int -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
+  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-callEvm2 env evm2 slot entryOf tx vm0
-  | Just ref <- evm2.workers V.!? slot, supported = do
+callEvm2 env evm2 machineOf entryOf tx vm0
+  | Just ref <- machineOf, supported = do
       shared <- sharedFor env evm2 vm0
       worker <- workerFor shared ref
       let vm = vm0 & #traces .~ emptyEvents

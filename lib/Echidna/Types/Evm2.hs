@@ -18,6 +18,8 @@ data Machine
 data Evm2 = Evm2
   { shared  :: MVar (Maybe Shared)
   , workers :: Vector (IORef (Maybe Worker))
+  , replayer :: MVar (IORef (Maybe Worker))
+    -- ^ For replays that need no coverage, one at a time
   , notes   :: IORef (Map String Int)
     -- ^ What was worth a line on stderr, and how often
   }

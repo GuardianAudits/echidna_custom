@@ -13,6 +13,7 @@ module Echidna.Minimize.Replay
   , readQueries
   , privateEnv
   , execPrivate
+  , execFast
   , Outcome(..)
   , runTarget
   , TouchedPoints(..)
@@ -46,6 +47,7 @@ import EVM.Solidity (CodeType)
 import EVM.Types hiding (Env)
 
 import Echidna.Events (emptyEvents)
+import Echidna.Evm2 (Evm2, replayEvm2)
 import Echidna.Exec (clearTxBookkeeping, execTxWithCovObserving, resetTxTransientState)
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage (CovEntry(..), CoverageMap, newCovSlot)
@@ -96,6 +98,14 @@ privateEnv env = do
 -- 'Echidna.Execution.execTxOptC'). The first argument must be a 'privateEnv'.
 execPrivate :: Env -> Queries -> VM Concrete -> Tx -> IO (VMResult Concrete, VM Concrete)
 execPrivate env queries = execObserving env queries (const $ pure ())
+
+-- | 'execPrivate' in the campaign's fast engine, if there is one, and in hevm
+-- if that refuses the call. No coverage comes from it, and nothing it says is a
+-- proof: use it to get to a state from which hevm runs the call that matters.
+execFast :: Maybe Evm2 -> Env -> Queries -> VM Concrete -> Tx -> IO (VMResult Concrete, VM Concrete)
+execFast engine env queries vm tx = do
+  fast <- maybe (pure Nothing) (\evm2 -> replayEvm2 env evm2 (resetTxTransientState vm) tx) engine
+  maybe (execPrivate env queries vm tx) (pure . fmap clearTxBookkeeping) fast
 
 -- | The extra argument sees the VM at the end of the execution, before
 -- Echidna undoes a reverted transaction.
