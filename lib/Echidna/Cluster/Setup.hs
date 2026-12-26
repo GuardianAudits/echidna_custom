@@ -52,6 +52,7 @@ import Echidna.Types.Cluster hiding (foreignShare, totalCalls)
 import Echidna.Types.Cluster qualified as Cluster
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Coverage (coverageStats)
+import Echidna.Types.Engine (engineName)
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Types.World (World(..))
 import Echidna.Worker (pushCampaignEvent)
@@ -185,6 +186,7 @@ shardStats env cluster = do
       , totalCalls = Cluster.totalCalls counters
       , foreignShare = Cluster.foreignShare counters
       , pool = poolCount pool, poolExpired = pool.retired, poolEvicted = pool.evicted
+      , engine = Just (engineName env.cfg.campaignConf.engine)
       }
 
 -- | The cluster's part of the status line.

@@ -116,6 +116,8 @@ data ShardStats = ShardStats
   , importsWaiting :: !Int
   , candidatesWaiting :: !Int
   , findingsWaiting :: !Int
+  , engine :: !(Maybe Text)
+    -- ^ What runs the calls. A shard from before evm2 does not say
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
 -- | JSON with the constructor name in @type@.

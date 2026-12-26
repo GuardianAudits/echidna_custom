@@ -75,6 +75,8 @@ import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Cluster qualified as C
 import Echidna.Types.Cluster (BreakHits(..), BreakReport(..), Candidate(..), ClusterConf(..), ClusterEnv(..), Counters(..), Finding(..), HubStatus(..), ImportedSequence(..), MismatchReport(..), SequenceOrigin(..))
+import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Coverage.PointId
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
@@ -1092,20 +1094,10 @@ networkTests = testGroup "network"
             -- the other shard gets what was accepted before the restart
             fuzzing dir id "b" port $ \envB ->
               eventually "b imports it" $ (> 0) . (.importsReplayed) <$> readTVarIO (clusterOf envB).counters
-  , testCase "two shards find a bug that needs both" $ withSystemTempDirectory "cluster" $ \dir ->
-      testHub (dir </> "hub") id $ \port -> do
-        let only names cfg = cfg { solConf = cfg.solConf { methodFilter = Whitelist names } }
-            start = fuzzingFile "cluster/handoff.sol" dir
-        start (only ["Handoff.first()", "Handoff.second()"]) "a" port $ \envA ->
-          start (only ["Handoff.fire()"]) "b" port $ \envB -> do
-            -- b has fire(), so only b can find it, and only with an import of a
-            eventually "break" $ do
-              tests <- traverse readIORef envB.testRefs
-              pure $ any (\t -> isAssertionTest t && didFail t && getAssertionFunctionName t == "fire") tests
-            eventually "the hub has it" $ any (".json" `isSuffixOf`) <$> listDirectory (dir </> "hub" </> "breaks")
-            forM_ [envA, envB] $ \env -> do
-              c <- readTVarIO (clusterOf env).counters
-              c.importMismatches @?= 0
+  , testCase "two shards find a bug that needs both" $ handoff id id
+  , testGroup "shards with different engines work together" $ if not Evm2.available then [] else
+      [ testCase "hevm shares, evm2 uses" $ handoff (with Hevm) (with FastEvm)
+      , testCase "evm2 shares, hevm uses" $ handoff (with FastEvm) (with Hevm) ]
   , testCase "a wrong token is refused, and fuzzing goes on" $ withSystemTempDirectory "cluster" $ \dir ->
       testHub (dir </> "hub") (\o -> o { token = "a different token here" }) $ \port ->
         fuzzing dir id "a" port $ \env -> do
@@ -1148,6 +1140,22 @@ networkTests = testGroup "network"
       r <- Async.waitCatch =<< Async.async (runHub (defaultHubOptions dir token0) { host = "0.0.0.0", port = 0 } (const $ pure ()))
       assertBool "refused" $ either (const True) (const False) r
   ]
+  where
+  with engine cfg = cfg { campaignConf = cfg.campaignConf { engine } } :: EConfig
+  -- b has fire(), so only b can find it, and only with an import of a
+  handoff changeA changeB = withSystemTempDirectory "cluster" $ \dir ->
+    testHub (dir </> "hub") id $ \port -> do
+      let only names cfg = cfg { solConf = cfg.solConf { methodFilter = Whitelist names } }
+          start = fuzzingFile "cluster/handoff.sol" dir
+      start (changeA . only ["Handoff.first()", "Handoff.second()"]) "a" port $ \envA ->
+        start (changeB . only ["Handoff.fire()"]) "b" port $ \envB -> do
+          eventually "break" $ do
+            tests <- traverse readIORef envB.testRefs
+            pure $ any (\t -> isAssertionTest t && didFail t && getAssertionFunctionName t == "fire") tests
+          eventually "the hub has it" $ any (".json" `isSuffixOf`) <$> listDirectory (dir </> "hub" </> "breaks")
+          forM_ [envA, envB] $ \env -> do
+            c <- readTVarIO (clusterOf env).counters
+            c.importMismatches @?= 0
 
 -- | A CA and a certificate for the address, made with openssl.
 makeCertificate :: FilePath -> String -> String -> IO ()

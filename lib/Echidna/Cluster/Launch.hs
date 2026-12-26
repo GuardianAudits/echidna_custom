@@ -827,6 +827,7 @@ data HubShard = HubShard
   , contact :: Maybe Int
   , sent, mismatches :: Int
   , received :: Maybe Int
+  , engine :: Maybe String
   }
 
 instance FromJSON HubShard where
@@ -836,6 +837,7 @@ instance FromJSON HubShard where
     HubShard <$> o .: "connected" <*> o .:? "seconds_since_contact"
       <*> o .: "sequences" <*> o .: "import_mismatches"
       <*> stat (\s -> s .: "counters" >>= fmap Just . (.: "importsReplayed"))
+      <*> stat (.:? "engine")
 
 hubShards :: FilePath -> IO (Map Text HubShard)
 hubShards home = fromMaybe mempty . field "shards" <$> hubSummary home
@@ -941,8 +943,8 @@ describeStatus home m = do
         <> maybe "" ((", commit " <>) . T.unpack) m.commit <> (if m.pinned then ", pinned" else "")
         <> (if m.isolated then "" else ", hub " <> (if maybe False (isJust . lookup "alive" . keyValues) hubProbe then "running" else "NOT RUNNING"))
   let shown = maybe "-" show
-      table = ["HOST", "CONFIG", "STATE", "CALLS/S", "COVERAGE", "SENT", "RECEIVED", "MISMATCHES", "BREAKS", "LAST CONTACT"] :
-        [ [ s.host, s.config, p.condition
+      table = ["HOST", "CONFIG", "STATE", "ENGINE", "CALLS/S", "COVERAGE", "SENT", "RECEIVED", "MISMATCHES", "BREAKS", "LAST CONTACT"] :
+        [ [ s.host, s.config, p.condition, fromMaybe "-" (h >>= (.engine))
           , maybe "-" (printf "%.0f") (callRate p.statusLines)
           , maybe "-" (takeWhile isDigit) (listToMaybe (reverse p.statusLines) >>= after "cov: ")
           , shown ((.sent) <$> h), shown (h >>= (.received)), shown ((.mismatches) <$> h)
