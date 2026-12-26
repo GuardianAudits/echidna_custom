@@ -65,12 +65,13 @@ such a build, and `engine: hevm` in a YAML file takes it back for that shard. A
 build without evm2 runs hevm, and refuses a file that asks for `engine: evm2`.
 The column `ENGINE` of `--cluster-status` says what each shard really runs.
 
-evm2 only finds things. What a shard tells the others is established in hevm:
+evm2 only finds things. What a shard tells the others is established in hevm, so
+shards with different engines can work together. In hevm run:
 
-- the points of a call, those of an import on arrival included, so shards with
-  different engines can work together
-- the target call of a minimization, and the whole final proof. The search runs
-  the calls before the target in evm2
+- the final proof of a shared sequence, from its first call on. Only points that
+  its last call reaches there are sent. The search, and the calls before the
+  target of the full sequence it is compared with, run in evm2
+- the last call of an import on arrival, to see that it reaches its points
 - every new break, from the start of its sequence. One that hevm does not see is
   not recorded, but counted in the log: `hevm does not confirm the break in ...`
 - known breaks after `--cluster-sync`

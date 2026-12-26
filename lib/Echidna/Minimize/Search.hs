@@ -188,7 +188,7 @@ attempt env queries limits goal target line gone = go lo (line.states V.! lo) []
            SameOutcome ok | broke -> pure OutOfBudget
                           | otherwise -> do
              modifyIORef' limits.spent (+ 1)
-             outcome <- runTarget env queries vm target
+             outcome <- runTarget limits.engine env queries vm target
              pure $! if ok outcome then Accepted (accept p new) Nothing else Rejected []
        | broke && isReal (itemAt p) -> pure OutOfBudget
        | otherwise -> do

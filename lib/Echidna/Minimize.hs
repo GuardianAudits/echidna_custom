@@ -56,8 +56,6 @@ module Echidna.Minimize
   , verifyMinimized
   , verifyMinimizedWith
   , targetCoverage
-  , findingCalls
-  , findingStates
   , initialStateHash
     -- * For tests and measurements
   , SearchReport(..)
@@ -100,6 +98,7 @@ import Echidna.Minimize.Search
 import Echidna.Minimize.State
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage.PointId (CoveragePointId)
+import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx(..), TxConf(..))
 
@@ -110,7 +109,8 @@ data Criterion
   deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
 
 data MinimizeOutcome
-  = Minimized { minimizedTxs :: [Tx], certificate :: Certificate } -- ^ ends with the target call
+  = Minimized { minimizedTxs :: [Tx], certificate :: Certificate, touched :: TouchedPoints }
+    -- ^ ends with the target call, and the points that call covers in hevm
   | NotDeterministic Text -- ^ two replays of the full sequence differ
   | MinimizeFailed Text   -- ^ no proof is possible, and why
   deriving (Show)
@@ -229,54 +229,8 @@ targetCoverage vm txs = do
     Just (before, target) -> do
       qs <- newQueriesWithFFI
       env' <- privateEnv env
-      run <- replayFresh env' qs vm before target
+      run <- replayFresh Nothing env' qs vm before target
       pure (Set.toAscList (coveragePointSet run.outcome.coverage))
-
--- | For each wanted coverage point, the first call of the sequence that touches
--- it, grouped by the index of the call. Points no call touches are left out.
--- Replays the sequence once, up to the last call it needs; FFI commands run.
-findingCalls
-  :: (MonadIO m, MonadThrow m, MonadReader Env m)
-  => VM Concrete -> [Tx] -> Set CoveragePointId -> m [(Int, [CoveragePointId])]
-findingCalls vm0 txs wanted0 = do
-  env <- ask
-  liftIO $ do
-    qs <- newQueriesWithFFI
-    env' <- privateEnv env
-    let
-      go (vm, wanted, found) (i, tx)
-        | Set.null wanted = pure (vm, wanted, found)
-        | isReal tx = do
-            (_, vm') <- execPrivate env' qs vm tx
-            -- what earlier calls covered is not wanted any more
-            new <- coveredOf env' wanted
-            pure ( compactVM vm', wanted `Set.difference` new
-                 , if Set.null new then found else (i, Set.toAscList new) : found )
-        | otherwise = do
-            (_, vm') <- execPrivate env' qs vm tx
-            pure (vm', wanted, found)
-    (_, _, found) <- foldM go (vm0, wanted0, []) (zip [0..] txs)
-    pure (reverse found)
-
--- | The same for calls whose state before is known, so that nothing else has to
--- be replayed. The calls are in the order of the sequence.
-findingStates
-  :: (MonadIO m, MonadThrow m, MonadReader Env m)
-  => [(Int, VM Concrete, Tx)] -> Set CoveragePointId -> m [(Int, [CoveragePointId])]
-findingStates calls wanted0 = do
-  env <- ask
-  liftIO $ do
-    qs <- newQueriesWithFFI
-    env' <- privateEnv env
-    let
-      go _ [] = pure []
-      go wanted ((i, vm, tx) : rest)
-        | Set.null wanted = pure []
-        | otherwise = do
-            void $ execPrivate env' qs vm tx
-            new <- coveredOf env' wanted
-            (if Set.null new then id else ((i, Set.toAscList new) :)) <$> go (wanted `Set.difference` new) rest
-    go wanted0 calls
 
 -- | A hash of everything in the VM that can influence a transaction. Hosts that
 -- deployed the same build at the same fork block get the same hash, whatever
@@ -303,7 +257,8 @@ splitLast :: [a] -> Maybe ([a], a)
 splitLast xs = case reverse xs of { [] -> Nothing; y : ys -> Just (reverse ys, y) }
 
 -- | A replay from scratch: only the campaign's execution function, no state
--- kept from elsewhere, no shortcuts.
+-- kept from elsewhere, no shortcuts. With a fast engine, that runs the calls
+-- before the target.
 data FreshRun = FreshRun
   { before :: VM Concrete
   , outcome :: Outcome
@@ -311,15 +266,15 @@ data FreshRun = FreshRun
     -- ^ the delay each item before the target really applied
   }
 
-replayFresh :: Env -> Queries -> VM Concrete -> [Tx] -> Tx -> IO FreshRun
-replayFresh env qs vm0 txs target = do
+replayFresh :: Maybe Evm2 -> Env -> Queries -> VM Concrete -> [Tx] -> Tx -> IO FreshRun
+replayFresh engine env qs vm0 txs target = do
   (before, waits) <- go vm0 [] txs
-  outcome <- runTarget env qs before target
+  outcome <- runTarget Nothing env qs before target
   pure FreshRun { before, outcome, waits }
   where
   go vm waits [] = pure (vm, reverse waits)
   go vm waits (tx : rest) = do
-    (_, vm') <- execPrivate env qs vm tx
+    (_, vm') <- execFast engine env qs vm tx
     go vm' (appliedDelay vm tx : waits) rest
 
 -- | First difference between two states, in words.
@@ -363,15 +318,16 @@ checkInterrupted
   :: IO () -> Mask -> Env -> Criterion -> Int
   -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
 checkInterrupted between mask env0 criterion fullRuns vm txs ix short =
-  newIORef (0, 0) >>= \times -> checkTimed times between Nothing mask env0 criterion fullRuns vm txs ix short
+  newIORef (0, 0) >>= \times -> fmap fst <$> checkTimed times between Nothing mask env0 criterion fullRuns vm txs ix short
 
 -- | Also adds up the seconds spent on replays with their comparison, and on
--- the rest: hashing and describing the states. What the target did in an
--- earlier replay, after calls in evm2, has to be the same again.
+-- the rest: hashing and describing the states. A fast engine only runs the
+-- calls before the target of the full sequence. The shorter one, which is what
+-- others get, always runs in hevm from its first call on.
 checkTimed
-  :: IORef (Double, Double) -> IO () -> Maybe Outcome -> Mask -> Env -> Criterion -> Int
-  -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text Certificate)
-checkTimed times between earlier mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
+  :: IORef (Double, Double) -> IO () -> Maybe Evm2 -> Mask -> Env -> Criterion -> Int
+  -> VM Concrete -> [Tx] -> Int -> [Tx] -> IO (Either Text (Certificate, TouchedPoints))
+checkTimed times between engine mask env0 criterion fullRuns vm txs ix short = guardedText "a replay failed" $ runExceptT $ do
   started <- liftIO getMonotonicTime
   (full, target) <- ExceptT . pure $ splitTarget txs ix
   shortInit <- case splitLast short of
@@ -384,8 +340,8 @@ checkTimed times between earlier mask env0 criterion fullRuns vm txs ix short = 
   qs <- liftIO newQueries
   runs <- liftIO . forM [1 .. max 1 fullRuns] $ \n -> do
     when (n > 1) between
-    replayFresh env qs vm full target
-  shortRun <- liftIO $ replayFresh env qs vm shortInit target
+    replayFresh engine env qs vm full target
+  shortRun <- liftIO $ replayFresh Nothing env qs vm shortInit target
   seen <- liftIO $ readQueries qs
   let
     strict = criterion == StrictState
@@ -398,10 +354,6 @@ checkTimed times between earlier mask env0 criterion fullRuns vm txs ix short = 
   fullRun <- case runs of
     r : again -> do
       ExceptT . pure $ mapM_ (sameRun mask base ("full", r) . ("again",)) again
-      -- a target that runs nothing leaves what the call before it left, and the
-      -- search does not keep that
-      let leftOver k = k.field == CallObserved
-      ExceptT . pure $ mapM_ (compareOutcomes (\k -> mask k || leftOver k) ("full", r.outcome) . ("after calls in evm2",)) earlier
       pure r
     [] -> throwError "no replay of the full sequence"
   let states name get = compareStates mask base name ("full", get fullRun) ("minimized", get shortRun)
@@ -447,7 +399,7 @@ checkTimed times between earlier mask env0 criterion fullRuns vm txs ix short = 
       diff get = stateDiff env known (differences noMask (canonical (get fullRun)) (canonical (get shortRun)))
       cert = Certificate
         { criterion
-        , statement = statementOf criterion fullWait minimizedWait
+        , statement = statementOf criterion fullWait minimizedWait <> (if isJust engine then " The calls before the target of the full sequence ran in evm2, everything else in hevm." else "")
         , fullLength = realCalls full + 1
         , minimizedLength = realCalls shortInit + 1
         , replayedCalls = (realCalls full + 1) * length runs + realCalls shortInit + 1
@@ -473,7 +425,7 @@ checkTimed times between earlier mask env0 criterion fullRuns vm txs ix short = 
   liftIO $ do
     ended <- getMonotonicTime
     modifyIORef' times $ \(a, b) -> (a + judged - started, b + ended - judged)
-  pure cert
+  pure (cert, shortRun.outcome.coverage)
 
 -- | A search that takes longer ends with the shortest sequence so far. The calls
 -- of a large suite can take so long that the call budget alone would keep the
@@ -622,7 +574,7 @@ minimizeInterrupted between criterion budget vm txs ix = do
       replayFull = do
         line <- replayLine env qs limits vm full
         modifyIORef' spent (+ 1)
-        outcome <- runTarget env qs (V.last line.states) target
+        outcome <- runTarget engine env qs (V.last line.states) target
         pure (line, outcome)
     (line, outcome) <- liftIO replayFull
     -- With a fast engine the final check is the second replay, in hevm.
@@ -654,12 +606,12 @@ minimizeInterrupted between criterion budget vm txs ix = do
             , replaySeconds = replayed - started, searchSeconds = searched - replayed, checkSeconds, describeSeconds }
           firstProven _ [] = throwError "no sequence passed the final check, not even the full one"
           firstProven n ((_, (s, complete)) : rest) =
-            liftIO (checkTimed times (pure ()) (outcome <$ engine) noMask env0 criterion 1 vm txs ix s) >>= \case
+            liftIO (checkTimed times (pure ()) engine noMask env0 criterion 1 vm txs ix s) >>= \case
               Left why | null rest -> throwError $ "the final check rejected the full sequence: " <> why
                        | otherwise -> firstProven (n + fullReal + realCalls s) rest
-              Right cert -> do
+              Right (cert, touched) -> do
                 used <- liftIO $ readIORef spent
-                pure $ Minimized s (cert { replayedCalls = used + n + cert.replayedCalls, onlyMinimal = complete } :: Certificate)
+                pure $ Minimized s (cert { replayedCalls = used + n + cert.replayedCalls, onlyMinimal = complete } :: Certificate) touched
         candidates <- liftIO . forM [(found.line, found.complete), (cheap, False), (line, False)] $ \(l, complete) -> do
           l' <- joinWaits conf env qs limits l
           pure (realCalls (V.toList l'.items), (toSequence l' target, complete))

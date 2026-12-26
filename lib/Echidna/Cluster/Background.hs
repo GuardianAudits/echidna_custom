@@ -21,9 +21,10 @@ import UnliftIO.Exception (tryAny)
 import Echidna.Cluster.Breaks (minimizeBreak)
 import Echidna.Cluster.Hooks (mkCandidate, queueCandidate)
 import Echidna.Cluster.Minimizer
-import Echidna.Cluster.Points (markKnown, missingPoints)
+import Echidna.Cluster.Points (attributePoints)
 import Echidna.Cluster.Queue (popBest)
 import Echidna.Cluster.Worker (expectedCost, withinShare)
+import Echidna.Minimize.Replay (covers)
 import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Worker (CampaignEvent(..))
@@ -129,13 +130,7 @@ settle cluster reserved used = do
 -- one that still waits.
 attribute :: Env -> ClusterEnv -> Finding -> IO ()
 attribute env cluster finding = do
-  missing <- Set.fromList <$> missingPoints env cluster.knownPoints
-  let calls = [ (index, vm, tx) | (index, vm) <- zip finding.gained finding.before, tx <- take 1 (drop index finding.txs) ]
-      replay | null calls = findingCalls cluster.initialVm finding.txs missing
-             | otherwise = findingStates calls missing
-  reached <- runReaderT replay env
-  let found = [ f | f@(index, _) <- reached, null finding.gained || index `elem` finding.gained ]
-  markKnown env cluster.knownPoints (Set.fromList (concatMap snd found))
+  found <- attributePoints env cluster.knownPoints cluster.initialVm finding
   when (finding.rechecks && null found) $ atomically $
     modifyTVar' cluster.counters $ \c -> c { recheckedEmpty = c.recheckedEmpty + 1 }
   forM_ found $ \(index, points) -> atomically $ do
@@ -167,11 +162,12 @@ minimizeWanted env cluster reserved ident candidate = do
           account $ \c -> c { minimizeFailed = c.minimizeFailed + 1 }
           modifyTVar' cluster.pendingAbandons (Map.insert ident why)
     case result of
-      Shortened { txs, certificate } | minimizerProven || cluster.conf.allowUnproven -> do
+      Shortened { touched } | not (any (covers touched) candidate.points) -> abandon "hevm does not see the new points"
+      Shortened { txs, certificate, touched } | minimizerProven || cluster.conf.allowUnproven -> do
         account $ \c -> c { minimized = c.minimized + 1 }
         stopping <- readTVar cluster.stopping
         unless stopping $ modifyTVar' cluster.pendingSequences $ Map.insert ident ProvenSequence
-          { handler = candidate.handler, points = candidate.points, txs, certificate }
+          { handler = candidate.handler, points = Set.filter (covers touched) candidate.points, txs, certificate }
       Shortened {} -> abandon "no proof"
       NotMinimized why -> abandon why
   when (used > budget) $ pushCampaignEvent env $

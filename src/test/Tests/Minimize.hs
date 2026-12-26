@@ -127,7 +127,7 @@ minimizesTo :: Criterion -> [Tx] -> [Text] -> Assertion
 minimizesTo criterion txs expected = do
   outcome <- minimizeIn env0 criterion txs
   case outcome of
-    Minimized short cert -> do
+    Minimized short cert _ -> do
       assertEqual "remaining calls" expected (names short)
       assertBool "is minimal" cert.onlyMinimal
       assertEqual "criterion" criterion cert.criterion
@@ -237,7 +237,7 @@ removalTests = testGroup "Removes what the target does not need"
       let toDead = (call "noop" []) { dst = dead }
           txs = [call "bomb" [], call "failing" [uint 1], call "failing" [uint 2], toDead]
       minimizeIn env0 TargetResult txs >>= \case
-        Minimized short _ -> run (verifyMinimized vm0 txs 3 short) >>= accepted
+        Minimized short _ _ -> run (verifyMinimized vm0 txs 3 short) >>= accepted
         other -> assertFailure (show other)
   , test "a call to a destroyed contract does not move time" $ do
       dead <- destroyed
@@ -250,12 +250,12 @@ removalTests = testGroup "Removes what the target does not need"
       rejects TargetResult txs wrong "CallLog #0"
   , test "calls after the target are ignored" $
       run (minimizeSequence 1000 vm0 [call "count" [], setA 7, call "value" [], setA 1] 2) >>= \case
-        Minimized short _ -> assertEqual "calls" ["setA", "value"] (names short)
+        Minimized short _ _ -> assertEqual "calls" ["setA", "value"] (names short)
         other -> assertFailure (show other)
   , test "joined waits stay within what the campaign generates" $ do
       let wait = waiting (400_000, 40_000) (call "noop" [])
       both' $ \c -> minimizeIn env0 c [wait, wait, wait, call "blockNumber" []] >>= \case
-        Minimized short _ ->
+        Minimized short _ _ ->
           assertEqual "waits" [(604_800, 60_480), (595_200, 59_520), (0, 0)] [ tx.delay | tx <- short ]
         other -> assertFailure (show other)
   , test "waits the target does not need, but not for equal state" $ do
@@ -263,7 +263,7 @@ removalTests = testGroup "Removes what the target does not need"
       minimizesTo StrictState txs ["*wait*", "setA", "*wait*", "value"]
       minimizesTo TargetResult txs ["setA", "value"]
       minimizeIn env0 TargetResult txs >>= \case
-        Minimized short cert -> do
+        Minimized short cert _ -> do
           assertEqual "the kept call's own delay" [(5, 1), (0, 0)] [ tx.delay | tx <- short ]
           assertEqual "time" ((55, 4), (5, 1)) (cert.fullWait, cert.minimizedWait)
           assertBool "says so" ("5 of 55 seconds and 1 of 4 blocks" `T.isInfixOf` cert.statement)
@@ -272,7 +272,7 @@ removalTests = testGroup "Removes what the target does not need"
       let env = env0 { cfg = env0.cfg { txConf = env0.cfg.txConf { maxTimeDelay = 60, maxBlockDelay = 60 } } }
           wait = waiting (60, 1) (call "noop" [])
       minimizeIn env TargetResult [wait, setB 9, wait, wait, setA 7, wait, call "late" []] >>= \case
-        Minimized short cert -> do
+        Minimized short cert _ -> do
           assertEqual "calls" ["*wait*", "*wait*", "late"] (names short)
           assertBool "minimal" cert.onlyMinimal
         other -> assertFailure (show other)
@@ -288,7 +288,7 @@ removalTests = testGroup "Removes what the target does not need"
       let txs = [call "setC" [uint 1], waiting (50, 1) (call "noop" []), waiting (200, 1) (call "settle" [uint 225]), setA 7, call "finish" [uint 150]]
       minimizesTo TargetResult txs ["*wait*", "setA", "finish"]
       minimizeIn env0 TargetResult txs >>= \case
-        Minimized short _ -> assertEqual "waits" [(200, 1), (0, 0), (0, 0)] [ tx.delay | tx <- short ]
+        Minimized short _ _ -> assertEqual "waits" [(200, 1), (0, 0), (0, 0)] [ tx.delay | tx <- short ]
         other -> assertFailure (show other)
   , test "two waits that can only go together, once a later call is gone" $
       minimizesTo TargetResult
@@ -303,7 +303,7 @@ removalTests = testGroup "Removes what the target does not need"
       let txs = junk ++ [call "count" [], setA 7, setB 9, call "both" []]
           minimize n = run (minimizeSequence n vm0 txs (length txs - 1))
       minimize (4 * length txs) >>= \case
-        Minimized short cert -> do
+        Minimized short cert _ -> do
           assertBool "not claimed minimal" (not cert.onlyMinimal || names short == ["setA", "setB", "both"])
           assertBool "within budget" (cert.replayedCalls <= 4 * length txs)
           assertBool "shorter" (length short < length txs)
@@ -421,7 +421,7 @@ probed = unsafePerformIO $ do
   env <- privateEnv env0
   qs <- newQueries
   (_, before) <- run $ execTx vm0 (setA 7)
-  runTarget env qs before probe
+  runTarget Nothing env qs before probe
 
 type OutcomeFault = (Field, String, Outcome -> Outcome)
 
@@ -565,11 +565,11 @@ stateTests = testGroup "The checker sees every part of the state" $
   , test "what is left out does not influence the next call" $ do
       env <- privateEnv env0
       qs <- newQueries
-      expected <- runTarget env qs vm0 probe
+      expected <- runTarget Nothing env qs vm0 probe
       forM_ leftOut $ \(name, change) -> do
         let v = change vm0
         assertEqual (name <> " is left out") (Right ()) (sameStates noMask NoFork vm0 v)
-        got <- runTarget env qs v probe
+        got <- runTarget Nothing env qs v probe
         assertEqual (name <> ": outcome") (Right ()) (compareOutcomes noMask ("clean", expected) ("changed", got))
         assertEqual (name <> ": state after") (Right ()) (sameStates noMask NoFork expected.after got.after)
         assertEqual (name <> ": gas") expected.gasBurned got.gasBurned
@@ -579,7 +579,7 @@ stateTests = testGroup "The checker sees every part of the state" $
       let go _ [] = pure ()
           go vm (t : ts) = do
             (r, plain) <- run $ execTx vm t
-            covered <- runTarget env qs vm t
+            covered <- runTarget Nothing env qs vm t
             assertEqual "result" (show r) (show covered.result)
             assertEqual "state" (Right ()) (sameStates noMask NoFork plain covered.after)
             unless ("VMFailure" `isInfixOf` show r) $ assertEqual "logs" (show (reverse plain.logs)) (show covered.logs)
@@ -740,7 +740,7 @@ forkTests = testGroup "RPC fork"
       let txs = [call "readRemote" [], call "count" [], call "writeRemote" [uint 5], call "readRemote" [], call "remote" []]
       forM_ [(TargetResult, ["writeRemote", "remote"]), (StrictState, ["count", "writeRemote", "remote"])] $ \(c, expected) ->
         minimizeIn env c txs >>= \case
-          Minimized short cert -> do
+          Minimized short cert _ -> do
             assertEqual "calls" expected (names short)
             assertEqual "queries" ["FetchContract", "FetchSlot"] cert.queries
             assertEqual "block" (Just 1) cert.forkBlock
@@ -774,7 +774,7 @@ forkTests = testGroup "RPC fork"
           Left why -> assertFailure (T.unpack why)
           Right cert -> assertEqual "initial state" Nothing cert.initialStateHash
         runReaderT (minimizeSequence 1000 written txs 1) env >>= \case
-          Minimized short _ -> assertEqual "calls" ["noop"] (names short)
+          Minimized short _ _ -> assertEqual "calls" ["noop"] (names short)
           other -> assertFailure (show other)
         asked >>= assertEqual "asked" False
         -- the same server does notice a question
@@ -810,7 +810,7 @@ refusalTests = testGroup "Refuses to certify"
       check change >>= saying "disagree"
       -- it is the change that makes the difference
       minimize (pure ()) [call "copyRemote" [], call "noop" []] >>= \case
-        Minimized short _ -> assertEqual "calls" ["noop"] (names short)
+        Minimized short _ _ -> assertEqual "calls" ["noop"] (names short)
         other -> assertFailure (show other)
       check (pure ()) >>= accepted
   , test "FFI, without running it" $ do
@@ -841,21 +841,6 @@ refusalTests = testGroup "Refuses to certify"
       let wait = onlyWait (waiting (10, 1) (call "noop" []))
       run (minimizeSequence 100 vm0 [setA 7, wait] 1) >>= failsWith "not a call"
       rejects TargetResult [setA 7, wait] [wait] "not a call"
-  , test "finds the call that first touches a point" $ do
-      let txs = [call "noop" [], waiting (1, 1) (call "branch" []), setA 7, onlyWait (call "noop" []), call "branch" [], call "branch" [], call "value" []]
-          pointsAt i = Set.fromList <$> run (targetCoverage vm0 (take (i + 1) txs))
-      wanted <- pointsAt 4
-      first <- pointsAt 1
-      setting <- pointsAt 2
-      found <- run $ findingCalls vm0 txs wanted
-      let new = wanted `Set.difference` first `Set.difference` setting
-      assertBool "the branch adds points" (not (Set.null new))
-      assertEqual "all of them, once" (Set.toAscList wanted) (Set.toAscList (Set.fromList (concatMap snd found)))
-      assertEqual "no point twice" (Set.size wanted) (length (concatMap snd found))
-      assertEqual "at the first call that branches" (Just (Set.toAscList new)) (lookup 4 found)
-      assertBool "not at a later or idle call" (all ((`elem` [0, 1, 2, 4]) . fst) found)
-      run (findingCalls vm0 txs mempty) >>= assertEqual "nothing wanted" []
-      run (findingCalls vm0 [call "branch" []] new) >>= assertEqual "never touched" []
   , test "leaves the campaign alone" $ do
       let snapshot = (,,) <$> coverageStatsExact env0.coverageRefInit env0.coverageRefRuntime
                           <*> readPrimVar env0.coveragePoints <*> (length <$> readIORef env0.corpusRef)
@@ -900,7 +885,7 @@ propertyTests = testGroup "Random sequences"
       forAll genSequence $ \txs -> counterexample (show (names txs)) $ ioProperty $ do
         let ix = length txs - 1
         minimizeIn env0 criterion txs >>= \case
-          Minimized short cert -> do
+          Minimized short cert _ -> do
             verdict <- run $ verifyMinimizedWith criterion vm0 txs ix short
             oneLess <- mapM (checkMinimized noMask env0 criterion 1 vm0 txs ix) (withoutOne criterion short)
             pure . counterexample (show (names short)) $

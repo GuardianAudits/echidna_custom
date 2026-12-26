@@ -19,10 +19,18 @@ data Evm2 = Evm2
   { shared  :: MVar (Maybe Shared)
   , workers :: Vector (IORef (Maybe Worker))
   , replayer :: MVar (IORef (Maybe Worker))
-    -- ^ For replays that need no coverage, one at a time
+    -- ^ For replays, one at a time
+  , reports :: Reports
   , notes   :: IORef (Map String Int)
     -- ^ What was worth a line on stderr, and how often
   }
+
+-- | What a call says about its coverage
+data Reports
+  = NewCoverage -- ^ what is new to its machine, for fuzzing
+  | NoCoverage
+  | AllCoverage -- ^ all of its own
+  deriving Eq
 
 data Shared = Shared
   { base      :: Ptr Base
@@ -38,4 +46,8 @@ data Worker = Worker
     -- ^ The contracts whose state the machine has now
   , units   :: IORef (IntMap (Maybe CovEntry))
     -- ^ Coverage of the codes, by the machine's numbers
+  , codes   :: IORef (IntMap Contract)
+    -- ^ The codes themselves, only for replays: each call has its own coverage
+  , alone   :: IORef Bool
+    -- ^ The last call reported 'AllCoverage', so 'units' belong to it only
   }

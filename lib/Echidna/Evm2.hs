@@ -8,6 +8,7 @@ module Echidna.Evm2
   ( Evm2
   , newEvm2
   , callEvm2
+  , withReplayer
   , workerOf
   , replayEvm2
   , sameOutcome
@@ -156,7 +157,7 @@ times one = int >>= (`replicateM` one)
 -- | A machine for each fuzz worker and one for replays; deployment stays in hevm.
 newEvm2 :: Int -> IO Evm2
 newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing)
-  <*> (newMVar =<< newIORef Nothing) <*> newIORef Map.empty
+  <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty
 
 -- | The machine of the fuzz worker with this coverage slot, if it has one.
 workerOf :: Evm2 -> Int -> Maybe (IORef (Maybe Worker))
@@ -186,7 +187,9 @@ workerFor shared ref = readIORef ref >>= \case
     machine <- c_machineNew shared.base
     holds <- newIORef $! shared.start
     units <- newIORef IntMap.empty
-    let worker = Worker { machine, holds, units }
+    codes <- newIORef IntMap.empty
+    alone <- newIORef False
+    let worker = Worker { machine, holds, units, codes, alone }
     writeIORef ref (Just worker)
     pure worker
 
@@ -223,9 +226,14 @@ sync evm2 shared worker !contracts = do
 -- hevm has to do it.
 replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
 replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
-  callEvm2 env evm2 (Just worker) (const (pure Nothing)) tx vm <&> \case
+  callEvm2 env evm2 { reports = NoCoverage } (Just worker) (const (pure Nothing)) tx vm <&> \case
     Right (_, result, after, _) -> Just (result, after)
     Left _ -> Nothing
+
+-- | The engine for replays that need the coverage of each call.
+withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
+withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
+  act evm2 { workers = V.singleton machine, reports = AllCoverage }
 
 -- | Run a call, or 'Nothing' when hevm has to do it. The 'VM' is that before
 -- the call. The first result is the 'VM' at the end of the call, before a
@@ -240,12 +248,16 @@ callEvm2 env evm2 machineOf entryOf tx vm0
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts
       ready <- execStateT (setupTx tx) vm
+      let alone = evm2.reports == AllCoverage
+      forget <- (|| alone) <$> readIORef worker.alone
+      writeIORef worker.alone alone
       -- until the answer is in, nothing is known about the machine's state
       hold worker Map.empty
-      let run = withWords (input ready) $ \p n -> alloca $ \len -> do
+      let run = withWords (input ready forget) $ \p n -> alloca $ \len -> do
+            when forget $ writeIORef worker.units IntMap.empty
             out <- c_machineCall worker.machine p n len
             size <- peek len
-            answer <- evalStateT (getAnswer env shared worker entryOf vm ready) out
+            answer <- evalStateT (getAnswer env evm2 shared worker entryOf vm ready) out
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
@@ -257,20 +269,20 @@ callEvm2 env evm2 machineOf entryOf tx vm0
     supported = not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
       && Map.member (LitAddr tx.dst) vm0.env.contracts
       && case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False }
-    input ready = num (forceWord ready.block.number) . num (forceWord ready.block.timestamp)
+    input ready forget = num (forceWord ready.block.number) . num (forceWord ready.block.timestamp)
       . address (forceAddr ready.block.coinbase) . num ready.block.baseFee . num ready.block.prevRandao
       . num (fromIntegral ready.block.gaslimit)
       . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
-      . bytes (forceBuf ready.state.calldata)
+      . bytes (forceBuf ready.state.calldata) . ((if forget then 1 else 0) :)
 
 data NoAnswer
   = Missing (IO ()) -- ^ Do this and run the call again
   | Refused String
 
 getAnswer
-  :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
+  :: Env -> Evm2 -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
   -> Reader (Either NoAnswer (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-getAnswer env shared worker entryOf vm ready = word64 >>= \case
+getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
   0 -> do
     reverted <- (== 1) <$> word64
     gasLeft <- word64
@@ -301,7 +313,7 @@ getAnswer env shared worker entryOf vm ready = word64 >>= \case
               & #state % #codeContract .~ ready.state.codeContract
           | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
-    grew <- getCoverage env worker entryOf (fromEnum $ getResult result)
+    grew <- getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
   1 -> do
     a <- getAddress
@@ -346,29 +358,35 @@ getAnswer env shared worker entryOf vm ready = word64 >>= \case
 
 -- | What the call reached for the first time. Same marks as 'addCoverage':
 -- a call depth per instruction, jumps, and the result at the last instruction.
-getCoverage :: Env -> Worker -> (Contract -> IO (Maybe CovEntry)) -> Int -> Reader Bool
-getCoverage env worker entryOf result = do
+getCoverage :: Env -> Evm2 -> Worker -> (Contract -> IO (Maybe CovEntry)) -> Int -> Reader Bool
+getCoverage env evm2 worker entryOf result = do
   void $ times $ do
     unit <- int
     creation <- (== 1) <$> word64
     code <- getBytes
     lift $ do
-      entry <- entryOf $ initialContract $ if creation then InitCode code mempty else RuntimeCode (ConcreteRuntimeCode code)
-      modifyIORef' worker.units $ IntMap.insert unit entry
-  units <- lift $ readIORef worker.units
-  let entryAt unit = fromMaybe (error "evm2: unknown code") $ IntMap.lookup unit units
+      let contract = initialContract $ if creation then InitCode code mempty else RuntimeCode (ConcreteRuntimeCode code)
+      if evm2.reports == NewCoverage
+        then entryOf contract >>= modifyIORef' worker.units . IntMap.insert unit
+        else modifyIORef' worker.codes $ IntMap.insert unit contract
+  let entryAt unit = IntMap.lookup unit <$> readIORef worker.units >>= \case
+        Just entry -> pure entry
+        Nothing -> do
+          known <- IntMap.lookup unit <$> readIORef worker.codes
+          entry <- entryOf $ fromMaybe (error "evm2: unknown code") known
+          entry <$ modifyIORef' worker.units (IntMap.insert unit entry)
   blocks <- times $ do
-    entry <- entryAt <$> int
+    entry <- lift . entryAt =<< int
     depth <- int
     or <$> times (int >>= \pc -> lift $ maybe (pure False) (mark depth pc) entry)
   edges <- times $ do
-    entry <- entryAt <$> int
+    entry <- lift . entryAt =<< int
     source <- int
     target <- int
     lift $ case entry >>= (.edges) of
       Just bitmap -> recordEdge env.coverageEdgePoints bitmap source target
       Nothing -> pure False
-  lastEntry <- entryAt <$> int
+  lastEntry <- lift . entryAt =<< int
   lastPc <- int
   grew <- lift $ case lastEntry of
     Just entry | lastPc < entry.len -> do
@@ -376,7 +394,7 @@ getCoverage env worker entryOf result = do
       pure $ not (old `testBit` result)
     _ -> pure False
   restart <- word64
-  lift $ when (restart == 1) $ writeIORef worker.units IntMap.empty
+  lift $ when (restart == 1) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
   pure $ or blocks || or edges || grew
   where
     mark depth pc entry

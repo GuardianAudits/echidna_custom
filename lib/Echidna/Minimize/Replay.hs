@@ -15,12 +15,13 @@ module Echidna.Minimize.Replay
   , execPrivate
   , execFast
   , Outcome(..)
+  , runAlone
   , runTarget
   , TouchedPoints(..)
+  , covers
   , coveragePointSet
   , countPoints
   , coverageBytes
-  , coveredOf
   , compactVM
   ) where
 
@@ -47,7 +48,7 @@ import EVM.Solidity (CodeType)
 import EVM.Types hiding (Env)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (Evm2, replayEvm2)
+import Echidna.Evm2 (Evm2, replayEvm2, withReplayer)
 import Echidna.Exec (clearTxBookkeeping, execTxWithCovObserving, resetTxTransientState)
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage (CovEntry(..), CoverageMap, newCovSlot)
@@ -142,15 +143,25 @@ data Outcome = Outcome
   , gasBurned :: Word64
   }
 
--- | Execute the target call and collect the coverage points it touches, on
--- its own: whether the campaign has already seen them does not matter.
-runTarget :: Env -> Queries -> VM Concrete -> Tx -> IO Outcome
-runTarget env queries vm tx = do
-  env' <- privateEnv env
+-- | Execute a call on its own: the environment returned has the coverage of
+-- this call only, whether or not the campaign has already seen it. It runs in
+-- the fast engine if there is one; that is not a proof.
+runAlone
+  :: Maybe Evm2 -> Env -> Queries -> (VM Concrete -> IO ()) -> VM Concrete -> Tx
+  -> IO (Env, VMResult Concrete, VM Concrete)
+runAlone engine env queries atEnd vm tx = do
+  alone <- privateEnv env
+  let run evm2 = execObserving alone { evm2 } queries atEnd vm tx
+  (result, after) <- maybe (run Nothing) (`withReplayer` (run . Just)) engine
+  pure (alone, result, after)
+
+-- | Execute the target call and collect the coverage points it touches.
+runTarget :: Maybe Evm2 -> Env -> Queries -> VM Concrete -> Tx -> IO Outcome
+runTarget engine env queries vm tx = do
   emitted <- newIORef []
-  (result, after) <- execObserving env' queries (writeIORef emitted . (.logs)) vm tx
+  (alone, result, after) <- runAlone engine env queries (writeIORef emitted . (.logs)) vm tx
   logs <- reverse <$> readIORef emitted
-  coverage <- takeCoverage env'
+  coverage <- takeCoverage alone
   pure Outcome { result, logs, after, coverage, gasBurned = after.burned - vm.burned }
 
 -- | The points an execution covered, as the bitmaps it left: words of depth and
@@ -158,7 +169,17 @@ runTarget env queries vm tx = do
 -- of thousands of points, and a background replay that builds a set of them for
 -- every call allocates so much that the garbage collector stops the fuzz workers.
 newtype TouchedPoints = TouchedPoints (Map.Map (CodeType, W256) (PrimArray Int, PrimArray Int))
-  deriving (Eq)
+  deriving (Eq, Show)
+
+-- | Whether the execution covered the point.
+covers :: TouchedPoints -> CoveragePointId -> Bool
+covers (TouchedPoints units) p = case Map.lookup (p.unitKind, p.unitKey) units of
+  Nothing -> False
+  Just (bits, edges) -> case p.point of
+    DepthPoint b -> isSet bits (2 * p.slotIx) b
+    ResultPoint b -> isSet bits (2 * p.slotIx + 1) b
+    EdgePoint -> isSet edges (p.slotIx `div` 64) (p.slotIx `mod` 64)
+  where isSet words' w b = w >= 0 && w < sizeofPrimArray words' && b >= 0 && b < 64 && testBit (indexPrimArray words' w) b
 
 -- | Take the bitmaps out of a private environment that nothing uses any more.
 takeCoverage :: Env -> IO TouchedPoints
@@ -168,12 +189,12 @@ takeCoverage env = do
     bits <- unsafeFreezePrimArray entry.bits
     edges <- maybe (pure mempty) unsafeFreezePrimArray entry.edges
     pure ((entry.kind, entry.key), (bits, edges))
-  pure $ TouchedPoints $ Map.fromList [ u | u@(_, (bits, edges)) <- units, covers bits || covers edges ]
+  pure $ TouchedPoints $ Map.fromList [ u | u@(_, (bits, edges)) <- units, anySet bits || anySet edges ]
   where
   readEntries :: IORef CoverageMap -> IO [CovEntry]
   readEntries ref = Map.elems <$> readIORef ref
   -- the same points have to mean the same value
-  covers = foldrPrimArray (\word rest -> word /= 0 || rest) False
+  anySet = foldrPrimArray (\word rest -> word /= 0 || rest) False
 
 -- | How many points there are.
 countPoints :: TouchedPoints -> Int
@@ -209,24 +230,6 @@ coveragePointSet (TouchedPoints units) = Set.fromList $ concatMap points (Map.to
           | word == 0 = go (w + 1)
           | otherwise = [ (w, b) | b <- [0 .. 63], word `testBit` b ] ++ go (w + 1)
       where word = indexPrimArray arr w
-
--- | Which of these points an environment has covered so far.
-coveredOf :: Env -> Set CoveragePointId -> IO (Set CoveragePointId)
-coveredOf env wanted = do
-  units <- (<>) <$> units' env.coverageRefInit <*> units' env.coverageRefRuntime
-  Set.fromDistinctAscList <$> filterM (reached units) (Set.toAscList wanted)
-  where
-  units' :: IORef CoverageMap -> IO (Map.Map (CodeType, W256) CovEntry)
-  units' ref = Map.fromList . map (\e -> ((e.kind, e.key), e)) . Map.elems <$> readIORef ref
-  reached units p = case Map.lookup (p.unitKind, p.unitKey) units of
-    Nothing -> pure False
-    Just entry -> case p.point of
-      DepthPoint b -> isSet entry.bits (2 * p.slotIx) b
-      ResultPoint b -> isSet entry.bits (2 * p.slotIx + 1) b
-      EdgePoint -> maybe (pure False) (\bm -> isSet bm (p.slotIx `div` 64) (p.slotIx `mod` 64)) entry.edges
-  isSet bm w b = do
-    size <- getSizeofMutablePrimArray bm
-    if w < 0 || w >= size || b < 0 || b > 63 then pure False else (`testBit` b) <$> readPrimArray bm w
 
 -- | Drop what the next transaction resets anyway (see
 -- "Echidna.Minimize.State"), so that a VM can be kept cheaply. The fields of a

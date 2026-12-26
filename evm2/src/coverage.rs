@@ -163,6 +163,14 @@ impl Seen {
         }
     }
 
+    /// Nothing was covered yet. The codes keep their numbers.
+    pub fn forget(&mut self) {
+        for unit in &mut self.units {
+            unit.depths.fill(0);
+            unit.edges.fill(0);
+        }
+    }
+
     /// After a call: forget everything once there are too many codes. Echidna
     /// then hears about old blocks again, which changes nothing.
     pub fn trim(&mut self) -> bool {

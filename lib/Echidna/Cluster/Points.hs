@@ -4,6 +4,7 @@ module Echidna.Cluster.Points
   ( newKnownPoints
   , missingPoints
   , markKnown
+  , attributePoints
   , callCoverage
   , isolatedCall
   ) where
@@ -25,7 +26,8 @@ import Data.Set qualified as Set
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Exec (clearTxBookkeeping, execTxWithCovObserving, resetTxTransientState)
-import Echidna.Types.Cluster (Bitmap, KnownPoints(..))
+import Echidna.Minimize.Replay (compactVM, execFast, newQueriesWithFFI, privateEnv, runAlone)
+import Echidna.Types.Cluster (Bitmap, Finding(..), KnownPoints(..))
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Coverage (CovEntry(..), CoverageMap, edgeWords, newCovSlot)
 import Echidna.Types.Coverage.PointId
@@ -109,6 +111,36 @@ entryPoints known entry = do
             before <- maybe (pure 0) (`readPrimArray` ix) old
             let new = now .&. complement before
             go (ix - 1) (if new == 0 then acc else f ix new ++ acc)
+
+-- | The points of a finding that this shard has not dealt with yet, by the
+-- index of the first call that reaches them. From then on they count as known.
+-- Fuzzing found them in the campaign's engine and that says where they are; the
+-- minimizer proves in hevm what is shared.
+attributePoints :: Env -> KnownPoints -> VM Concrete -> Finding -> IO [(Int, [CoveragePointId])]
+attributePoints env known vm0 finding = do
+  queries <- newQueriesWithFFI
+  private <- privateEnv env
+  let
+    ofCall index vm tx = do
+      (alone, _, after) <- runAlone env.evm2 env queries (const (pure ())) vm tx
+      points <- missingPoints alone known
+      markKnown env known (Set.fromList points)
+      pure ([ (index, points) | not (null points) ], after)
+    -- without the states before the calls that gained: from the start
+    replay _ [] = pure []
+    replay vm ((index, tx) : rest)
+      | null finding.gained || index `elem` finding.gained = do
+          (found, after) <- ofCall index vm tx
+          (found ++) <$> replay (compactVM after) rest
+      | otherwise = do
+          (_, after) <- execFast env.evm2 private queries vm tx
+          replay (compactVM after) rest
+    upToLast | null finding.gained = finding.txs
+             | otherwise = take (maximum finding.gained + 1) finding.txs
+  if null finding.before
+    then replay vm0 (zip [0 ..] upToLast)
+    else concat <$> sequence
+      [ fst <$> ofCall index vm tx | (index, vm) <- zip finding.gained finding.before, tx <- take 1 (drop index finding.txs) ]
 
 -- | Execute one call and return the complete set of points it reaches,
 -- whatever was covered before: it runs against empty bitmaps. The shared

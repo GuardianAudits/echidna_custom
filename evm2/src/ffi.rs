@@ -174,6 +174,9 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
         gas_price: input.word(),
         input: input.bytes(),
     };
+    if input.u64() == 1 {
+        machine.seen().forget(); // so that this call reports all it reaches
+    }
     let result = machine.call(block, tx);
     let mut out = Writer::default();
     let done = match result {

@@ -56,8 +56,7 @@ import Echidna.Cluster.Hub.Files (openRecords)
 import Echidna.Cluster.Hub.Log
 import Echidna.Cluster.Hub.Server
 import Echidna.Cluster.Hub.State
-import Echidna.Cluster.Minimizer (findingCalls)
-import Echidna.Cluster.Points (callCoverage, missingPoints)
+import Echidna.Cluster.Points (attributePoints, callCoverage, missingPoints)
 import Echidna.Cluster.PointsLog (withPointsLog)
 import Echidna.Cluster.Pool
 import Echidna.Cluster.Protocol
@@ -687,7 +686,8 @@ shardTests = testGroup "shard"
       let cluster = clusterOf env
           generate = pure (replicate 100 (call "addNoiseB" 0))
           stepOnce = clusterStep cluster (pure ()) vm generate
-          candidate = Candidate { txs = opened, target = 1, points = pts [1], handler = "borrow(uint256)", foundAfter = 0 }
+      reached <- last <$> coverages env vm opened
+      let candidate = Candidate { txs = opened, target = 1, points = reached, handler = "borrow(uint256)", foundAfter = 0 }
       atomically $ do
         forM_ [1 .. 1000] $ \n -> modifyTVar' cluster.imports
           (<> pure ImportedSequence { number = n, origin = "a", handler = "h", points = mempty, txs = opened })
@@ -716,17 +716,24 @@ shardTests = testGroup "shard"
       (env, vm, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env
           noisy = [call "addNoiseA" 0, call "deposit" 99, call "resetNoiseA" 0, call "addNoiseA" 1, call "borrow" 74998]
-          candidate = Candidate { txs = noisy, target = 4, points = pts [1], handler = "borrow(uint256)", foundAfter = 0 }
+      reached <- last <$> coverages env vm noisy
+      let candidate = Candidate { txs = noisy, target = 4, points = reached <> pts [1], handler = "borrow(uint256)", foundAfter = 0 }
       atomically $ do
         modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (7, candidate))
         modifyTVar' cluster.counters $ \c -> c { checkCalls = 1000000 }
       backgroundStep env cluster >>= (@?= True)
       [(7, sent)] <- Map.toList <$> readTVarIO cluster.pendingSequences
       sent.txs @?= opened
+      assertBool "without the point that hevm does not see" $ sent.points == reached
       certificateCriterion sent.certificate @?= Just "TargetResult"
       runReaderT (verifyMinimized vm noisy 4 sent.txs) env >>= either (assertFailure . T.unpack) (const $ pure ())
       used <- (.minimizerCalls) <$> readTVarIO cluster.counters
       assertBool "counts its calls" $ used > 10 && used <= cluster.conf.minimizerBudget
+      -- nothing is sent that hevm does not see
+      atomically $ modifyTVar' cluster.wanted (fst . insertBounded maxBound 1 (8, (candidate :: Candidate) { points = pts [1] }))
+      backgroundStep env cluster >>= (@?= True)
+      Map.keys <$> readTVarIO cluster.pendingSequences >>= (@?= [7])
+      Map.keys <$> readTVarIO cluster.pendingAbandons >>= (@?= [8])
   , testCase "each call gets the points it is the first to reach" $ do
       s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env
@@ -734,7 +741,7 @@ shardTests = testGroup "shard"
       worker s $ void $ callseqFrom Generated (pure ()) vm sequence'
       [finding] <- toList <$> readTVarIO cluster.findings
       missing <- Set.fromList <$> missingPoints env cluster.knownPoints
-      groups <- runReaderT (findingCalls vm finding.txs missing) env
+      groups <- attributePoints env cluster.knownPoints vm finding { before = [] }
       -- no point twice, and none left over
       Set.fromList (concatMap snd groups) @?= missing
       sum (length . snd <$> groups) @?= Set.size missing
@@ -743,9 +750,12 @@ shardTests = testGroup "shard"
       forM_ groups $ \(ix, points) -> do
         assertBool "reached" $ all (`Set.member` (reached !! ix)) points
         assertBool "first" $ not $ any (`Set.member` Set.unions (take ix reached)) points
-      prepareOffers env
       missingPoints env cluster.knownPoints >>= (@?= [])
-      offers <- drainCandidates <$> readTVarIO cluster.candidates
+      -- the same with the states that the worker kept
+      s'@(env', vm', _) <- shardConfig "a" 1 >>= prepare
+      worker s' $ void $ callseqFrom Generated (pure ()) vm' sequence'
+      prepareOffers env'
+      offers <- drainCandidates <$> readTVarIO (clusterOf env').candidates
       Set.fromList [ (c.target, Set.toList c.points) | c <- offers ] @?= Set.fromList [ (i, Set.toList (Set.fromList p)) | (i, p) <- groups ]
       assertBool "ends with its target" $ all (\c -> length c.txs == c.target + 1) offers
   , testCase "the log of covered points adds up, and names the call and the import behind a find" $
@@ -808,9 +818,9 @@ shardTests = testGroup "shard"
         writeTVar old.imports (pure s)
         modifyTVar' old.pool (admit 10 4 "h" opened)
       saveState path "hash" old
-      restoreState path "another hash" new
+      restoreState path "another hash" new >>= assertBool "says so" . isJust
       readTVarIO new.cursor >>= (@?= 0)
-      restoreState path "hash" new
+      restoreState path "hash" new >>= (@?= Nothing)
       readTVarIO new.cursor >>= (@?= 5)
       readTVarIO new.imports >>= (@?= pure s)
       poolCount <$> readTVarIO new.pool >>= (@?= 1)

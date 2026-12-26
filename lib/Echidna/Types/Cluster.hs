@@ -99,7 +99,7 @@ parseClusterConf = withObject "cluster" $ \o -> do
       <*> o .:? "stateDir"
       <*> o .:? "allowInsecure" .!= False
       <*> o .:? "allowUnproven" .!= False
-      <*> o .:? "warmup" .!= 300
+      <*> o .:? "warmup" .!= 120
       <*> o .:? "minimizerShare" .!= 0.1
       <*> o .:? "minimizerBudget" .!= 2000
       <*> o .:? "importShare" .!= 0.1

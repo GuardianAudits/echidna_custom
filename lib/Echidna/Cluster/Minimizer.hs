@@ -3,8 +3,6 @@ module Echidna.Cluster.Minimizer
   ( MinimizerResult(..)
   , minimizerProven
   , runMinimizer
-  , findingCalls
-  , findingStates
   , initialStateHash
   ) where
 
@@ -16,12 +14,13 @@ import Data.Text (Text)
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Minimize
-  (Certificate(..), Criterion(..), MinimizeOutcome(..), findingCalls, findingStates, initialStateHash, minimizeSequenceWith)
+  (Certificate(..), Criterion(..), MinimizeOutcome(..), initialStateHash, minimizeSequenceWith)
+import Echidna.Minimize.Replay (TouchedPoints)
 import Echidna.Types.Config (Env)
 import Echidna.Types.Tx (Tx)
 
 data MinimizerResult
-  = Shortened { txs :: [Tx], certificate :: Value }
+  = Shortened { txs :: [Tx], certificate :: Value, touched :: TouchedPoints }
   | NotMinimized Text
 
 -- | Whether 'runMinimizer' proves what it returns.
@@ -40,7 +39,7 @@ runMinimizer
   -> m (MinimizerResult, Int)
 runMinimizer budget vm sequence' target =
   minimizeSequenceWith TargetResult budget vm sequence' target >>= \case
-    Minimized short proof ->
-      pure (Shortened { txs = short, certificate = toJSON proof }, proof.replayedCalls)
+    Minimized short proof touched ->
+      pure (Shortened { txs = short, certificate = toJSON proof, touched }, proof.replayedCalls)
     NotDeterministic why -> pure (NotMinimized ("not deterministic: " <> why), budget)
     MinimizeFailed why -> pure (NotMinimized why, budget)
