@@ -10,7 +10,7 @@ import Foreign (Ptr)
 
 import EVM.Types (Addr, Contract, EType(EAddr), Expr)
 
-import Echidna.Types.Coverage (CovEntry)
+import Echidna.Types.Coverage (CovEntry, CovSlot)
 
 data Base
 data Machine
@@ -50,4 +50,6 @@ data Worker = Worker
     -- ^ The codes themselves, only for replays: each call has its own coverage
   , alone   :: IORef Bool
     -- ^ The last call reported 'AllCoverage', so 'units' belong to it only
+  , counts  :: Maybe CovSlot
+    -- ^ Where its hit counts go; without a slot the machine does not count
   }

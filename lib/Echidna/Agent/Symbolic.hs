@@ -16,6 +16,7 @@ module Echidna.Agent.Symbolic where
 
 import Control.Concurrent (takeMVar)
 import Control.Concurrent.STM (atomically, readTChan, writeTChan, dupTChan, TChan)
+import Control.Exception (finally)
 import Control.Monad (when, void, unless, forM_)
 import Control.Monad.Reader (runReaderT, liftIO, asks, MonadReader)
 import Control.Monad.State.Strict (runStateT, get, gets, MonadState, modify')
@@ -37,6 +38,7 @@ import EVM.Dapp (DappInfo(..))
 
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.ABI (GenDict(..))
+import Echidna.Evm2 (handInCounts)
 import qualified Echidna.Exec
 import Echidna.Execution (callseq, updateTests)
 import Echidna.Shrink (shrinkTest)
@@ -109,7 +111,10 @@ instance Agent SymbolicAgent where
     -- We create a specific channel for this agent to read from bus (broadcasts)
     workerChan <- atomically $ dupTChan bus
 
-    (reason, _) <- flip evalRandT (mkStdGen effectiveSeed) $
+    -- However the campaign ends, its last hit counts are in before anyone
+    -- hears that this worker stopped.
+    (reason, _) <- (`finally` handInCounts env agent.covSlot) $
+           flip evalRandT (mkStdGen effectiveSeed) $
            flip runReaderT env $
              flip runStateT initialState $ do
                liftIO $ pushCampaignEvent env (WorkerEvent workerId SymbolicWorker (Log ("Starting SymbolicAgent " ++ show workerId)))

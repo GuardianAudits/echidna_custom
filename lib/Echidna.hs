@@ -41,7 +41,7 @@ import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
-import Echidna.Types.Coverage (HitCountsMode(..), hitCountBudgetFor, newCovSlot)
+import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
 import Echidna.Types.Signature (ContractName)
@@ -152,12 +152,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coveragePoints <- newPrimVar 0
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
-  -- evm2 reports what was reached, not how often. No counts is better than
-  -- the few calls that hevm ran.
-  let hitCountBudget | cfg.campaignConf.engine == Hevm = hitCountBudgetFor cfg.campaignConf.hitCounts
-                     | otherwise = 0
-  when (cfg.campaignConf.engine /= Hevm && cfg.campaignConf.hitCounts == HitCountsOn) $
-    hPutStrLn stderr "WARNING: hitCounts: on needs engine: hevm. With evm2 this run has no hit counts."
+  let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   -- One coverage slot per agent (fuzz workers and the optional symbolic

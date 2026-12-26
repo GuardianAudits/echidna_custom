@@ -10,7 +10,8 @@ import Test.Tasty.HUnit (testCase, assertBool, (@?=))
 
 import EVM.Solidity (BuildOutput(..), SolcContract(..), SourceCache(..), SrcMap(..), getContractsMap)
 
-import Common (testContract, testContract', passed, countCorpus, checkCoverageUsesCorpusDir, codeUnits, uniqueCodehashes, hitCountInvariants, lineExecutionsReported, uniqueEdgesAtLeast)
+import Common (testContract, testContract', testContractNamed, passed, countCorpus, checkCoverageUsesCorpusDir, codeUnits, uniqueCodehashes, hitCountInvariants, lineExecutionsReported, uniqueEdgesAtLeast)
+import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Solidity (readSolcBatch)
 import Echidna.Types.Worker (WorkerType(..))
 import Echidna.Solidity.Foundry
@@ -18,7 +19,11 @@ import Echidna.Solidity.Foundry
   , foundryPath, readFoundryBuilds )
 
 coverageTests :: TestTree
-coverageTests = testGroup "Coverage tests"
+coverageTests = testGroup "Coverage tests" $
+  [ testContractNamed "coverage/hitcounts.sol with evm2" "coverage/hitcounts.sol" Nothing Nothing (Just "coverage/hitcounts-evm2.yaml") True FuzzWorker
+      [ ("hit counts agree with coverage",        hitCountInvariants)
+      , ("line executions reported",             lineExecutionsReported)]
+  | Evm2.available ] ++
   [
       -- single.sol is really slow and kind of unstable. it also messes up travis.
      -- testContract "coverage/single.sol"    (Just "coverage/test.yaml")

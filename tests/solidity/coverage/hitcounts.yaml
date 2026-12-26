@@ -1,5 +1,5 @@
 coverage: true
 seqLen: 10
 testLimit: 5000
-# only hevm counts how often a line ran
+# the same with evm2 is in hitcounts-evm2.yaml
 engine: hevm

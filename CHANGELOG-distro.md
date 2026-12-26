@@ -14,6 +14,7 @@ Nothing has to be set, `engine: hevm` in a config file switches back. See "The
 engine" in [docs/cluster.md](docs/cluster.md).
 
 * hevm still decides: it confirms every new break, and proves every shared sequence and the points it reaches
+* `coverageHitCounts` works with evm2 too. A block of code in which an inner call ran out of gas is not counted for that time; the number of such frames is printed at the end
 * The minimizer finds out in evm2 which call of a find reached what, and searches with evm2. Before, a shard with many finds never got to send any
 * `--cluster-status` shows the engine of each shard. Shards with different engines can share a hub
 * Every 1000th sequence also runs in hevm, and a difference is printed (`engineCheck`)

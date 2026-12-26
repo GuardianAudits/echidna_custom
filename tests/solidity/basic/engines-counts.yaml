@@ -1,0 +1,4 @@
+testMode: exploration
+seqLen: 10
+testLimit: 1500
+seed: 7

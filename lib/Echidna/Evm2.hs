@@ -11,6 +11,7 @@ module Echidna.Evm2
   , withReplayer
   , workerOf
   , replayEvm2
+  , handInCounts
   , sameOutcome
   , noteRefused
   , noteCompared
@@ -20,7 +21,8 @@ module Echidna.Evm2
   ) where
 
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
-import Control.Monad (forM_, replicateM, unless, void, when)
+import Control.Exception (mask_)
+import Control.Monad (forM_, replicateM, replicateM_, unless, void, when)
 import Control.Monad.State.Strict (StateT(..), evalStateT, execStateT, lift)
 import Data.Bits (bit, testBit)
 import Data.ByteString (ByteString)
@@ -34,6 +36,7 @@ import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
+import Data.Primitive.PrimArray (readPrimArray, writePrimArray)
 import Data.Primitive.PrimVar (fetchAddInt)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8Lenient)
@@ -48,6 +51,7 @@ import EVM (initialContract)
 import EVM.Fetch qualified
 import EVM.Types hiding (Env)
 
+import Echidna.Coverage.HitCounts (slotEntryFor)
 import Echidna.Events (emptyEvents)
 import Echidna.Evm2.Foreign
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
@@ -55,7 +59,7 @@ import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
 import Echidna.Transaction (hasSelfdestructed, setupTx)
 import Echidna.Types (emptyAccount)
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Coverage (CovEntry(..), recordEdge)
+import Echidna.Types.Coverage (CovEntry(..), CovSlot, SlotEntry(..), recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Evm2
 import Echidna.Types.Solidity (SolConf(..))
@@ -180,8 +184,10 @@ sharedFor env evm2 vm = readMVar evm2.shared >>= \case
       let shared = Shared { base, start = contracts, learned }
       pure (Just shared, shared)
 
-workerFor :: Shared -> IORef (Maybe Worker) -> IO Worker
-workerFor shared ref = readIORef ref >>= \case
+-- | The machine, made at the first call. With a slot it also counts how often
+-- each instruction runs.
+workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> IO Worker
+workerFor shared ref counts = readIORef ref >>= \case
   Just worker -> pure worker
   Nothing -> do
     machine <- c_machineNew shared.base
@@ -189,7 +195,8 @@ workerFor shared ref = readIORef ref >>= \case
     units <- newIORef IntMap.empty
     codes <- newIORef IntMap.empty
     alone <- newIORef False
-    let worker = Worker { machine, holds, units, codes, alone }
+    forM_ counts $ const $ c_machineCount machine
+    let worker = Worker { machine, holds, units, codes, alone, counts }
     writeIORef ref (Just worker)
     pure worker
 
@@ -226,7 +233,7 @@ sync evm2 shared worker !contracts = do
 -- hevm has to do it.
 replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
 replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
-  callEvm2 env evm2 { reports = NoCoverage } (Just worker) (const (pure Nothing)) tx vm <&> \case
+  callEvm2 env evm2 { reports = NoCoverage } (Just worker) Nothing (const (pure Nothing)) tx vm <&> \case
     Right (_, result, after, _) -> Just (result, after)
     Left _ -> Nothing
 
@@ -237,14 +244,15 @@ withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
 
 -- | Run a call, or 'Nothing' when hevm has to do it. The 'VM' is that before
 -- the call. The first result is the 'VM' at the end of the call, before a
--- revert is undone; the last one says whether coverage grew.
+-- revert is undone; the last one says whether coverage grew. With a slot,
+-- its hit counts grow too, some calls later.
 callEvm2
-  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
+  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-callEvm2 env evm2 machineOf entryOf tx vm0
+callEvm2 env evm2 machineOf counts entryOf tx vm0
   | Just ref <- machineOf, supported = do
       shared <- sharedFor env evm2 vm0
-      worker <- workerFor shared ref
+      worker <- workerFor shared ref counts
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts
       ready <- execStateT (setupTx tx) vm
@@ -393,8 +401,10 @@ getCoverage env evm2 worker entryOf result = do
       old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
       pure $ not (old `testBit` result)
     _ -> pure False
-  restart <- word64
-  lift $ when (restart == 1) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
+  todo <- word64
+  lift $ do
+    when (testBit todo 1) $ takeCounts evm2 worker
+    when (testBit todo 0) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
   pure $ or blocks || or edges || grew
   where
     mark depth pc entry
@@ -404,6 +414,46 @@ getCoverage env evm2 worker entryOf result = do
           _ <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit (fromEnum Stop))
           when (old == 0) $ void $ fetchAddInt env.coveragePoints 1
           pure $ not (old `testBit` depth)
+
+-- | Add what the machine has counted to the hit counts of its worker. Only the
+-- worker's own thread may do this. A block in which a frame stopped half way
+-- is not counted for that time; the number of those frames is noted.
+takeCounts :: Evm2 -> Worker -> IO ()
+takeCounts evm2 worker = forM_ worker.counts $ \slot -> do
+  units <- readIORef worker.units
+  -- not to be interrupted: the machine gives each count only once
+  mask_ $ alloca $ \len -> do
+    out <- c_machineCounts worker.machine len
+    size <- peek len
+    flip evalStateT out $ do
+      broken <- int
+      when (broken > 0) $ lift $ atomicModifyIORef' evm2.notes $ \m ->
+        (Map.insertWith (+) "evm2: frames that stopped inside a block, not counted there" broken m, ())
+      nUnits <- int
+      replicateM_ nUnits $ do
+        unit <- int
+        target <- case IntMap.lookup unit units of
+          Just (Just entry) | entry.countsEligible -> lift $ Just . fst <$> slotEntryFor slot entry
+          _ -> pure Nothing
+        nBlocks <- int
+        replicateM_ nBlocks $ do
+          entries <- int
+          reverted <- int
+          nPcs <- int
+          replicateM_ nPcs $ do
+            pc <- int
+            lift $ forM_ target $ \se -> when (pc < se.len) $ do
+              add se.execCount pc entries
+              add se.failedCount pc reverted
+    c_free out size
+  where
+    add counters pc n = readPrimArray counters pc >>= writePrimArray counters pc . (+ n)
+
+-- | The last counts of the worker with this coverage slot, when it ends. Only
+-- its own thread may do this.
+handInCounts :: Env -> Int -> IO ()
+handInCounts env slot = forM_ env.evm2 $ \evm2 ->
+  forM_ (workerOf evm2 slot) $ \ref -> readIORef ref >>= mapM_ (takeCounts evm2)
 
 -- * Values of a live chain, with the same answers as for hevm
 

@@ -331,7 +331,9 @@ execTxWithCovObserving observe slot tx = do
     Just evm2 -> do
       vm <- get
       let entryOf contract = (.covEntry) <$> lookupContractCoverage env slot contract (RuntimeCode (ConcreteRuntimeCode ""))
-      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) entryOf tx vm
+          -- when the engines are compared, hevm runs every call and counts it
+          counts = if env.hitCountBudget > 0 && env.cfg.campaignConf.engine == FastEvm then Just slot else Nothing
+      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) counts entryOf tx vm
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why

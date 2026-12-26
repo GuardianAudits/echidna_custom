@@ -30,7 +30,8 @@ coverage: true
 coverageLineHits: true
 #coverageHitCounts adds per-line execution counts (and failed executions) to the
 #coverage reports: "auto" keeps them within a fixed memory budget, true always,
-#false never. Counting costs a few percent of throughput.
+#false never. Counting costs a few percent of throughput. With evm2, a block in
+#which an inner call ran out of gas is not counted for that time.
 coverageHitCounts: "auto"
 #coverageEdges also treats each taken jump (source, target) as coverage, so a
 #new path through already covered code is kept in the corpus

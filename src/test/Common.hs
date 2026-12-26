@@ -1,6 +1,7 @@
 module Common
   ( testConfig
   , runContract
+  , runContractOn
   , testContract
   , testContractV
   , solcV
@@ -109,7 +110,11 @@ withSolcVersion (Just f) t = do
     Left e   -> error $ show e
 
 runContract :: FilePath -> Maybe ContractName -> EConfig -> WorkerType -> IO (Env, WorkerState)
-runContract f selectedContract cfg workerType = do
+runContract = runContractOn []
+
+-- | Like 'runContract', and the worker first replays these sequences.
+runContractOn :: [(FilePath, [Tx])] -> FilePath -> Maybe ContractName -> EConfig -> WorkerType -> IO (Env, WorkerState)
+runContractOn corpus f selectedContract cfg workerType = do
   seed <- maybe (getRandomR (0, maxBound)) pure cfg.campaignConf.seed
   buildOutput <- compileContracts cfg.solConf (f :| [])
 
@@ -124,7 +129,7 @@ runContract f selectedContract cfg workerType = do
              , covSlot = 0
              , initialVm = vm
              , initialDict = dict
-               , initialCorpus = []
+               , initialCorpus = corpus
                , testLimit = cfg.campaignConf.testLimit
                , stateRef = stateRef
                , emitStopEvent = True

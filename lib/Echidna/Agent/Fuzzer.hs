@@ -8,6 +8,7 @@ module Echidna.Agent.Fuzzer where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (atomically, tryReadTChan, dupTChan, putTMVar)
+import Control.Exception (finally)
 import Control.Monad (foldM, replicateM, void, forM_, unless, when)
 import Control.Monad.Reader (runReaderT, liftIO, asks, MonadReader, ask)
 import Control.Monad.State.Strict (runStateT, get, gets, modify', MonadState)
@@ -37,6 +38,7 @@ import Echidna.ABI (GenDict(..))
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
+import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
 import Echidna.Execution (replayCorpus, callseqWithStateFlush, updateTests)
 import Echidna.UI.Report (ppTx)
@@ -105,7 +107,10 @@ instance Agent FuzzerAgent where
     -- Callback to update the IORef with the current state
     let callback = get >>= liftIO . writeIORef ref
 
-    (reason, _) <- flip evalRandT (mkStdGen effectiveSeed) $
+    -- However the campaign ends, its last hit counts are in before anyone
+    -- hears that this worker stopped.
+    (reason, _) <- (`finally` handInCounts env agent.covSlot) $
+           flip evalRandT (mkStdGen effectiveSeed) $
            flip runReaderT env $
              flip runStateT initialState $ do
                liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))

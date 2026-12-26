@@ -22,6 +22,8 @@ foreign import ccall safe "evm2_learn_account" c_learnAccount :: Ptr Base -> Ptr
 foreign import ccall safe "evm2_machine_new" c_machineNew :: Ptr Base -> IO (Ptr Machine)
 foreign import ccall safe "evm2_machine_reset" c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO ()
 foreign import ccall safe "evm2_machine_call" c_machineCall :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_machine_count" c_machineCount :: Ptr Machine -> IO ()
+foreign import ccall safe "evm2_machine_counts" c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 #else
 available = False
@@ -39,6 +41,10 @@ c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO ()
 c_machineReset = notBuilt
 c_machineCall :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 c_machineCall = notBuilt
+c_machineCount :: Ptr Machine -> IO ()
+c_machineCount = notBuilt
+c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
+c_machineCounts = notBuilt
 c_free :: Ptr Word64 -> CSize -> IO ()
 c_free = notBuilt
 
