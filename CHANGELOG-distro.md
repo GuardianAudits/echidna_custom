@@ -14,14 +14,14 @@ Nothing has to be set, `engine: hevm` in a config file switches back. See "The
 engine" in [docs/cluster.md](docs/cluster.md).
 
 * hevm still decides: it confirms every new break, and proves every shared sequence and the points it reaches
-* `coverageHitCounts` works with evm2 too. A block of code in which an inner call ran out of gas is not counted for that time; the number of such frames is printed at the end
+* `coverageHitCounts` works with evm2 too. A call frame that stops in the middle of a block of code, for example because an inner call ran out of gas, does not count that last block; the number of such frames is printed at the end
 * The minimizer finds out in evm2 which call of a find reached what, and searches with evm2. Before, a shard with many finds never got to send any
 * `--cluster-status` shows the engine of each shard. Shards with different engines can share a hub
 * Every 1000th sequence also runs in hevm, and a difference is printed (`engineCheck`)
 * Set `shrinkLimit: 1`: shrinking still runs in hevm and holds up the worker
 * With `--mcp true`, the line coverage is computed when somebody asks for it. Before, every find started it, which on a big suite took one core all the time. The first answer after a find is the one from before it
 
-* All shards and the hub need this version. A shard that starts with the saved state of another build says so, and still tells the hub about breaks it had not sent
+* All shards and the hub need this version. A shard that starts with the saved state of another build says so, and still tells the hub about breaks it had not sent. They were found on the other build, so replay them before you judge them
 
 ### Read a run with an agent
 

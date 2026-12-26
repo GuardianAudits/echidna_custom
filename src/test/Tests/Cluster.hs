@@ -48,7 +48,7 @@ import Echidna.ABI (GenDict)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Cluster.Background (backgroundStep)
 import Echidna.Cluster.BreakKey
-import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary, handlerOf)
+import Echidna.Cluster.Breaks (acknowledgeBreak, breakSummary, handlerOf, sendAgain)
 import Echidna.Cluster.Client (restoreState, saveState, withClusterAgent, withClusterAgentUsing)
 import Echidna.Cluster.History
 import Echidna.Cluster.Hooks (isOwnCall, queueCandidate, queueFinding)
@@ -824,6 +824,22 @@ shardTests = testGroup "shard"
       readTVarIO new.cursor >>= (@?= 5)
       readTVarIO new.imports >>= (@?= pure s)
       poolCount <$> readTVarIO new.pool >>= (@?= 1)
+  , testCase "unsent breaks of another build reach the hub" $ withSystemTempDirectory "state" $ \dir -> do
+      [first, second, third] <- mapM (\n -> clusterOf . (\(env, _, _) -> env) <$> (shardConfig n 1 >>= prepare)) ["a", "b", "b"]
+      let path = dir </> "state.json"
+          break' = BreakReport { breakId = "id", handler = "h()", reason = Just "why", outcome = "no revert", logs = [], foundAt = 1, txs = opened }
+          waiting shard = Map.keys <$> readTVarIO shard.collector.pending
+      atomically $ modifyTVar' first.collector.pending (Map.insert "id" break')
+      saveState path "old" first
+      restoreState path "new" second >>= assertBool "says so" . isJust
+      waiting second >>= (@?= ["id"])
+      -- the hub is not there yet, and the shard restarts once more
+      saveState path "new" second
+      restoreState path "new" third >>= (@?= Nothing)
+      atomically $ sendAgain third.collector
+      waiting third >>= (@?= ["id"])
+      atomically $ sendAgain second.collector
+      waiting second >>= (@?= ["id"])
   , testCase "all shards of a build have the same state hash" $ do
       (envA, vmA, _) <- shardConfig "a" 1 >>= prepare
       (envB, vmB, _) <- shardConfig "b" 1 >>= prepare

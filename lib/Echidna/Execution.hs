@@ -69,7 +69,7 @@ replayCorpus
   -> m ()
 replayCorpus publishState vm txSeqs =
   forM_ (zip [1..] txSeqs) $ \(i, (file, readTxs)) -> liftIO readTxs >>= \case
-    Nothing -> pushWorkerEvent (Log ("Not a transaction sequence, skipped: " <> file))
+    Nothing -> pushWorkerEvent (Log ("Not a readable transaction sequence, skipped: " <> file))
     Just txSeq -> do
       let maybeFaultyTx =
             List.find (\tx -> LitAddr tx.dst `notElem` Map.keys vm.env.contracts) $

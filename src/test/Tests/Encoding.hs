@@ -8,6 +8,7 @@ import Data.Map qualified as Map
 import Data.Text (pack)
 import Data.Text qualified as T
 import Data.Vector.Unboxed qualified as VU
+import System.Directory (createDirectory, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
@@ -61,7 +62,11 @@ encodingJSONTests =
           let txs = [basicTx "f" [] 1 2 100 (0, 0)]
           BL.writeFile (dir </> "a.txt") (encode txs)
           BS.writeFile (dir </> "b.txt") "no sequence"
-          found <- mapM (\(file, readTxs) -> (file,) <$> readTxs) =<< findTxs dir
-          sortOn fst found @?= [("a.txt", Just txs), ("b.txt", Nothing)]
+          BL.writeFile (dir </> "c.txt") (encode txs)
+          createDirectory (dir </> "folder")
+          listed <- findTxs dir
+          removeFile (dir </> "c.txt") -- after it was listed
+          found <- mapM (\(file, readTxs) -> (file,) <$> readTxs) listed
+          sortOn fst found @?= [("a.txt", Just txs), ("b.txt", Nothing), ("c.txt", Nothing)]
           (map fst <$> loadTxs dir) >>= (@?= ["a.txt"])
     ]

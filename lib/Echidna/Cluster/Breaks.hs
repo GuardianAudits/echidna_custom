@@ -223,11 +223,12 @@ acknowledgeBreak collector breakId minimize = do
   writeTVar collector.pending (Map.delete breakId waiting)
   when minimize $ mapM_ (\b -> modifyTVar' collector.toMinimize (|> b)) (Map.lookup breakId waiting)
 
--- | For a hub that does not know what the last one was told.
+-- | For a hub that does not know what the last one was told. What waits already
+-- goes on waiting: breaks of another build are not among the known ones.
 sendAgain :: BreakCollector -> STM ()
 sendAgain collector = do
   known <- readTVar collector.known
-  writeTVar collector.pending $ Map.fromList [ (k.report.breakId, k.report) | k <- Map.elems known ]
+  modifyTVar' collector.pending $ Map.union $ Map.fromList [ (k.report.breakId, k.report) | k <- Map.elems known ]
 
 -- | How often each break was hit since this process started.
 hitTotals :: BreakCollector -> STM [BreakHits]
@@ -242,14 +243,26 @@ breakSummary collector = do
   pure $ "break groups: " <> T.pack (show (Map.size withReason))
     <> (if null without then "" else ", breaks with unknown reason: " <> T.pack (show (Map.size without)))
 
--- | Shorten the sequence of a break, so that its last call still does the same.
+-- | Shorten the sequence of a break, so that its last call still does the same
+-- and, run in hevm, fails for the same reason.
 -- Returns the replayed calls. A failure is no loss, the full one is stored.
 minimizeBreak :: Env -> ClusterConf -> BreakCollector -> BreakReport -> IO Int
 minimizeBreak env conf collector report = do
-  outcome <- tryAny $ runReaderT
-    (runMinimizer conf.minimizerBudget collector.initialVm report.txs (length report.txs - 1)) env
+  outcome <- tryAny $ flip runReaderT env $ do
+    found <- runMinimizer conf.minimizerBudget collector.initialVm report.txs (length report.txs - 1)
+    same <- case fst found of
+      Shortened { txs } -> (==) <$> failureOf report.txs <*> failureOf txs
+      NotMinimized _ -> pure True
+    pure (found, same)
   case outcome of
-    Right (Shortened { txs, certificate }, used) -> used <$ atomically
+    Right ((Shortened { txs, certificate }, used), True) -> used <$ atomically
       (modifyTVar' collector.pendingMinimized $ Map.insert report.breakId (txs, certificate))
-    Right (NotMinimized _, used) -> pure used
+    Right ((Shortened {}, used), False) -> pure used
+    Right ((NotMinimized _, used), _) -> pure used
     Left _ -> pure conf.minimizerBudget
+  where
+  -- what breaks are told apart by; nothing if the last call fails no assertion
+  failureOf txs = do
+    vm <- foldM (\v t -> snd <$> execTx v t) collector.initialVm txs
+    failure <- failedAssertion collector vm.logs (last txs) vm
+    pure $ (\(handler, f) -> breakKey handler f.reason f.outcome) <$> failure

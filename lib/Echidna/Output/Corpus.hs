@@ -1,7 +1,7 @@
 module Echidna.Output.Corpus where
 
 import Control.Exception (IOException, handle)
-import Control.Monad (unless)
+import Control.Monad (filterM, unless)
 import Control.Monad.Extra (unlessM)
 import Data.Aeson (ToJSON(..), decodeStrict, encodeFile)
 import Data.ByteString qualified as BS
@@ -37,13 +37,15 @@ loadTxs dir = do
 
 -- | The sequences of a folder, each read from its file only when it is needed:
 -- decoded, a big corpus takes more memory than the campaign itself.
--- 'Nothing' if the file does not hold a sequence.
+-- 'Nothing' if the file does not hold a sequence, or is gone by then.
 findTxs :: FilePath -> IO [(FilePath, IO (Maybe [Tx]))]
 findTxs dir = do
   createDirectoryIfMissing True dir
   folder <- makeAbsolute dir
-  files <- mapM makeRelativeToCurrentDirectory =<< listDirectory dir
-  pure [ (file, decodeStrict <$> BS.readFile (folder </> file)) | file <- files ]
+  files <- filterM (doesFileExist . (folder </>)) =<< mapM makeRelativeToCurrentDirectory =<< listDirectory dir
+  pure [ (file, readTxs (folder </> file)) | file <- files ]
+  where
+  readTxs path = handle (\(_ :: IOException) -> pure Nothing) $ decodeStrict <$> BS.readFile path
 
 -- Save corpus/reproducers transactions based on an event
 saveCorpusEvent :: Env -> (LocalTime, CampaignEvent) -> IO ()

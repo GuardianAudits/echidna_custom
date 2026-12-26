@@ -74,7 +74,8 @@ withClusterAgentUsing hashState env campaign = case env.cluster of
     let stateFile = clusterStateDir env.cfg cluster.conf </> "state.json"
     reference <- newTVarIO =<< buildReferenceWith env =<< hashState cluster.initialVm
     let restore build = forM_ build.stateHash $ \hash -> tryAny (restoreState stateFile hash cluster) >>= \case
-          Right (Just why) -> pushCampaignEvent env . ServerLog $ "cluster: " <> why
+          -- nobody listens to campaign events yet
+          Right (Just why) -> putStrLn $ "cluster: " <> why
           _ -> pure ()
         -- the hub refuses a shard without a hash, so there is no use in
         -- talking to it before there is one
@@ -366,8 +367,11 @@ saveState path stateHash cluster = do
     cursor <- readTVar cluster.cursor
     imports <- toList <$> readTVar cluster.imports
     pool <- readTVar cluster.pool
-    breaks <- Map.fromList . map (\k -> (k.report.breakId, k.report)) . Map.elems <$> readTVar cluster.collector.known
-    unsentBreaks <- Map.keysSet <$> readTVar cluster.collector.pending
+    unsent <- readTVar cluster.collector.pending
+    known <- Map.fromList . map (\k -> (k.report.breakId, k.report)) . Map.elems <$> readTVar cluster.collector.known
+    -- unsent ones of another build are not among the known ones
+    let breaks = Map.union known unsent
+        unsentBreaks = Map.keysSet unsent
     pure SavedState {..}
   encodeFile (path <.> "tmp") saved
   renameFile (path <.> "tmp") path
