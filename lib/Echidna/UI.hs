@@ -73,7 +73,7 @@ ui
   :: (MonadCatch m, MonadReader Env m, MonadUnliftIO m)
   => VM Concrete -- ^ Initial VM state
   -> GenDict
-  -> [(FilePath, [Tx])]
+  -> [(FilePath, IO (Maybe [Tx]))]
   -> Maybe Text
   -> m [WorkerState]
 ui vm dict initialCorpus cliSelectedContract = do

@@ -65,19 +65,21 @@ replayCorpus
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -- ^ Publish the current worker state
   -> VM Concrete -- ^ VM to start replaying from
-  -> [(FilePath, [Tx])] -- ^ corpus to replay
+  -> [(FilePath, IO (Maybe [Tx]))] -- ^ corpus to replay
   -> m ()
 replayCorpus publishState vm txSeqs =
-  forM_ (zip [1..] txSeqs) $ \(i, (file, txSeq)) -> do
-    let maybeFaultyTx =
-          List.find (\tx -> LitAddr tx.dst `notElem` Map.keys vm.env.contracts) $
-            List.filter (\case Tx { call = NoCall } -> False; _ -> True) txSeq
-    case maybeFaultyTx of
-      Nothing -> do
-        _ <- callseqWithStateFlush publishState vm txSeq True
-        pushWorkerEvent (TxSequenceReplayed file i (length txSeqs))
-      Just faultyTx ->
-        pushWorkerEvent (TxSequenceReplayFailed file faultyTx)
+  forM_ (zip [1..] txSeqs) $ \(i, (file, readTxs)) -> liftIO readTxs >>= \case
+    Nothing -> pushWorkerEvent (Log ("Not a transaction sequence, skipped: " <> file))
+    Just txSeq -> do
+      let maybeFaultyTx =
+            List.find (\tx -> LitAddr tx.dst `notElem` Map.keys vm.env.contracts) $
+              List.filter (\case Tx { call = NoCall } -> False; _ -> True) txSeq
+      case maybeFaultyTx of
+        Nothing -> do
+          _ <- callseqWithStateFlush publishState vm txSeq True
+          pushWorkerEvent (TxSequenceReplayed file i (length txSeqs))
+        Just faultyTx ->
+          pushWorkerEvent (TxSequenceReplayFailed file faultyTx)
 
 -- | Runs a transaction sequence and checks if any test got falsified or can be
 -- minimized. Stores any useful data in the campaign state if coverage increased.

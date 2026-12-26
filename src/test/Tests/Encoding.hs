@@ -2,10 +2,14 @@ module Tests.Encoding (encodingJSONTests) where
 
 import Data.Aeson (encode, decode)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
+import Data.List (sortOn)
 import Data.Map qualified as Map
 import Data.Text (pack)
 import Data.Text qualified as T
 import Data.Vector.Unboxed qualified as VU
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit ((@?=), assertBool, testCase)
 import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), property, testProperty, resize)
@@ -13,9 +17,10 @@ import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), property, testProperty,
 import EVM.Solidity (SourceCache(..))
 import EVM.Types (Addr, W256)
 
+import Echidna.Output.Corpus (findTxs, loadTxs)
 import Echidna.Output.Source (CoverageSnapshot(..), coverageLineHits, ppCoveredCode)
 import Echidna.Types.Coverage (CoverageFileType(..))
-import Echidna.Types.Tx (TxCall(..), Tx(..))
+import Echidna.Types.Tx (TxCall(..), Tx(..), basicTx)
 
 instance Arbitrary Addr where
   arbitrary = fromInteger <$> arbitrary
@@ -51,4 +56,12 @@ encodingJSONTests =
             output = ppCoveredCode Txt sourceCache mempty [] snapshot Nothing "test" []
         assertBool "expected escaped invalid byte in coverage output" ("\\xfd" `T.isInfixOf` output)
         coverageLineHits sourceCache mempty covMap [] [] @?= Map.singleton "Bad.sol" Map.empty
+    , testCase "corpus files are read one by one, and others are told apart" $
+        withSystemTempDirectory "corpus" $ \dir -> do
+          let txs = [basicTx "f" [] 1 2 100 (0, 0)]
+          BL.writeFile (dir </> "a.txt") (encode txs)
+          BS.writeFile (dir </> "b.txt") "no sequence"
+          found <- mapM (\(file, readTxs) -> (file,) <$> readTxs) =<< findTxs dir
+          sortOn fst found @?= [("a.txt", Just txs), ("b.txt", Nothing)]
+          (map fst <$> loadTxs dir) >>= (@?= ["a.txt"])
     ]

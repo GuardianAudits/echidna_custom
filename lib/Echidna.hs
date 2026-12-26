@@ -125,14 +125,21 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
                      (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap)
   pure (vm, env, dict)
 
-loadInitialCorpus :: Env -> IO [(FilePath, [Tx])]
+-- | The corpus of earlier runs. Its sequences are read one by one, when a
+-- worker replays them.
+loadInitialCorpus :: Env -> IO [(FilePath, IO (Maybe [Tx]))]
 loadInitialCorpus env = do
   case env.cfg.campaignConf.corpusDir of
     Nothing -> pure []
     Just dir -> do
-      ctxs1 <- loadTxs (dir </> "reproducers")
-      ctxs2 <- loadTxs (dir </> "coverage")
-      pure (ctxs1 ++ ctxs2)
+      reproducers <- find (dir </> "reproducers")
+      coverage <- find (dir </> "coverage")
+      pure (reproducers ++ coverage)
+  where
+  find dir = do
+    files <- findTxs dir
+    putStrLn ("Loaded " ++ show (length files) ++ " transaction sequences from " ++ dir)
+    pure files
 
 instance TTY IO where
   writeOutput = liftIO . putStrLn . T.unpack

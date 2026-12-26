@@ -69,7 +69,7 @@ data SymbolicAgent = SymbolicAgent
     -- agent even though the symbolic agent runs as worker 0 too.
   , initialVm :: VM Concrete
   , initialDict :: GenDict
-  , initialCorpus :: [(FilePath, [Tx])]
+  , initialCorpus :: [(FilePath, IO (Maybe [Tx]))]
   , contractName :: Maybe Text
   , stateRef :: IORef WorkerState
   }

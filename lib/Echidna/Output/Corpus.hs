@@ -8,7 +8,7 @@ import Data.ByteString qualified as BS
 import Data.Hashable (hash)
 import Data.Maybe (catMaybes)
 import Data.Time (LocalTime)
-import System.Directory (createDirectoryIfMissing, makeRelativeToCurrentDirectory, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, makeRelativeToCurrentDirectory)
 import System.FilePath ((</>), (<.>))
 
 import Echidna.Types.Campaign
@@ -16,7 +16,7 @@ import Echidna.Types.Config
 import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Tx (Tx)
 import Echidna.Types.Worker
-import Echidna.Utility (listDirectory, withCurrentDirectory)
+import Echidna.Utility (listDirectory)
 import Echidna.Worker (pushCampaignEvent)
 
 saveTxs :: Env -> FilePath -> [[Tx]] -> IO ()
@@ -30,13 +30,20 @@ saveTxs env dir = mapM_ saveTxSeq where
 
 loadTxs :: FilePath -> IO [(FilePath, [Tx])]
 loadTxs dir = do
-  createDirectoryIfMissing True dir
-  files <- listDirectory dir
-  css <- mapM (\file -> fmap (file,) <$> readCall file) <$> mapM makeRelativeToCurrentDirectory files
-  txSeqs <- catMaybes <$> withCurrentDirectory dir css
+  files <- findTxs dir
+  txSeqs <- catMaybes <$> mapM (\(file, readTxs) -> fmap (file,) <$> readTxs) files
   putStrLn ("Loaded " ++ show (length txSeqs) ++ " transaction sequences from " ++ dir)
   pure txSeqs
-  where readCall f = decodeStrict <$> BS.readFile f
+
+-- | The sequences of a folder, each read from its file only when it is needed:
+-- decoded, a big corpus takes more memory than the campaign itself.
+-- 'Nothing' if the file does not hold a sequence.
+findTxs :: FilePath -> IO [(FilePath, IO (Maybe [Tx]))]
+findTxs dir = do
+  createDirectoryIfMissing True dir
+  folder <- makeAbsolute dir
+  files <- mapM makeRelativeToCurrentDirectory =<< listDirectory dir
+  pure [ (file, decodeStrict <$> BS.readFile (folder </> file)) | file <- files ]
 
 -- Save corpus/reproducers transactions based on an event
 saveCorpusEvent :: Env -> (LocalTime, CampaignEvent) -> IO ()

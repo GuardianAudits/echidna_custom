@@ -67,7 +67,7 @@ data FuzzerAgent = FuzzerAgent
     -- ^ Index of this agent's coverage slot in 'Env.coverageSlots'
   , initialVm :: VM Concrete
   , initialDict :: GenDict
-  , initialCorpus :: [(FilePath, [Tx])]
+  , initialCorpus :: [(FilePath, IO (Maybe [Tx]))]
   , testLimit :: Int
   , stateRef :: IORef WorkerState
   , emitStopEvent :: Bool
