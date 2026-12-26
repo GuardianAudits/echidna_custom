@@ -49,6 +49,7 @@ import Echidna.MCP
   , recordStreamableEvent
   , streamableCacheableReproducerVerification
   , streamableCoverageLines
+  , streamableMarkCoverageOld
   , streamableRetainedReproducerTxs
   , streamableStrictRequestBodyWithLimit
   )
@@ -378,6 +379,21 @@ streamableReliabilityTests = testGroup "streamable MCP reliability"
       case cached of
         StreamableCoverageComputed snapshot -> snapshot @?= object []
         _ -> assertFailure "expected computed empty coverage to remain cached"
+  , testCase "a find makes the coverage old, only a request computes it again" $ do
+      st <- mkStreamableState 10
+      let find = Worker.WorkerEvent 0 Worker.FuzzWorker (Worker.NewCoverage 7 2 0 3 [])
+          state = readIORef st.streamableCoverageRef >>= \case
+            StreamableCoverageNotComputed -> pure "not computed"
+            StreamableCoverageRefreshing _ -> pure "refreshing"
+            StreamableCoverageComputed _ -> pure "computed"
+            StreamableCoverageOld _ -> pure ("old" :: String)
+      streamableMarkCoverageOld st find
+      state >>= (@?= "not computed")
+      writeIORef st.streamableCoverageRef (StreamableCoverageComputed (object ["hits" .= True]))
+      streamableMarkCoverageOld st find
+      state >>= (@?= "old")
+      payload <- streamableCoverageLines (error "the old one is served at once") st
+      payload @?= object ["hits" .= True]
   , testCase "coverage requests before corpus replay completes return not ready" $ do
       st <- mkStreamableState 10
       resetInitialCorpusReplayState st.streamableInitialCorpusReplayRef 1

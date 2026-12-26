@@ -7,7 +7,7 @@ module Echidna.MCP where
 import Control.Concurrent (forkIO, threadDelay)
 import Control.DeepSeq (force)
 import Control.Exception (SomeException, displayException, evaluate, try)
-import Control.Monad (foldM, forever, unless, void, when)
+import Control.Monad (forM_, foldM, forever, unless, void, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Concurrent.STM
 import Data.Aeson (FromJSON(..), Result(..), ToJSON(..), Value(..), encode, fromJSON, object, toJSON, withObject, (.:), (.:?), (.=))
@@ -637,6 +637,7 @@ data StreamableCoverageState
   = StreamableCoverageNotComputed
   | StreamableCoverageRefreshing (Maybe Value)
   | StreamableCoverageComputed Value
+  | StreamableCoverageOld Value -- ^ there were finds since
 
 type StreamableReproducerCacheKey = (Text, BS.ByteString)
 
@@ -698,7 +699,7 @@ runStreamableMCPServer env initialVm workerRefs = do
     (ts, ev) <- atomically $ readTChan ch
     result <- try (do
       recordStreamableEvent conf st ts ev
-      streamableMaybeRefreshCoverage env st ev
+      streamableMarkCoverageOld st ev
       ) :: IO (Either SomeException ())
     case result of
       Right () -> pure ()
@@ -1187,6 +1188,7 @@ streamableCachedCoverage feed env st = do
   case cached of
     StreamableCoverageComputed snapshot -> pure snapshot
     StreamableCoverageRefreshing (Just snapshot) -> pure snapshot
+    StreamableCoverageOld snapshot -> streamableStartCoverageRefresh env st >> pure snapshot
     _ -> do
       streamableStartCoverageRefresh env st
       streamableWaitForCoverageSnapshot (feed st)
@@ -1203,6 +1205,7 @@ streamableWaitForCoverageSnapshot ref = do
       case cached of
         StreamableCoverageComputed snapshot -> pure snapshot
         StreamableCoverageRefreshing (Just snapshot) -> pure snapshot
+        StreamableCoverageOld snapshot -> pure snapshot
         StreamableCoverageNotComputed -> pure streamableEmptyCoverageLines
         StreamableCoverageRefreshing Nothing -> threadDelay streamableCoveragePollUsec >> waitLoop
 
@@ -1210,6 +1213,7 @@ streamableCoverageStateValue :: StreamableCoverageState -> Value
 streamableCoverageStateValue = \case
   StreamableCoverageComputed snapshot -> snapshot
   StreamableCoverageRefreshing (Just snapshot) -> snapshot
+  StreamableCoverageOld snapshot -> snapshot
   _ -> streamableEmptyCoverageLines
 
 -- | The line hits and the execution counts, from one pass over the coverage.
@@ -1246,14 +1250,21 @@ streamableStartCoverageRefresh env st = do
     markRefreshing = \case
       state@(StreamableCoverageRefreshing _) -> (state, (False, Nothing))
       StreamableCoverageComputed snapshot -> (StreamableCoverageRefreshing (Just snapshot), (True, Just snapshot))
+      StreamableCoverageOld snapshot -> (StreamableCoverageRefreshing (Just snapshot), (True, Just snapshot))
       StreamableCoverageNotComputed -> (StreamableCoverageRefreshing Nothing, (True, Nothing))
 
-streamableMaybeRefreshCoverage :: Env -> StreamableMCPState -> Worker.CampaignEvent -> IO ()
-streamableMaybeRefreshCoverage env st = \case
-  Worker.WorkerEvent _ _ Worker.NewCoverage{} -> do
-    ready <- initialCorpusReplayComplete st.streamableInitialCorpusReplayRef
-    when ready $ streamableStartCoverageRefresh env st
+-- | A find makes the served coverage old. It is computed again when somebody
+-- asks for it: on a big suite that takes many seconds, and finds come faster.
+streamableMarkCoverageOld :: StreamableMCPState -> Worker.CampaignEvent -> IO ()
+streamableMarkCoverageOld st = \case
+  Worker.WorkerEvent _ _ Worker.NewCoverage{} ->
+    forM_ [st.streamableCoverageRef, st.streamableCoverageExecutionsRef] $ \ref ->
+      atomicModifyIORef' ref $ \state -> (old state, ())
   _ -> pure ()
+  where
+    old = \case
+      StreamableCoverageComputed snapshot -> StreamableCoverageOld snapshot
+      state -> state
 
 streamableTestArtifact :: MCPConf -> Int -> EchidnaTest -> Value
 streamableTestArtifact conf idx test =
