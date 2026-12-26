@@ -11,6 +11,8 @@ module Echidna.Evm2
   , withReplayer
   , workerOf
   , replayEvm2
+  , askEvm2
+  , countsIn
   , handInCounts
   , sameOutcome
   , noteRefused
@@ -58,9 +60,11 @@ import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
 import Echidna.Transaction (hasSelfdestructed, setupTx)
 import Echidna.Types (emptyAccount)
+import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Coverage (CovEntry(..), CovSlot, SlotEntry(..), recordEdge)
+import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry(..), recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
+import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult(Stop), getResult)
@@ -237,6 +241,20 @@ replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
     Right (_, result, after, _) -> Just (result, after)
     Left _ -> Nothing
 
+-- | Ask a contract something in the machine of a fuzz worker, which has the
+-- state already. The call leaves no trace there and none in the 'VM' after it.
+-- 'Nothing' when hevm has to do it.
+askEvm2 :: Env -> Evm2 -> CovSlot -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
+askEvm2 env evm2 slot vm tx =
+  callEvm2 env evm2 { reports = OnlyAnswer } (workerOf evm2 slot.slotIx) (countsIn env slot) (const (pure Nothing)) tx vm >>= \case
+    Right (_, result, after, _) -> pure $ Just (result, after)
+    Left why -> Nothing <$ noteRefused evm2 why
+
+-- | Where the machine of a fuzz worker counts. When the engines are compared,
+-- hevm runs every call and counts it.
+countsIn :: Env -> CovSlot -> Maybe CovSlot
+countsIn env slot = if env.hitCountBudget > 0 && env.cfg.campaignConf.engine == FastEvm then Just slot else Nothing
+
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
 withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
@@ -281,7 +299,7 @@ callEvm2 env evm2 machineOf counts entryOf tx vm0
       . address (forceAddr ready.block.coinbase) . num ready.block.baseFee . num ready.block.prevRandao
       . num (fromIntegral ready.block.gaslimit)
       . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
-      . bytes (forceBuf ready.state.calldata) . ((if forget then 1 else 0) :)
+      . bytes (forceBuf ready.state.calldata) . ((if evm2.reports == OnlyAnswer then 2 else if forget then 1 else 0) :)
 
 data NoAnswer
   = Missing (IO ()) -- ^ Do this and run the call again
@@ -321,7 +339,7 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
               & #state % #codeContract .~ ready.state.codeContract
           | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
-    grew <- getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
+    grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
   1 -> do
     a <- getAddress

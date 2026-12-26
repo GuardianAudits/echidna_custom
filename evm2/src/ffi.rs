@@ -201,10 +201,12 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
         gas_price: input.word(),
         input: input.bytes(),
     };
-    if input.u64() == 1 {
+    let mode = input.u64();
+    if mode == 1 {
         machine.seen().forget(); // so that this call reports all it reaches
     }
-    let result = machine.call(block, tx);
+    let ask = mode == 2;
+    let result = machine.call(block, tx, ask);
     let mut out = Writer::default();
     let done = match result {
         Ok(done) => done,
@@ -257,6 +259,9 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
         }
     }
 
+    if ask {
+        return out;
+    }
     let seen = machine.seen();
     let mut fresh: Vec<u32> = seen.blocks.iter().map(|b| b.0).chain(seen.edges.iter().map(|e| e.0)).chain([done.last.0]).collect();
     fresh.sort_unstable();

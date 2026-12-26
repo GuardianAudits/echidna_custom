@@ -30,6 +30,7 @@ data Reports
   = NewCoverage -- ^ what is new to its machine, for fuzzing
   | NoCoverage
   | AllCoverage -- ^ all of its own
+  | OnlyAnswer -- ^ nothing, and the call leaves no trace in its machine
   deriving Eq
 
 data Shared = Shared

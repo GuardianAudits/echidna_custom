@@ -63,7 +63,10 @@ pub enum Unsupported {
 
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Cheatcode([a, b, c, d]) => write!(f, "cheatcode 0x{a:02x}{b:02x}{c:02x}{d:02x}"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Unsupported {}
@@ -278,6 +281,7 @@ impl Watcher {
                 return Ok(cheats::key_address(&key).into_word().into());
             }
             Cheat::Label => return Ok(Bytes::new()),
+            Cheat::Holds(check) => return if check(input) == Some(true) { Ok(Bytes::new()) } else { Err(bad()) },
             Cheat::Record => {
                 self.accesses = Some(Accesses::default());
                 return Ok(Bytes::new());
@@ -602,11 +606,13 @@ impl Machine {
     }
 
     /// Runs one call. On success its changes stay, otherwise nothing changes.
-    pub fn call(&mut self, block: Block, tx: Tx) -> Result<Done, Unsupported> {
+    /// With `ask` only the answer matters: no change, coverage or count stays.
+    pub fn call(&mut self, block: Block, tx: Tx, ask: bool) -> Result<Done, Unsupported> {
         self.changes.clear();
         self.seen().before_call();
         let result = self.run(block, tx);
         match &result {
+            Ok(_) if ask => self.seen().undo(),
             Ok(done) if done.stop.is_success() => {
                 self.changes = changes(self.evm.state_mut());
                 self.evm.state_mut().commit_transaction();
@@ -614,7 +620,7 @@ impl Machine {
             Ok(_) => {}
             Err(_) => self.seen().undo(),
         }
-        if let Ok(done) = &result {
+        if let (Ok(done), false) = (&result, ask) {
             self.seen().keep(done.stop == InstrStop::Revert);
         }
         self.evm.state_mut().clear_transaction_state();

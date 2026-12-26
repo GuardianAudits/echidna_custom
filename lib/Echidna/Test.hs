@@ -185,40 +185,53 @@ checkETest
   => EchidnaTest
   -> VM Concrete
   -> m (TestValue, VM Concrete)
-checkETest test vm = case test.testType of
+checkETest = checkETestWith execTx
+
+-- | The same with another way to run the calls of property and optimization tests.
+checkETestWith
+  :: (MonadIO m, MonadReader Env m, MonadThrow m)
+  => RunCall m
+  -> EchidnaTest
+  -> VM Concrete
+  -> m (TestValue, VM Concrete)
+checkETestWith run test vm = case test.testType of
   Exploration -> pure (BoolValue True, vm) -- These values are never used
-  PropertyTest n a -> checkProperty vm n a
-  OptimizationTest n a -> checkOptimization vm n a
+  PropertyTest n a -> checkProperty run vm n a
+  OptimizationTest n a -> checkOptimization run vm n a
   AssertionTest dt n a -> if dt then checkFoundryAssertion vm n a
                                 else checkStatefulAssertion vm n a
   CallTest _ f -> checkCall vm f
 
+type RunCall m = VM Concrete -> Tx -> m (VMResult Concrete, VM Concrete)
+
 -- | Given a property test, evaluate it and see if it currently passes.
 checkProperty
   :: (MonadIO m, MonadReader Env m, MonadThrow m)
-  => VM Concrete
+  => RunCall m
+  -> VM Concrete
   -> Text
   -> Addr
   -> m (TestValue, VM Concrete)
-checkProperty vm f a = do
+checkProperty run vm f a = do
   case vm.result of
     Just (VMSuccess _) -> do
       TestConf{classifier, testSender} <- asks (.cfg.testConf)
-      vm' <- runTx vm f testSender a
+      vm' <- runTx run vm f testSender a
       pure (BoolValue (classifier f vm'), vm')
     _ -> pure (BoolValue True, vm) -- These values are never used
 
 runTx
   :: (MonadIO m, MonadReader Env m, MonadThrow m)
-  => VM Concrete
+  => RunCall m
+  -> VM Concrete
   -> Text
   -> (Addr -> Addr)
   -> Addr
   -> m (VM Concrete)
-runTx vm f s a = do
+runTx run vm f s a = do
   -- Our test is a regular user-defined test, we exec it and check the result
   g <- asks (.cfg.txConf.propGas)
-  (_, vm') <- execTx vm $ basicTx f [] (s a) a g (0, 0)
+  (_, vm') <- run vm $ basicTx f [] (s a) a g (0, 0)
   pure vm'
 
 --- | Extract a test value from an execution.
@@ -233,13 +246,14 @@ getIntFromResult _ = IntValue minBound
 -- | Given a property test, evaluate it and see if it currently passes.
 checkOptimization
   :: (MonadIO m, MonadReader Env m, MonadThrow m)
-  => VM Concrete
+  => RunCall m
+  -> VM Concrete
   -> Text
   -> Addr
   -> m (TestValue, VM Concrete)
-checkOptimization vm f a = do
+checkOptimization run vm f a = do
   TestConf _ s <- asks (.cfg.testConf)
-  vm' <- runTx vm f s a
+  vm' <- runTx run vm f s a
   pure (getIntFromResult vm'.result, vm')
 
 checkStatefulAssertion

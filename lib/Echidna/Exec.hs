@@ -5,6 +5,7 @@
 module Echidna.Exec
   ( execTx
   , execTxWithCov
+  , execQuestion
   , execTxWithCovObserving
   , initialVM
   , pattern Reversion
@@ -45,7 +46,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (callEvm2, noteCompared, noteRefused, sameOutcome, workerOf)
+import Echidna.Evm2 (askEvm2, callEvm2, countsIn, noteCompared, noteRefused, sameOutcome, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeTypeOf, lookupUsingCodehashOrInsert)
@@ -283,6 +284,25 @@ clearTxBookkeeping vm =
      , keccakPreImgs = mempty
      }
 
+-- | Run a call whose changes nobody needs, only its answer, in evm2 if it can.
+execQuestion
+  :: (MonadIO m, MonadReader Env m, MonadThrow m)
+  => CovSlot -- ^ of the fuzz worker that asks
+  -> VM Concrete
+  -> Tx
+  -> m (VMResult Concrete, VM Concrete)
+execQuestion slot vm tx = do
+  env <- ask
+  fast <- maybe (pure Nothing) (\evm2 -> liftIO $ askEvm2 env evm2 slot (resetTxTransientState vm) tx) env.evm2
+  case (fast, env.evm2) of
+    (Just (r, after), Just evm2) | env.cfg.campaignConf.engine == CompareEngines -> do
+      (r', after') <- execTx vm tx
+      -- evm2 took the changes back
+      liftIO $ noteCompared evm2 tx Nothing $ sameOutcome (r, after) (r', after' { env = after.env })
+      pure (r', after')
+    (Just (r, after), _) -> pure (r, clearTxBookkeeping after)
+    _ -> execTx vm tx
+
 setHevmTracesEnabled :: Bool -> VM Concrete -> VM Concrete
 setHevmTracesEnabled enabled vm =
   vm { config = vm.config { traceEnabled = enabled } }
@@ -331,9 +351,7 @@ execTxWithCovObserving observe slot tx = do
     Just evm2 -> do
       vm <- get
       let entryOf contract = (.covEntry) <$> lookupContractCoverage env slot contract (RuntimeCode (ConcreteRuntimeCode ""))
-          -- when the engines are compared, hevm runs every call and counts it
-          counts = if env.hitCountBudget > 0 && env.cfg.campaignConf.engine == FastEvm then Just slot else Nothing
-      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) counts entryOf tx vm
+      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) (countsIn env slot) entryOf tx vm
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why

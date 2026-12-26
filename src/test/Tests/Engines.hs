@@ -43,6 +43,25 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
       ]
+  , run "checks by cheatcode, both engines" "basic/engines-asserts.sol" "Asserts" "basic/engines-asserts.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      ]
+  , run "property tests, both engines" "basic/engines-properties.sol" "Props" "basic/engines-properties.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      , ("echidna_small did not fail", solved "echidna_small")
+      , ("a property test left something behind", passed "echidna_writes")
+      ]
+  , run "property tests in evm2" "basic/engines-properties.sol" "Props" "basic/engines-properties-evm2.yaml"
+      [ ("echidna_small did not fail", solved "echidna_small")
+      , ("hevm does not confirm it", fmap not . noted "does not confirm")
+      , ("a sequence differs in hevm", fmap not . noted "DIFFERENT")
+      , ("a property test left something behind", passed "echidna_writes")
+      , ("a write stayed", passed "echidna_gas")
+      , ("time went back", passed "echidna_time")
+      , ("a property that has to revert did not", passed "echidna_revert_always")
+      ]
   , run "sequences of evm2 run in hevm as well" "basic/Engines.sol" "Engines" "basic/engines-check.yaml"
       [ ("no sequence was checked", noted "checked in hevm, same")
       , ("hevm ends a sequence differently", fmap not . noted "DIFFERENT")

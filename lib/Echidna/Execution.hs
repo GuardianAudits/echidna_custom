@@ -52,7 +52,7 @@ import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
-import Echidna.Test (checkETest, compactVMForReport, getResultFromVM)
+import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFromVM)
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
@@ -444,7 +444,9 @@ updateOpenTest
 updateOpenTest vm0 fastVm reproducer test = do
   case test.state of
     Open -> do
-      (vm, testValue, vm') <- confirmed =<< checkETest test fastVm
+      slots <- asks (.coverageSlots)
+      slot <- gets (.covSlot)
+      (vm, testValue, vm') <- confirmed =<< checkETestWith (execQuestion (slots V.! slot)) test fastVm
       let result = getResultFromVM vm'
       case testValue of
         BoolValue False -> do

@@ -1,7 +1,7 @@
 //! The cheatcodes of hevm that suites use, with hevm's meaning (not Foundry's).
 //! Everything that is not here ends the call with `Outcome::Unsupported`, and
 //! Echidna runs that one call in hevm.
-use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
+use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256};
 use k256::{
     ProjectivePoint, Scalar,
     ecdsa::SigningKey,
@@ -16,6 +16,33 @@ pub const CONSOLE: Address = address!("000000000000000000636F6e736F6c652e6c6f67"
 pub enum Cheat {
     Warp, Roll, Deal, Prank, StartPrank, StopPrank, Load, Store, Sign, Addr, Label,
     ToStringUint, ToStringInt, ToStringAddress, ToStringBool, ToStringBytes32, ToStringBytes, Record, Accesses,
+    /// A check that does nothing if it holds. If not, hevm runs the call.
+    Holds(fn(&[u8]) -> Option<bool>),
+}
+
+/// Checks two words, both as numbers without and with a sign. Like hevm it takes no other length.
+macro_rules! two {
+    ($a:ident $b:ident, $check:expr) => {
+        Cheat::Holds(|input| {
+            let ($a, $b) = (word(input, 0)?, word(input, 1)?);
+            (input.len() == 68).then_some($check)
+        })
+    };
+}
+
+fn flag(input: &[u8]) -> Option<bool> {
+    let value = word(input, 0)?;
+    (input.len() == 36 && value <= U256::ONE).then_some(!value.is_zero())
+}
+
+fn near(input: &[u8], larger: fn(U256, U256) -> bool) -> Option<bool> {
+    let (a, b, most) = (word(input, 0)?, word(input, 1)?, word(input, 2)?);
+    let apart = if larger(a, b) { a.wrapping_sub(b) } else { b.wrapping_sub(a) };
+    (input.len() == 100).then_some(apart <= most)
+}
+
+fn signed(word: U256) -> I256 {
+    I256::from_raw(word)
 }
 
 static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
@@ -29,6 +56,19 @@ static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
         ("toString(address)", ToStringAddress), ("toString(bool)", ToStringBool),
         ("toString(bytes32)", ToStringBytes32), ("toString(bytes)", ToStringBytes),
         ("record()", Record), ("accesses(address)", Accesses),
+        ("assume(bool)", Holds(|input| Some(!word(input, 0)?.is_zero()))),
+        ("assertTrue(bool)", Holds(flag)), ("assertFalse(bool)", Holds(|input| flag(input).map(|value| !value))),
+        ("assertEq(bool,bool)", two!(a b, a == b && a <= U256::ONE)), ("assertNotEq(bool,bool)", two!(a b, a != b && a <= U256::ONE && b <= U256::ONE)),
+        ("assertEq(address,address)", two!(a b, a == b)), ("assertNotEq(address,address)", two!(a b, a << 96 != b << 96)),
+        ("assertEq(bytes32,bytes32)", two!(a b, a == b)), ("assertNotEq(bytes32,bytes32)", two!(a b, a != b)),
+        ("assertEq(uint256,uint256)", two!(a b, a == b)), ("assertNotEq(uint256,uint256)", two!(a b, a != b)),
+        ("assertEq(int256,int256)", two!(a b, a == b)), ("assertNotEq(int256,int256)", two!(a b, a != b)),
+        ("assertLt(uint256,uint256)", two!(a b, a < b)), ("assertLt(int256,int256)", two!(a b, signed(a) < signed(b))),
+        ("assertLe(uint256,uint256)", two!(a b, a <= b)), ("assertLe(int256,int256)", two!(a b, signed(a) <= signed(b))),
+        ("assertGt(uint256,uint256)", two!(a b, a > b)), ("assertGt(int256,int256)", two!(a b, signed(a) > signed(b))),
+        ("assertGe(uint256,uint256)", two!(a b, a >= b)), ("assertGe(int256,int256)", two!(a b, signed(a) >= signed(b))),
+        ("assertApproxEqAbs(uint256,uint256,uint256)", Holds(|input| near(input, |a, b| a > b))),
+        ("assertApproxEqAbs(int256,int256,uint256)", Holds(|input| near(input, |a, b| signed(a) > signed(b)))),
     ]
     .into_iter()
     .map(|(signature, cheat)| (selector(signature), cheat))

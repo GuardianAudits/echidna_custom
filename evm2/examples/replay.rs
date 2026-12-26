@@ -69,11 +69,11 @@ fn main() {
                     target: c["target"].as_str().unwrap().parse().unwrap(),
                     input, value: num(&c["value"]), gas: limit, gas_price: U256::ZERO,
                 };
-                let mut result = machine.call(block, tx.clone());
+                let mut result = machine.call(block, tx.clone(), false);
                 while let Err(Unsupported::Account(address)) = result {
                     learned.accounts.insert(address, Account { complete: true, ..Default::default() });
                     base.learned.write().unwrap().accounts = learned.accounts.clone();
-                    result = machine.call(block, tx.clone());
+                    result = machine.call(block, tx.clone(), false);
                 }
                 blocks += machine.new_blocks();
                 if counting && calls % 4096 == 0 {
