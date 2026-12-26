@@ -82,13 +82,28 @@ impl Codes {
     }
 }
 
+/// What one worker knows of a block. One record, so that counting touches no
+/// memory that the depth check does not touch already.
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(32))]
+struct Mark {
+    /// The call depths it was entered at, as bits.
+    depths: u64,
+    /// Entries in the running call.
+    in_call: u64,
+    /// Entries in finished calls that Echidna has not taken yet, and those of
+    /// them in calls that reverted.
+    done: u64,
+    reverted: u64,
+}
+
 /// What one worker has seen of a code.
 pub struct Unit {
     pub code: Arc<Code>,
     /// Echidna knows the bytes behind this number.
     pub sent: bool,
-    /// Per block: the call depths, as bits.
-    depths: Vec<u64>,
+    /// Per block.
+    marks: Vec<Mark>,
     /// Same table and hash as Echidna's `recordEdge`.
     edges: Vec<u64>,
 }
@@ -100,7 +115,22 @@ pub struct Seen {
     /// New in this call: (unit, block, depth) and (unit, from, to).
     pub blocks: Vec<(u32, u32, u16)>,
     pub edges: Vec<(u32, u32, u32)>,
+    /// Whether to count how often each block is entered.
+    pub counting: bool,
+    /// Blocks entered in the running call: (unit, block).
+    entered: Vec<(u32, u32)>,
+    /// Frames that stopped inside a block, where the block is not counted: in
+    /// the running call, and in finished calls since Echidna took the counts.
+    broken_in_call: u64,
+    broken: u64,
+    /// Calls since Echidna took the counts.
+    waiting: u32,
+    /// Too many codes: forget everything before the next call.
+    full: bool,
 }
+
+/// Echidna takes the counts after this many calls.
+const TAKE_EVERY: u32 = 4096;
 
 impl Seen {
     pub fn unit(&mut self, codes: &Codes, creation: bool, hash: B256, bytes: &[u8]) -> u32 {
@@ -108,8 +138,8 @@ impl Seen {
         let number = *self.numbers.entry((creation, hash)).or_insert(next);
         if number == next {
             let code = codes.get(creation, hash, bytes);
-            let depths = vec![0; code.blocks.len()];
-            self.units.push(Unit { code, sent: false, depths, edges: vec![0; 1024] });
+            let marks = vec![Mark::default(); code.blocks.len()];
+            self.units.push(Unit { code, sent: false, marks, edges: vec![0; 1024] });
         }
         number
     }
@@ -122,12 +152,16 @@ impl Seen {
         if at == NONE {
             return from;
         }
-        if depth < 64 {
-            let depths = &mut unit.depths[at as usize];
-            if *depths >> depth & 1 == 0 {
-                *depths |= 1 << depth;
-                self.blocks.push((number, at, depth));
+        let mark = &mut unit.marks[at as usize];
+        if self.counting {
+            if mark.in_call == 0 {
+                self.entered.push((number, at));
             }
+            mark.in_call += 1;
+        }
+        if depth < 64 && mark.depths >> depth & 1 == 0 {
+            mark.depths |= 1 << depth;
+            self.blocks.push((number, at, depth));
         }
         if from != NONE {
             let block = unit.code.blocks[from as usize];
@@ -148,14 +182,48 @@ impl Seen {
         let entry = (unit, block, depth);
         if let Some(at) = self.blocks.iter().rposition(|known| *known == entry) {
             self.blocks.swap_remove(at);
-            self.units[unit as usize].depths[block as usize] &= !(1 << depth);
+            self.units[unit as usize].marks[block as usize].depths &= !(1 << depth);
         }
     }
 
-    /// The call is given back to hevm, which reports its coverage itself.
+    /// The frame stopped somewhere inside this block, its last one. Nobody
+    /// knows where, so this entry is not counted.
+    pub fn uncount(&mut self, unit: u32, block: u32) {
+        if !self.counting {
+            return;
+        }
+        if let Some(mark) = self.units[unit as usize].marks.get_mut(block as usize) {
+            mark.in_call = mark.in_call.saturating_sub(1);
+        }
+        self.broken_in_call += 1;
+    }
+
+    /// The call is over and stays: its entries go to the totals.
+    pub fn keep(&mut self, reverted: bool) {
+        if !self.counting {
+            return;
+        }
+        for (unit, block) in self.entered.drain(..) {
+            let mark = &mut self.units[unit as usize].marks[block as usize];
+            let entries = std::mem::take(&mut mark.in_call);
+            mark.done += entries;
+            if reverted {
+                mark.reverted += entries;
+            }
+        }
+        self.broken += std::mem::take(&mut self.broken_in_call);
+        self.waiting += 1;
+    }
+
+    /// The call is given back to hevm, which reports its coverage itself, or
+    /// it runs again.
     pub fn undo(&mut self) {
+        for (unit, block) in self.entered.drain(..) {
+            self.units[unit as usize].marks[block as usize].in_call = 0;
+        }
+        self.broken_in_call = 0;
         for (unit, block, depth) in self.blocks.drain(..) {
-            self.units[unit as usize].depths[block as usize] &= !(1 << depth);
+            self.units[unit as usize].marks[block as usize].depths &= !(1 << depth);
         }
         for (unit, from, to) in self.edges.drain(..) {
             let hash = ((from << 1) ^ to) & 0xffff;
@@ -163,23 +231,104 @@ impl Seen {
         }
     }
 
-    /// Nothing was covered yet. The codes keep their numbers.
+    /// Nothing was covered yet. The codes keep their numbers, and their counts.
     pub fn forget(&mut self) {
         for unit in &mut self.units {
-            unit.depths.fill(0);
+            unit.marks.iter_mut().for_each(|mark| mark.depths = 0);
             unit.edges.fill(0);
         }
     }
 
-    /// After a call: forget everything once there are too many codes. Echidna
-    /// then hears about old blocks again, which changes nothing.
-    pub fn trim(&mut self) -> bool {
-        let full = self.units.len() > 3000;
-        if full {
-            *self = Self::default();
+    /// The counts since the last time, by instruction, only between calls:
+    /// broken frames, number of units, then for each unit its number and the
+    /// number of blocks, and for each block the entries, those in reverted
+    /// calls, the number of instructions and their pcs.
+    pub fn take_counts(&mut self, out: &mut Vec<u64>) {
+        out.push(std::mem::take(&mut self.broken));
+        self.waiting = 0;
+        let counted: Vec<usize> = (0..self.units.len())
+            // A code that Echidna has not been sent keeps its counts until it has.
+            .filter(|at| self.units[*at].sent && self.units[*at].marks.iter().any(|mark| mark.done != 0))
+            .collect();
+        out.push(counted.len() as u64);
+        for number in counted {
+            let Unit { code, marks, .. } = &mut self.units[number];
+            out.push(number as u64);
+            out.push(marks.iter().filter(|mark| mark.done != 0).count() as u64);
+            for (mark, block) in marks.iter_mut().zip(&code.blocks).filter(|(mark, _)| mark.done != 0) {
+                out.push(std::mem::take(&mut mark.done));
+                out.push(std::mem::take(&mut mark.reverted));
+                out.push(code.pcs(*block).count() as u64);
+                out.extend(code.pcs(*block).map(u64::from));
+            }
         }
-        full
+    }
+
+    /// After a call, what Echidna has to do. 1: forget the numbers of the
+    /// codes, they start again with the next call. 2: take the counts, before that.
+    pub fn after_call(&mut self) -> u64 {
+        self.full = self.units.len() > 3000;
+        let take = self.counting && (self.full || self.waiting >= TAKE_EVERY);
+        self.full as u64 | (take as u64) << 1
+    }
+
+    /// Before a call: forget everything once there were too many codes. Echidna
+    /// then hears about old blocks again, which changes nothing.
+    pub fn before_call(&mut self) {
+        if self.full {
+            *self = Self { counting: self.counting, ..Self::default() };
+        }
     }
 }
 
 pub const START: u32 = NONE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_of_kept_calls_only() {
+        // PUSH1 0, PUSH1 0, REVERT and then a block that is never entered
+        let code = [op::PUSH1, 0, op::PUSH1, 0, op::REVERT, op::JUMPDEST, op::STOP];
+        let mut seen = Seen { counting: true, ..Seen::default() };
+        let unit = seen.unit(&Codes::default(), false, B256::ZERO, &code);
+        seen.units[unit as usize].sent = true;
+        let enter = |seen: &mut Seen| seen.enter(unit, 0, START, 0);
+
+        enter(&mut seen);
+        enter(&mut seen);
+        seen.keep(false);
+        enter(&mut seen);
+        seen.keep(true);
+        let block = enter(&mut seen);
+        seen.uncount(unit, block);
+        seen.undo();
+        let block = enter(&mut seen);
+        seen.uncount(unit, block);
+        seen.keep(false);
+
+        let mut out = Vec::new();
+        seen.take_counts(&mut out);
+        // one broken frame, one unit: number 0, one block: 3 entries, 1 reverted, 3 instructions
+        assert_eq!(out, [1, 1, 0, 1, 3, 1, 3, 0, 2, 4]);
+        out.clear();
+        seen.take_counts(&mut out);
+        assert_eq!(out, [0, 0]);
+    }
+
+    #[test]
+    fn counts_wait_for_the_code() {
+        let mut seen = Seen { counting: true, ..Seen::default() };
+        let unit = seen.unit(&Codes::default(), false, B256::ZERO, &[op::STOP]);
+        seen.enter(unit, 0, START, 0);
+        seen.keep(false);
+        let mut out = Vec::new();
+        seen.take_counts(&mut out);
+        assert_eq!(out, [0, 0]);
+        seen.units[unit as usize].sent = true;
+        out.clear();
+        seen.take_counts(&mut out);
+        assert_eq!(out, [0, 1, 0, 1, 1, 0, 1, 0]);
+    }
+}

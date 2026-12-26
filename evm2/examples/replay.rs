@@ -1,4 +1,5 @@
 //! replay STATE.json INFO.txt SEQUENCES-DIR EXPECTED.txt: kept sequences on evm2, one thread.
+//! With COUNTS in the environment it also counts how often each instruction runs.
 use alloy_primitives::{Address, Bytes, U256, hex, map::HashSet};
 use echidna_evm2::*;
 use evm2::{bytecode::Bytecode, evm::AccountInfo};
@@ -38,6 +39,12 @@ fn main() {
     let (mut machine, base) = { let base = Arc::new(base); (Machine::new(base.clone()), base) };
     let mut learned = Learned::default();
     let mut blocks = 0;
+    let counting = std::env::var("COUNTS").is_ok();
+    if counting {
+        machine.count();
+    }
+    // words, broken frames
+    let mut counts = (0, 0);
 
     let mut paths = Vec::new();
     files(args[3].as_ref(), &mut paths);
@@ -69,6 +76,10 @@ fn main() {
                     result = machine.call(block, tx.clone());
                 }
                 blocks += machine.new_blocks();
+                if counting && calls % 4096 == 0 {
+                    let taken = machine.take_counts();
+                    counts = (counts.0 + taken.len(), counts.1 + taken[0]);
+                }
                 match result {
                     Err(why) => *lost.entry(why.to_string()).or_default() += 1,
                     Ok(done) => {
@@ -100,4 +111,8 @@ fn main() {
     println!("missing {:?}", expected.difference(&situations).take(8).collect::<Vec<_>>());
     println!("accounts not in the state {:?}", learned.accounts.keys().collect::<Vec<_>>());
     println!("blocks {}", blocks);
+    if counting {
+        let taken = machine.take_counts();
+        println!("counts: {} words, {} broken frames", counts.0 + taken.len(), counts.1 + taken[0]);
+    }
 }

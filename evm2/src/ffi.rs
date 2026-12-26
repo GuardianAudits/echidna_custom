@@ -141,15 +141,42 @@ pub unsafe extern "C" fn evm2_machine_call(
     let input = unsafe { reader(input, len) };
     let out = catch_unwind(AssertUnwindSafe(|| call(machine, input))).unwrap_or_else(|_| {
         // Nothing of a machine that broke off in the middle can be trusted.
+        let counting = machine.counting;
         *machine = Machine::new(machine.base.clone());
+        if counting {
+            machine.count();
+        }
         let mut out = Writer::default();
         out.u64(4);
         out
     });
     busy.store(false, Ordering::Release);
-    let out = out.0.into_boxed_slice();
+    unsafe { give(out.0, out_len) }
+}
+
+/// Hands a list to the caller, who gives it back to `evm2_free`.
+unsafe fn give(out: Vec<u64>, out_len: *mut usize) -> *mut u64 {
+    let out = out.into_boxed_slice();
     unsafe { *out_len = out.len() };
     Box::into_raw(out).cast()
+}
+
+/// From now on the machine counts how often each instruction runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_count(machine: *mut Machine) {
+    unsafe { &mut *machine }.count();
+}
+
+/// The counts since the last time, see `Seen::take_counts`. The answer belongs to the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_counts(machine: *mut Machine, out_len: *mut usize) -> *mut u64 {
+    let busy = unsafe { &(*machine).busy }.clone();
+    assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine");
+    let machine = unsafe { &mut *machine };
+    // This also runs at the end of a campaign and must not take the reports down.
+    let out = catch_unwind(AssertUnwindSafe(|| machine.take_counts())).unwrap_or_else(|_| vec![0, 0]);
+    busy.store(false, Ordering::Release);
+    unsafe { give(out, out_len) }
 }
 
 #[unsafe(no_mangle)]
@@ -259,7 +286,7 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
     }
     out.u64(done.last.0 as u64);
     out.u64(done.last.1 as u64);
-    // 1: the numbers of the codes start again with the next call
-    out.u64(seen.trim() as u64);
+    // 1: the numbers of the codes start again with the next call, 2: take the counts first
+    out.u64(seen.after_call());
     out
 }

@@ -199,6 +199,7 @@ impl Watcher {
             && !matches!(stop, Stop | Return | SelfDestruct | Revert | InvalidFEOpcode | OpcodeNotFound | InvalidJump)
         {
             self.seen.retract(frame.unit, frame.block, depth);
+            self.seen.uncount(frame.unit, frame.block);
         }
     }
 
@@ -528,6 +529,8 @@ pub struct Done {
 pub struct Machine {
     evm: Evm<'static, T>,
     base: Arc<Base>,
+    /// Whether it counts how often each block is entered.
+    counting: bool,
     /// Here between calls, inside `evm` during a call.
     watcher: Option<Box<Watcher>>,
     /// The changes of the last successful call.
@@ -566,6 +569,7 @@ impl Machine {
         Self {
             evm,
             base,
+            counting: false,
             watcher: Some(Box::new(watcher)),
             changes: Vec::new(),
             missing,
@@ -584,9 +588,23 @@ impl Machine {
         &mut self.watcher.as_mut().expect("between calls").seen
     }
 
+    /// From now on count how often each block is entered.
+    pub fn count(&mut self) {
+        self.counting = true;
+        self.seen().counting = true;
+    }
+
+    /// The counts since the last time, see `Seen::take_counts`.
+    pub fn take_counts(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.seen().take_counts(&mut out);
+        out
+    }
+
     /// Runs one call. On success its changes stay, otherwise nothing changes.
     pub fn call(&mut self, block: Block, tx: Tx) -> Result<Done, Unsupported> {
         self.changes.clear();
+        self.seen().before_call();
         let result = self.run(block, tx);
         match &result {
             Ok(done) if done.stop.is_success() => {
@@ -595,6 +613,9 @@ impl Machine {
             }
             Ok(_) => {}
             Err(_) => self.seen().undo(),
+        }
+        if let Ok(done) = &result {
+            self.seen().keep(done.stop == InstrStop::Revert);
         }
         self.evm.state_mut().clear_transaction_state();
         result
@@ -671,6 +692,9 @@ impl Machine {
     pub fn new_blocks(&mut self) -> usize {
         let seen = self.seen();
         seen.edges.clear();
+        for (unit, ..) in &seen.blocks {
+            seen.units[*unit as usize].sent = true;
+        }
         seen.blocks.drain(..).count()
     }
 }
