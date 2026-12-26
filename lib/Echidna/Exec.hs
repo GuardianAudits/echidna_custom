@@ -458,6 +458,9 @@ addCoverage env slot cache ctx@(grew, lastLoc) !vm = do
             | ptrEq prevEntry entry && isJumpOp (indexPrimArray entry.code prevPc) ->
                 recordEdge env.coverageEdgePoints bm prevPc pc
           _ -> pure False
+        -- Forced at every step: left alone, each instruction keeps a thunk
+        -- alive until the call ends, and a long setUp fills the memory.
+        let !grewSoFar = grew || grewEdge
         depths <- readPrimArray entry.bits (2 * pc)
         if depth < 64 && not (depths `testBit` depth)
           then do
@@ -468,8 +471,9 @@ addCoverage env slot cache ctx@(grew, lastLoc) !vm = do
             _ <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit (fromEnum Stop))
             -- A pc counts as a new unique instruction exactly once.
             when (old == 0) $ void $ fetchAddInt env.coveragePoints 1
-            pure (grew || grewEdge || not (old `testBit` depth), Just (entry, pc))
-          else pure (grew || grewEdge, Just (entry, pc))
+            let !grewNow = grewSoFar || not (old `testBit` depth)
+            pure (grewNow, Just (entry, pc))
+          else pure (grewSoFar, Just (entry, pc))
 
   pure (cache', ctx')
 
