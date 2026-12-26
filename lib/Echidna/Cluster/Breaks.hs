@@ -111,7 +111,7 @@ collectBreak collector vm0 callLogs txs tx vm =
         before <- foldM (\v t -> snd <$> execTx v t) vm0 (init txs)
         (_, after) <- execTx before tx
         failedAssertion collector after.logs tx after >>= \case
-          Just (handler, failure) -> recordBreak collector failure handler txs
+          Just (handler', failure') -> recordBreak collector failure' handler' txs
           Nothing -> liftIO $ noteUnconfirmed evm2 $ "break in " <> T.unpack handler
       _ -> recordBreak collector failure handler txs)
 

@@ -25,12 +25,11 @@ import Data.ByteString qualified as BS
 import Data.DoubleWord (Word128(..), Word160(..), Word256(..))
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (foldl')
+import Data.Foldable (foldl')
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
-import Data.Primitive.PrimArray (readPrimArray)
 import Data.Primitive.PrimVar (fetchAddInt)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8Lenient)
@@ -38,7 +37,6 @@ import Data.Vector qualified as V
 import Data.Word (Word64)
 import Foreign (Ptr, alloca, castPtr, nullPtr, peek, plusPtr, withArrayLen)
 import Foreign.C.Types (CSize)
-import Prelude hiding (foldl')
 import System.IO (hPutStrLn, stderr)
 import Optics.Core
 
@@ -191,6 +189,7 @@ sync :: Evm2 -> Shared -> Worker -> Contracts -> IO ()
 sync evm2 shared worker !contracts = do
   held <- readIORef worker.holds
   unless (same held contracts) $ do
+    hold worker Map.empty -- in case this is interrupted
     if same contracts shared.start then c_machineReset worker.machine nullPtr 0 else do
       note evm2 "evm2: state sent to the machine" []
       learned <- readIORef shared.learned
@@ -220,13 +219,13 @@ callEvm2 env evm2 slot entryOf tx vm0
       worker <- workerFor shared ref
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts
-      set <- execStateT (setupTx tx) vm
+      ready <- execStateT (setupTx tx) vm
       -- until the answer is in, nothing is known about the machine's state
       hold worker Map.empty
-      let run = withWords (input set) $ \p n -> alloca $ \len -> do
+      let run = withWords (input ready) $ \p n -> alloca $ \len -> do
             out <- c_machineCall worker.machine p n len
             size <- peek len
-            answer <- evalStateT (getAnswer env shared worker entryOf vm set) out
+            answer <- evalStateT (getAnswer env shared worker entryOf vm ready) out
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
@@ -238,11 +237,11 @@ callEvm2 env evm2 slot entryOf tx vm0
     supported = tx.gasprice == 0 && not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
       && Map.member (LitAddr tx.dst) vm0.env.contracts
       && case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False }
-    input set = num (forceWord set.block.number) . num (forceWord set.block.timestamp)
-      . address (forceAddr set.block.coinbase) . num set.block.baseFee . num set.block.prevRandao
-      . num (fromIntegral set.block.gaslimit)
-      . address tx.src . address tx.dst . num tx.value . (set.state.gas :) . num tx.gasprice
-      . bytes (forceBuf set.state.calldata)
+    input ready = num (forceWord ready.block.number) . num (forceWord ready.block.timestamp)
+      . address (forceAddr ready.block.coinbase) . num ready.block.baseFee . num ready.block.prevRandao
+      . num (fromIntegral ready.block.gaslimit)
+      . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
+      . bytes (forceBuf ready.state.calldata)
 
 data NoAnswer
   = Missing (IO ()) -- ^ Do this and run the call again
@@ -251,7 +250,7 @@ data NoAnswer
 getAnswer
   :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
   -> Reader (Either NoAnswer (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-getAnswer env shared worker entryOf vm set = word64 >>= \case
+getAnswer env shared worker entryOf vm ready = word64 >>= \case
   0 -> do
     reverted <- (== 1) <$> word64
     gasLeft <- word64
@@ -266,20 +265,20 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
     changes <- times $ getChange learned
     let !contracts = foldl' (\m (a, c) -> Map.insert (LitAddr a) c m) vm.env.contracts changes
         result = if reverted then VMFailure (Revert output) else VMSuccess output
-        end = set & #result ?~ result
-                  & #logs .~ reverse logs ++ set.logs
-                  & #burned .~ set.burned + (set.state.gas - gasLeft)
-                  & #env .~ vm.env
-                  & #env % #contracts .~ contracts
+        end = ready & #result ?~ result
+                    & #logs .~ reverse logs ++ ready.logs
+                    & #burned .~ ready.burned + (ready.state.gas - gasLeft)
+                    & #env .~ vm.env
+                    & #env % #contracts .~ contracts
         after
           | reverted = vm
-              & #block .~ set.block
+              & #block .~ ready.block
               & #result ?~ result
               & #logs .~ end.logs
               & #burned .~ end.burned
-              & #state % #calldata .~ set.state.calldata
-              & #state % #callvalue .~ set.state.callvalue
-              & #state % #codeContract .~ set.state.codeContract
+              & #state % #calldata .~ ready.state.calldata
+              & #state % #callvalue .~ ready.state.callvalue
+              & #state % #codeContract .~ ready.state.codeContract
           | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- getCoverage env worker entryOf (fromEnum $ getResult result)
@@ -288,8 +287,9 @@ getAnswer env shared worker entryOf vm set = word64 >>= \case
     a <- getAddress
     pure $ Left $ Missing $ do
       c <- fetchAccount env a
-      atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
+      -- the machines first: a state sent to one leaves out what they know
       withWords (address a . account Nothing c) $ c_learnAccount shared.base
+      atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
   2 -> do
     a <- getAddress
     slot <- getNum
@@ -343,10 +343,10 @@ getCoverage env worker entryOf result = do
     or <$> times (int >>= \pc -> lift $ maybe (pure False) (mark depth pc) entry)
   edges <- times $ do
     entry <- entryAt <$> int
-    from <- int
-    to <- int
+    source <- int
+    target <- int
     lift $ case entry >>= (.edges) of
-      Just bitmap -> recordEdge env.coverageEdgePoints bitmap from to
+      Just bitmap -> recordEdge env.coverageEdgePoints bitmap source target
       Nothing -> pure False
   lastEntry <- entryAt <$> int
   lastPc <- int
@@ -438,14 +438,14 @@ noteTotals evm2 = do
   unless (Map.null notes) $ hPutStrLn stderr $ unlines $
     "evm2: totals" : [ "  " <> show n <> " x " <> what | (what, n) <- Map.toList notes ]
 
--- | What differs. Gas is left out: hevm counts it a little differently, which
--- only a contract that reads it can see.
+-- | What differs, evm2 first and hevm second. Gas is left out: hevm counts it
+-- a little differently, which only a contract that reads it can see.
 sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
 sameOutcome (r1, vm1) (r2, vm2) = concat
   [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]
   , [ "events: " <> show (length vm1.logs) <> " / " <> show (length vm2.logs) | vm1.logs /= vm2.logs ]
   , [ "time" | (vm1.block.timestamp, vm1.block.number) /= (vm2.block.timestamp, vm2.block.number) ]
-  , concat $ Map.elems $ Merge.merge one one both vm1.env.contracts vm2.env.contracts
+  , concat $ Map.elems $ Merge.merge (only "evm2") (only "hevm") both vm1.env.contracts vm2.env.contracts
   ]
   where
     brief = \case
@@ -453,12 +453,14 @@ sameOutcome (r1, vm1) (r2, vm2) = concat
       VMFailure (Revert out) -> "revert " <> show out
       VMFailure e -> "error " <> show e
       _ -> "query"
-    one = Merge.mapMaybeMissing $ \a c -> if c.external || trivial c then Nothing else Just ["only one has " <> show a]
-    trivial c = forceWord c.balance == 0 && BS.null (codeOf c) && Map.null (Map.filter (/= 0) $ stored c)
+    only who = Merge.mapMaybeMissing $ \a c -> if c.external || trivial c then Nothing else Just
+      [ "only " <> who <> " has " <> show a <> ": balance " <> show (forceWord c.balance) <> ", "
+        <> show (BS.length (codeOf c)) <> " bytes of code, " <> show (Map.size $ nonZero $ stored c) <> " slots" ]
+    trivial c = forceWord c.balance == 0 && BS.null (codeOf c) && Map.null (nonZero $ stored c)
+    nonZero = Map.filter (/= 0)
     both = Merge.zipWithMaybeMatched $ \a c d ->
-      let known m = Map.filter (/= 0) m
-          (s, t) | c.external = (Map.intersection (stored c) (stored d), Map.intersection (stored d) (stored c))
-                 | otherwise = (known $ stored c, known $ stored d)
+      let (s, t) | c.external = (Map.intersection (stored c) (stored d), Map.intersection (stored d) (stored c))
+                 | otherwise = (nonZero $ stored c, nonZero $ stored d)
           slots = Map.keys $ Map.filter id $ Merge.merge (Merge.mapMissing $ \_ _ -> True) (Merge.mapMissing $ \_ _ -> True) (Merge.zipWithMatched $ \_ -> (/=)) s t
           diffs = [ "balance" | forceWord c.balance /= forceWord d.balance ]
             ++ [ "nonce" | c.nonce /= d.nonce ] ++ [ "code" | codeOf c /= codeOf d ]
