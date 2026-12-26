@@ -151,6 +151,7 @@ configTests = testGroup "Configuration tests" $
       EConfigWithUsage _ bad unset <- parseConfig "basic/default.yaml"
       assertBool ("unused options: " ++ show bad) $ null bad
       let unset' = unset & sans "seed"
+            & sans "engine"
             & sans "logicalCoverage"
             & sans "logicalCoverageTopN"
             & sans "logicalCoverageMaxReasons"

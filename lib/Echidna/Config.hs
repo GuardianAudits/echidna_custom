@@ -147,6 +147,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
         <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
         <*> engine
+        <*> v ..:? "engineCheck" ..!= 1000
         where
         engine = v ..:? "engine" >>= \case
           Nothing                -> pure $ if Evm2.available then FastEvm else Hevm

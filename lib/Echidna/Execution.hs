@@ -6,9 +6,10 @@ module Echidna.Execution where
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
 import Control.Monad (when, unless, forM_, foldM)
+import Control.Exception (evaluate)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
-import Control.Monad.Reader (MonadReader, asks, liftIO, ask)
+import Control.Monad.Reader (MonadReader, asks, liftIO, ask, runReaderT)
 import Control.Monad.State.Strict
   (MonadState(..), StateT(..), gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
@@ -25,6 +26,7 @@ import Data.Set qualified as Set
 import Data.Vector qualified as V
 
 import Data.Text (Text)
+import UnliftIO.Exception (tryAny)
 
 import EVM (cheatCode)
 import EVM.ABI (getAbi, AbiType(AbiAddressType, AbiTupleType), AbiValue(..), abiValueType)
@@ -35,14 +37,16 @@ import Echidna.ABI
 import Echidna.Cluster.Breaks (collectBreak, collectFalsified)
 import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
-import Echidna.Evm2 (noteUnconfirmed)
+import Echidna.Evm2 (noteChecked, noteUnconfirmed, sameOutcome)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
-import Echidna.Minimize.Replay (compactVM)
+import Echidna.Minimize.Replay (compactVM, privateEnv)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
+import Echidna.Types.Engine (Engine(..))
+import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -147,7 +151,24 @@ callseqFrom origin publishState vm txSeq = do
       callLogs <- liftIO $ readIORef logsRef
       forM_ env.breakCollector $ \collector -> collectBreak collector vm0 callLogs (take (ix + 1) txSeq) tx (snd r)
       pure r
-  (results, vm', eventDiffs) <- evalSeq publishState vm0 (maybe execFunc (const watched) env.breakCollector) txSeq
+  -- With evm2, every so many sequences one is run in hevm as well.
+  nth <- (+ 1) <$> gets (.ncallseqs)
+  let checked = case env.evm2 of
+        Just evm2 | conf.engine == FastEvm && conf.engineCheck > 0 && nth `mod` conf.engineCheck == 0 -> Just evm2
+        _ -> Nothing
+  endsRef <- liftIO $ newIORef []
+  let
+    run = maybe execFunc (const watched) env.breakCollector
+    -- keeps how each call ended, for the comparison
+    kept vmi tx = do
+      r <- run vmi tx
+      liftIO $ modifyIORef' endsRef (r :)
+      pure r
+  (results, vm', eventDiffs) <- evalSeq publishState vm0 (if isJust checked then kept else run) txSeq
+  forM_ checked $ \evm2 -> liftIO $ do
+    ends <- reverse <$> readIORef endsRef
+    private <- privateEnv env
+    checkInHevm evm2 private vm0 (zip txSeq ends)
   forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length txSeq)
 
   -- Update sample stats for any tracked functions. Off the hot path when
@@ -272,6 +293,23 @@ callseqFrom origin publishState vm txSeq = do
   addToCorpus n res corpus =
     if null rtxs then corpus else Set.insert (n, rtxs) corpus
     where rtxs = fst <$> res
+
+-- | Run in hevm what evm2 ran, from the same state, and report the first call
+-- that ends differently. The environment is a private one, so nothing of this
+-- run is kept: no coverage, no tests.
+checkInHevm :: Evm2 -> Env -> VM Concrete -> [(Tx, (VMResult Concrete, VM Concrete))] -> IO ()
+checkInHevm evm2 private = go (1 :: Int)
+  where
+  go _ _ [] = noteChecked evm2 Nothing
+  go n vm ((tx, fast) : rest) = do
+    answer <- tryAny $ do
+      slow <- runReaderT (execTx vm tx) private
+      differences <- evaluate $ force $ sameOutcome fast slow
+      pure (differences, snd slow)
+    case answer of
+      Right ([], vm') -> go (n + 1) vm' rest
+      Right (differences, _) -> noteChecked evm2 (Just (n, tx, differences))
+      Left e -> noteChecked evm2 (Just (n, tx, ["hevm stopped: " <> show e]))
 
 -- | Apply a sequence of tx results to the sampling map, updating call
 -- counts, revert summaries, and return-value min/max for each tracked

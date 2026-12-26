@@ -283,6 +283,17 @@ Some Linux distributions do not ship static libraries for certain things that Ha
 
 If you're getting errors building related to linking, try tinkering with `--extra-include-dirs` and `--extra-lib-dirs`.
 
+### Building with the evm2 engine
+
+This fork can run the calls of a campaign in [evm2](https://crates.io/crates/evm2), an EVM written in Rust that is much faster than hevm. hevm still deploys, runs what evm2 refuses, confirms every failure before it is reported and shrinks it. The engine is a Rust library in `evm2/` and is left out unless the cabal flag `evm2` is set:
+
+```sh
+$ (cd evm2 && cargo build --release)
+$ cabal build exe:echidna -f evm2 --extra-lib-dirs=$PWD/evm2/target/release
+```
+
+`echidna --version` of such a build ends with `with evm2`, and `evm2` is its default for the config key `engine`. The other values are `hevm` and `compare`, which runs every call in both and prints what differs. With `engine: evm2`, the key `engineCheck` (default 1000) says every how many sequences a worker runs one in hevm as well; a call that ends differently is printed as `evm2: sequences checked in hevm, DIFFERENT` and counted in the totals at the end. The Nix and Stack builds do not build the library yet, so they give an Echidna with hevm only.
+
 ### Building using Nix (works natively on Apple M1 systems)
 
 [Nix users](https://nixos.org/download/) can install the latest Echidna with:

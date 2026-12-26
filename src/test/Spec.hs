@@ -9,6 +9,7 @@ import Tests.Compile (compilationTests)
 import Tests.Config (configTests)
 import Tests.Coverage (coverageTests)
 import Tests.Encoding (encodingJSONTests)
+import Tests.Engines (engineTests)
 import Tests.Foundry (foundryTests)
 import Tests.HitCounts (hitCountTests)
 import Tests.FoundryTestGen (foundryTestGenTests)
@@ -53,6 +54,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , sampleTests
            , foundryTestGenTests
            , cheatTests
+           , engineTests
            , clusterTests
            , launchTests
            , symbolicTests

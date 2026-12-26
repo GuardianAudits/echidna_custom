@@ -181,9 +181,12 @@ data CampaignConf = CampaignConf
   , logicalCoverageMaxSamples :: Int
     -- ^ Maximum number of samples for future expansions
   , logicalCoverageMaxDepth :: Int
+    -- ^ Maximum depth for nested types in future expansions
   , engine :: Engine
     -- ^ Which EVM runs the calls while fuzzing
-    -- ^ Maximum depth for nested types in future expansions
+  , engineCheck :: Int
+    -- ^ With evm2: every how many sequences a worker runs one in hevm as
+    -- well and compares. 0 for never.
   }
 
 -- | The state of a fuzzing campaign.

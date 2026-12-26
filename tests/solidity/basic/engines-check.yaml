@@ -1,0 +1,8 @@
+testMode: assertion
+engine: evm2
+# every sequence
+engineCheck: 1
+seqLen: 30
+testLimit: 1000
+seed: 7
+shrinkLimit: 1

@@ -12,6 +12,7 @@ module Echidna.Evm2
   , noteRefused
   , noteCompared
   , noteUnconfirmed
+  , noteChecked
   , noteTotals
   ) where
 
@@ -401,7 +402,10 @@ noteCompared evm2 tx missed differences = do
   note evm2 "evm2: calls compared" []
   forM_ missed $ \what -> note evm2 ("evm2: coverage only seen by hevm: " <> name) [what]
   unless (null differences) $ note evm2 ("evm2: DIFFERENT: " <> name) $ take 6 $ map (take 300) differences
-  where name = case tx.call of { SolCall (f, _) -> T.unpack f; _ -> "call" }
+  where name = callName tx
+
+callName :: Tx -> String
+callName tx = case tx.call of { SolCall (f, _) -> T.unpack f; _ -> "call" }
 
 -- | A failure that is not there in hevm: not reported as a finding.
 noteUnconfirmed :: Evm2 -> String -> IO ()
@@ -413,6 +417,19 @@ note evm2 what details = do
     let !n = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what n m, n)
   when (n `elem` takeWhile (<= n) (iterate (* 10) (1 :: Int))) $
     hPutStrLn stderr $ unlines $ (what <> " (" <> show n <> ")") : map ("  " <>) details
+
+-- | A sequence of evm2 was run in hevm as well. With the first call that
+-- ended differently, its place in the sequence and what differs; this is
+-- printed every time.
+noteChecked :: Evm2 -> Maybe (Int, Tx, [String]) -> IO ()
+noteChecked evm2 = \case
+  Nothing -> note evm2 "evm2: sequences checked in hevm, same" []
+  Just (n, tx, differences) -> do
+    let what = "evm2: sequences checked in hevm, DIFFERENT"
+    total <- atomicModifyIORef' evm2.notes $ \m ->
+      let !count = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what count m, count)
+    hPutStrLn stderr $ unlines $ (what <> " (" <> show total <> "): call " <> show n <> ", " <> callName tx)
+      : map ("  " <>) (take 6 $ map (take 300) differences)
 
 -- | All counts, for the end of a campaign.
 noteTotals :: Evm2 -> IO ()

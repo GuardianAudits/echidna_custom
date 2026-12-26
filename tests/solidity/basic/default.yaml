@@ -158,6 +158,13 @@ symExecMaxExplore: 10
 # Select the SMT solver when using symbolic execution. Valid values are: "cvc5", "z3" and "bitwuzla"
 # only relevant if symExec is true
 symExecSMTSolver: bitwuzla
+# EVM that runs the calls of fuzzing: hevm, evm2 (a fast one, hevm runs what it
+# refuses and confirms every failure), or compare (both, differences on stderr).
+# Default: evm2 if Echidna was built with it (cabal flag evm2), otherwise hevm.
+# engine: hevm
+# with engine evm2: every how many sequences a worker runs one in hevm as well
+# and reports a call that ends differently; 0 for never
+engineCheck: 1000
 # share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null
 cluster: null
 # cluster:

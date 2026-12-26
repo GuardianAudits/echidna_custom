@@ -1,0 +1,6 @@
+testMode: assertion
+engine: compare
+seqLen: 20
+testLimit: 3000
+seed: 11
+shrinkLimit: 1
