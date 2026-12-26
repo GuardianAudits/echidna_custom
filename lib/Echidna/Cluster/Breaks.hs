@@ -25,7 +25,7 @@ module Echidna.Cluster.Breaks
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.DeepSeq (force)
-import Control.Monad (when)
+import Control.Monad (foldM, when)
 import Control.Monad.Catch (MonadThrow)
 import Control.Monad.Reader (MonadIO, MonadReader, asks, liftIO, runReaderT)
 import Data.ByteString (ByteString)
@@ -49,6 +49,8 @@ import Echidna.ABI (encodeSig, hashSig, signatureCall)
 import Echidna.Cluster.BreakKey
 import Echidna.Cluster.Minimizer
 import Echidna.Events (decodeRevertMsg)
+import Echidna.Evm2 (noteUnconfirmed)
+import Echidna.Exec (execTx)
 import Echidna.SymExec.Symbolic (forceBuf, forceWord)
 import Echidna.Test (checkETest)
 import Echidna.Types.Cluster
@@ -93,13 +95,25 @@ selectorBytes (FunctionSelector w) = BS.pack [ fromIntegral (w `div` (256 ^ i)) 
 collectBreak
   :: (MonadIO m, MonadReader Env m, MonadThrow m)
   => BreakCollector
+  -> VM Concrete -- ^ Before the sequence
   -> [Expr Log]  -- ^ Logs of the call from before its revert was undone
   -> [Tx]        -- ^ The sequence up to this call
   -> Tx
   -> VM Concrete -- ^ After the call
   -> m ()
-collectBreak collector callLogs txs tx vm =
-  failedAssertion collector callLogs tx vm >>= mapM_ (\(handler, failure) -> recordBreak collector failure handler txs)
+collectBreak collector vm0 callLogs txs tx vm =
+  failedAssertion collector callLogs tx vm >>= mapM_ (\(handler, failure) -> do
+    known <- liftIO $ Map.member (breakKey handler failure.reason failure.outcome) <$> readTVarIO collector.known
+    asks (.evm2) >>= \case
+      -- A break that evm2 found is one only if hevm finds it too. A known
+      -- one was checked when it was new, so it is only counted.
+      Just evm2 | not known -> do
+        before <- foldM (\v t -> snd <$> execTx v t) vm0 (init txs)
+        (_, after) <- execTx before tx
+        failedAssertion collector after.logs tx after >>= \case
+          Just (handler, failure) -> recordBreak collector failure handler txs
+          Nothing -> liftIO $ noteUnconfirmed evm2 $ "break in " <> T.unpack handler
+      _ -> recordBreak collector failure handler txs)
 
 -- | Whether a call failed an assertion: the handler, and what says why.
 failedAssertion

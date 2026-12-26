@@ -54,7 +54,6 @@ import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage (CovEntry(..), recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Evm2
-import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
 
 foreign import ccall safe "evm2_base_new" c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
@@ -411,8 +410,8 @@ noteCompared evm2 tx missed differences = do
   where name = case tx.call of { SolCall (f, _) -> T.unpack f; _ -> "call" }
 
 -- | A failure that is not there in hevm: not reported as a finding.
-noteUnconfirmed :: Evm2 -> EchidnaTest -> IO ()
-noteUnconfirmed evm2 test = note evm2 ("evm2: hevm does not confirm the failure of " <> show test.testType) []
+noteUnconfirmed :: Evm2 -> String -> IO ()
+noteUnconfirmed evm2 what = note evm2 ("evm2: hevm does not confirm the " <> what) []
 
 note :: Evm2 -> String -> [String] -> IO ()
 note evm2 what details = do

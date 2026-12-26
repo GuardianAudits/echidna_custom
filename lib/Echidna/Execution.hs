@@ -145,7 +145,7 @@ callseqFrom origin publishState vm txSeq = do
       let !before = if new && keepsStates then Just $! compactVM vmi else Nothing
       liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, before) : found else found)
       callLogs <- liftIO $ readIORef logsRef
-      forM_ env.breakCollector $ \collector -> collectBreak collector callLogs (take (ix + 1) txSeq) tx (snd r)
+      forM_ env.breakCollector $ \collector -> collectBreak collector vm0 callLogs (take (ix + 1) txSeq) tx (snd r)
       pure r
   (results, vm', eventDiffs) <- evalSeq publishState vm0 (maybe execFunc (const watched) env.breakCollector) txSeq
   forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length txSeq)
@@ -444,7 +444,7 @@ updateOpenTest vm0 fastVm reproducer test = do
       Just evm2 | found && not (null reproducer) && better value -> do
         vm <- foldM (\v tx -> snd <$> execTx v tx) vm0 reproducer
         (value', vm'') <- checkETest test vm
-        unless (value' == value) $ liftIO $ noteUnconfirmed evm2 test
+        unless (value' == value) $ liftIO $ noteUnconfirmed evm2 $ "failure of " <> show test.testType
         pure (vm, value', vm'')
       _ -> pure (fastVm, value, vm')
   better value = case (value, test.value) of
