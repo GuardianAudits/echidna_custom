@@ -548,9 +548,18 @@ impl Machine {
     /// Runs one call. On success its changes stay, otherwise nothing changes.
     pub fn call(&mut self, block: Block, tx: Tx) -> Result<Done, Unsupported> {
         self.changes.clear();
+        let (sender, gas_price) = (tx.sender, tx.gas_price);
         let result = self.run(block, tx);
         match &result {
             Ok(done) if done.stop.is_success() => {
+                if !gas_price.is_zero() {
+                    // hevm pays the sender for the gas that is left. It also pays
+                    // refunds, which are not known here.
+                    let money = gas_price.wrapping_mul(U256::from(done.gas_left));
+                    if let Ok(mut account) = self.evm.state_mut().account(&sender) {
+                        account.add_balance(money);
+                    }
+                }
                 self.changes = changes(self.evm.state_mut());
                 self.evm.state_mut().commit_transaction();
             }

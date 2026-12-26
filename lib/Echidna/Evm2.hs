@@ -229,7 +229,7 @@ callEvm2 env evm2 slot entryOf tx vm0
       let run = withWords (input ready) $ \p n -> alloca $ \len -> do
             out <- c_machineCall worker.machine p n len
             size <- peek len
-            answer <- evalStateT (getAnswer env shared worker entryOf tx vm ready) out
+            answer <- evalStateT (getAnswer env shared worker entryOf vm ready) out
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
@@ -252,9 +252,9 @@ data NoAnswer
   | Refused String
 
 getAnswer
-  :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete -> VM Concrete
+  :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
   -> Reader (Either NoAnswer (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-getAnswer env shared worker entryOf tx vm ready = word64 >>= \case
+getAnswer env shared worker entryOf vm ready = word64 >>= \case
   0 -> do
     reverted <- (== 1) <$> word64
     gasLeft <- word64
@@ -273,10 +273,7 @@ getAnswer env shared worker entryOf tx vm ready = word64 >>= \case
                     & #logs .~ reverse logs ++ ready.logs
                     & #burned .~ ready.burned + (ready.state.gas - gasLeft)
                     & #env .~ vm.env
-                    & #env % #contracts .~ Map.adjust (#balance %~ addGasMoney) (LitAddr tx.src) contracts
-        -- hevm pays the sender for the gas that is left, at the end of a call
-        -- that did not revert. It also pays refunds, which are not known here.
-        addGasMoney balance = Lit $ forceWord balance + tx.gasprice * fromIntegral gasLeft
+                    & #env % #contracts .~ contracts
         after
           | reverted = vm
               & #block .~ ready.block
