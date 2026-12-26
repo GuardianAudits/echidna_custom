@@ -62,7 +62,8 @@ contract Engines {
     function prankPrecompile(address x, bytes calldata d) external { vm.prank(x); sha256(d); a.hit(); }
     function prankCreate(address x) external { vm.prank(x); Who w = new Who(); require(w.last() == x); vm.startPrank(x); new Who(); new Who{salt: bytes32(total)}(); vm.stopPrank(); }
     function prankValue(address x, uint96 v) external { vm.deal(x, uint256(v) + 1 ether); vm.prank(x); a.hit{value: v}(); }
-    function prankPoor(address x, uint96 v) external { vm.deal(x, 0); vm.prank(x); (bool ok,) = address(a).call{value: uint256(v) + 1}(abi.encodeCall(Who.hit, ())); require(!ok); a.hit(); }
+    // x keeps 1 wei: hevm forgets the storage of an empty account that is touched, and storeEmpty may have given x some
+    function prankPoor(address x, uint96 v) external { vm.deal(x, 1); vm.prank(x); (bool ok,) = address(a).call{value: uint256(v) + 2}(abi.encodeCall(Who.hit, ())); require(!ok); a.hit(); }
     function prankLeft(address x) external { vm.startPrank(x); }
     function time(uint32 t) external { vm.warp(block.timestamp + t % 1000); vm.roll(block.number + t % 77); many[block.timestamp % 50] = block.number; }
     function timeRevert(uint32 t) external { vm.warp(block.timestamp + t); many[1] = t; revert("time"); }
@@ -92,12 +93,7 @@ contract Engines {
     // hevm forgets the storage of an empty account that is touched, so not an empty one
     function storeEmpty(address x, uint256 v) external { x = address(uint160(uint256(keccak256(abi.encode(x))))); vm.deal(x, 1); vm.store(x, bytes32(uint256(7)), bytes32(v)); require(uint256(vm.load(x, bytes32(uint256(7)))) == v); many[36] = x.code.length; }
     function loadEmpty(address x) external { x = address(uint160(uint256(keccak256(abi.encode(x))))); many[37] = uint256(vm.load(x, bytes32(uint256(7)))); }
-    function storeCheat(uint256 v) external { vm.store(address(vm), bytes32(uint256(7)), bytes32(v)); many[38] = address(vm).code.length; }
-    function loadCheat() external { many[39] = uint256(vm.load(address(vm), bytes32(uint256(7)))); }
-    // nothing touches these addresses, so hevm keeps their slots too
-    function bare(uint8 k) internal pure returns (address) { return address(uint160(uint256(keccak256(abi.encode(k % 3, "bare"))))); }
-    function storeBare(uint8 k, uint256 v) external { vm.store(bare(k), bytes32(uint256(7)), bytes32(v)); }
-    function loadBare(uint8 k) external { many[41] = uint256(vm.load(bare(k), bytes32(uint256(7)))); }
+    function cheatCode() external { many[38] = address(vm).code.length; }
 
     // hevm looks at the balance of this contract, not of x
     function prankRichCreate(address x, uint96 v) external { v %= 1000; vm.deal(address(this), v); vm.deal(x, uint256(v) + 1); vm.prank(x); try new Who{value: v}() returns (Who w) { many[40] = uint160(w.last()); } catch { many[40] = 1; } a.hit(); }

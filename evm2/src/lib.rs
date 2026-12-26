@@ -89,11 +89,14 @@ impl Database for Db {
     type Error = Unsupported;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Unsupported> {
+        let known = self.patch.0.get(address).or_else(|| self.base.accounts.get(address));
         if *address == CHEATCODE {
-            // Solidity checks that there is code before it calls a cheatcode.
-            return Ok(Some(AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0])))));
+            // Its balance and nonce are those of any account. The code is made
+            // up: Solidity checks that there is some before it calls a cheatcode.
+            let info = known.and_then(|account| account.info.clone()).unwrap_or_default();
+            return Ok(Some(info.with_code(Bytecode::new_legacy(Bytes::from_static(&[0])))));
         }
-        if let Some(account) = self.patch.0.get(address).or_else(|| self.base.accounts.get(address)) {
+        if let Some(account) = known {
             return Ok(account.info.clone());
         }
         if is_precompile(address) || *address == CONSOLE {
