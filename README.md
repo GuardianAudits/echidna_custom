@@ -292,7 +292,7 @@ $ (cd evm2 && cargo build --release)
 $ cabal build exe:echidna -f evm2 --extra-lib-dirs=$PWD/evm2/target/release
 ```
 
-`echidna --version` of such a build ends with `with evm2`, and `evm2` is its default for the config key `engine`. The other values are `hevm` and `compare`, which runs every call in both and prints what differs. With `engine: evm2`, the key `engineCheck` (default 1000) says every how many sequences a worker runs one in hevm as well; a call that ends differently is printed as `evm2: sequences checked in hevm, DIFFERENT` and counted in the totals at the end. The Nix and Stack builds do not build the library yet, so they give an Echidna with hevm only.
+`echidna --version` of such a build ends with `with evm2`, and `evm2` is its default for the config key `engine`. The other values are `hevm` and `compare`, which runs every call in both and prints what differs. With `engine: evm2`, the key `engineCheck` (default 1000) says every how many sequences a worker runs one in hevm as well; a call that ends differently is printed as `evm2: sequences checked in hevm, DIFFERENT` and counted in the totals at the end. The Nix build does all of this by itself. The Stack build does not build the library, so it gives an Echidna with hevm only.
 
 ### Building using Nix (works natively on Apple M1 systems)
 

@@ -77,7 +77,9 @@ jobs:
           for program in echidna echidna-hub; do
             out=$("./redistributable/bin/$program" --version)
             echo "$out"
-            [[ "$out" == *" $VERSION" ]] || { echo "not version $VERSION" >&2; exit 1; }
+            # without its engine Echidna would run everything in hevm
+            wanted=$VERSION; if [ "$program" = echidna ]; then wanted="$VERSION with evm2"; fi
+            [[ "$out" == *" $wanted" ]] || { echo "not version $wanted" >&2; exit 1; }
           done
           tar -czf "distro-echidna-$VERSION-$TUPLE.tar.gz" -C ./redistributable/bin/ echidna echidna-hub
         env:

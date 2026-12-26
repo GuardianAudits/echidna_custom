@@ -14,9 +14,14 @@
       url = "github:hellwolf/solc.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # evm2 needs a newer Rust than this nixpkgs has
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, solc-pkgs, foundry, ... }:
+  outputs = { self, nixpkgs, flake-utils, solc-pkgs, foundry, rust-overlay, ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs {
@@ -24,6 +29,7 @@
           overlays = [
             solc-pkgs.overlay
             foundry.overlay
+            rust-overlay.overlays.default
             (final: prev: {
               # build with GHC 9.8
               haskellPackages = prev.haskell.packages.ghc98;
@@ -118,6 +124,33 @@
           sha256 = "sha256-lh65Gy8a43xbDDFPONOJ2UBUS1xWOW2UUx3wYFTG8Xg=";
         }) {};
 
+        # The evm2 engine, a static library in Rust, for the platform of the
+        # given package set. Rust compiles for another one by itself, only the C
+        # and assembly in it need the compiler of that platform.
+        evm2For = target: let
+          triple = target.stdenv.hostPlatform.rust.rustcTarget;
+          rust = pkgs.rust-bin.stable."1.101.0".minimal.override { targets = [ triple ]; };
+          variable = builtins.replaceStrings [ "-" ] [ "_" ] triple;
+        in (pkgs.makeRustPlatform { cargo = rust; rustc = rust; }).buildRustPackage {
+          pname = "echidna-evm2";
+          version = "0.1.0";
+          src = ./evm2;
+          cargoLock.lockFile = ./evm2/Cargo.lock;
+          nativeBuildInputs = [ pkgs.perl ]; # writes the assembly of keccak
+          "CC_${variable}" = "${target.stdenv.cc}/bin/${target.stdenv.cc.targetPrefix}cc";
+          "AR_${variable}" = "${target.stdenv.cc.bintools.bintools}/bin/${target.stdenv.cc.targetPrefix}ar";
+          buildPhase = ''
+            runHook preBuild
+            cargo rustc --release --offline --lib --crate-type staticlib --target ${triple} -j "$NIX_BUILD_CORES"
+            runHook postBuild
+          '';
+          installPhase = ''
+            install -D -m 644 target/${triple}/release/libechidna_evm2.a -t $out/lib
+          '';
+          doCheck = false;
+          dontStrip = true;
+        };
+
         echidnaWithHevm = hevmFor: pkgs: with pkgs; lib.pipe
           (haskellPackages.callCabal2nix "echidna" ./. { hevm = hevmFor pkgs; mcp-server = mcp-server pkgs; })
           ([
@@ -126,6 +159,8 @@
             haskell.lib.compose.dontCheck
             (haskell.lib.compose.addTestToolDepends [ haskellPackages.hpack slither-analyzer solc ])
             (haskell.lib.compose.disableCabalFlag "static")
+            (haskell.lib.compose.enableCabalFlag "evm2")
+            (haskell.lib.compose.appendConfigureFlag "--extra-lib-dirs=${evm2For pkgs}/lib")
           ]);
 
         echidna = echidnaWithHevm hevm;
@@ -245,6 +280,7 @@
         packages.echidna-profile-direct-mstore-no-diag-rts-n3-a16m = echidnaProfileWithHevmAndRtsOpts hevmDirectMstoreNoDiag "-N3 -A16m" pkgs;
 
         packages.echidna-redistributable = echidnaRedistributable;
+        packages.evm2-library = evm2For pkgsGHC;
 
         devShells = with pkgs; {
           default = haskellPackages.shellFor {
