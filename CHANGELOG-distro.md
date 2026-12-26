@@ -5,7 +5,7 @@ plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
 Without a `cluster` section or a `--cluster-...` option it fuzzes like that
 Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
-## Unreleased
+## 4.5.2.2
 
 ### Fuzz in evm2
 
