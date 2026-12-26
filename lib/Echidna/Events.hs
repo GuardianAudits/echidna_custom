@@ -80,9 +80,10 @@ extractEvents decodeErrors dappInfo vm =
         Just $ humanPanic $ decodePanic d
       _ -> Nothing
 
--- | Extract all non‑indexed event values emitted between two VM states.
-extractEventValues :: DappInfo -> VM Concrete -> VM Concrete -> Map AbiType (Set AbiValue)
-extractEventValues dappInfo vm vm' =
+-- | Extract the non-indexed event values emitted between two VM states, of the
+-- types that are asked for.
+extractEventValues :: DappInfo -> (AbiType -> Bool) -> VM Concrete -> VM Concrete -> Map AbiType (Set AbiValue)
+extractEventValues dappInfo useful vm vm' =
   let
     oldLen = length vm.logs
     newLogs = vm'.logs
@@ -94,14 +95,12 @@ extractEventValues dappInfo vm vm' =
     goLog = \case
       LogEntry _addr (ConcreteBuf bs) (sigHash : _) ->
         case Map.lookup (forceWord sigHash) dappInfo.eventMap of
-          Just (Event _ _ params) ->
-            let
-              types = [ t | (_, t, NotIndexed) <- params ]
-            in
+          Just (Event _ _ params)
+            | types <- [ t | (_, t, NotIndexed) <- params ], any useful types ->
               case runGetOrFail (getAbiSeq (length types) types) (fromStrict bs) of
-                Right (_, _, vals) -> zip types (V.toList vals)
+                Right (_, _, vals) -> filter (useful . fst) $ zip types (V.toList vals)
                 _ -> []
-          Nothing -> []
+          _ -> []
       _ -> []
 
     pairs = concatMap goLog delta

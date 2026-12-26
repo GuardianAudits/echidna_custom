@@ -112,7 +112,13 @@ data GenDict = GenDict
   { pSynthA    :: Float
     -- ^ Fraction of time to use dictionary vs. synthesize
   , constants  :: !(Map AbiType (Set AbiValue))
-    -- ^ Constants to use, sorted by type
+    -- ^ Constants to use, sorted by type: those of the source and learned ones
+  , sourceConstants :: !(Map AbiType (Set AbiValue))
+    -- ^ The ones that are never forgotten
+  , recent     :: !(Map AbiType (Set AbiValue))
+    -- ^ Learned since the type was last cleared out, see 'learnValues'
+  , inputTypes :: !(Set AbiType)
+    -- ^ Types a value can be needed for; others are not learned
   , wholeCalls :: !(Map SolSignature (Set SolCall))
     -- ^ Whole calls to use, sorted by type
   , defSeed    :: Int
@@ -144,18 +150,78 @@ mkGenDict
   -> Set SolCall  -- ^ A list of complete 'SolCall's to mutate
   -> Int          -- ^ A default seed
   -> (Text -> Maybe AbiType) -- ^ A return value typing rule
-  -> [SolSignature]
+  -> [SolSignature] -- ^ Functions that can be called back
+  -> [SolSignature] -- ^ Functions that are fuzzed
   -> GenDict
-mkGenDict mutationChance abiValues solCalls seed typingRule =
-  GenDict mutationChance
-          (hashMapBy abiValueType abiValues)
-          (hashMapBy (fmap $ fmap abiValueType) solCalls)
-          seed
-          typingRule
-          (mkDictValues abiValues)
+mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = GenDict
+  { pSynthA = mutationChance
+  , constants = known
+  , sourceConstants = known
+  , recent = Map.empty
+  , inputTypes = neededTypes callbacks fuzzed
+  , wholeCalls = hashMapBy (fmap $ fmap abiValueType) solCalls
+  , defSeed = seed
+  , rTypes = typingRule
+  , dictValues = mkDictValues abiValues
+  , callbackSigs = callbacks
+  }
+  where known = hashMapBy abiValueType abiValues
 
 emptyDict :: GenDict
-emptyDict = mkGenDict 0 Set.empty Set.empty 0 (const Nothing) []
+emptyDict = mkGenDict 0 Set.empty Set.empty 0 (const Nothing) [] []
+
+-- | The types of all arguments and of their parts. A dynamic byte array can
+-- be the call of a callback, which has arguments too.
+neededTypes :: [SolSignature] -> [SolSignature] -> Set AbiType
+neededTypes callbacks fuzzed
+  | AbiBytesDynamicType `Set.member` direct = direct <> typesOf callbacks
+  | otherwise = direct
+  where
+    direct = typesOf fuzzed
+    typesOf = Set.fromList . concatMap (concatMap parts . snd)
+    parts t = t : case t of
+      AbiArrayDynamicType t' -> parts t'
+      AbiArrayType _ t'      -> parts t'
+      AbiTupleType ts        -> concatMap parts ts
+      _                      -> []
+
+-- | Add values from return data and events, which have to be evaluated already.
+-- A type with more than 'maxRecent' new values forgets the ones before them,
+-- so a long campaign keeps between one and two times that many, the latest.
+learnValues :: Map AbiType (Set AbiValue) -> GenDict -> GenDict
+learnValues found dict
+  | Map.null full = dict
+      { constants = Map.unionWith Set.union dict.constants useful
+      , recent = recent
+      , dictValues = Set.union (numbers found) dict.dictValues
+      }
+  | otherwise = dict
+      { constants = constants
+      , recent = rest
+      , dictValues = numbers constants
+      }
+  where
+    useful = Map.filterWithKey (\t _ -> isUseful dict t) found
+    recent = Map.unionWith Set.union dict.recent useful
+    (full, rest) = Map.partition ((> maxRecent) . Set.size) recent
+    source = Map.intersection dict.sourceConstants full
+    constants = Map.unionWith Set.union source full
+      <> Map.unionWith Set.union dict.constants useful
+    numbers = mkDictValues . Set.unions . Map.elems . Map.filterWithKey (\t _ -> isNumber t)
+
+-- | Whether values of a type are worth learning. Numbers always are: of any
+-- size they serve as delays and as the ether of a call.
+isUseful :: GenDict -> AbiType -> Bool
+isUseful dict t = isNumber t || t `Set.member` dict.inputTypes
+
+isNumber :: AbiType -> Bool
+isNumber = \case
+  AbiUIntType _ -> True
+  AbiIntType _  -> True
+  _             -> False
+
+maxRecent :: Int
+maxRecent = 20000
 
 mkDictValues :: Set AbiValue -> Set W256
 mkDictValues =

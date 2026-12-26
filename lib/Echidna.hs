@@ -5,6 +5,7 @@ import Control.Monad (forM, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef)
+import Data.Foldable (toList)
 import Data.List (find, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
@@ -120,6 +121,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
                      seed
                      (returnTypes contracts)
                      nonViewPureSigs
+                     (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap)
   pure (vm, env, dict)
 
 loadInitialCorpus :: Env -> IO [(FilePath, [Tx])]

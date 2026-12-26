@@ -232,15 +232,8 @@ callseqFrom origin publishState vm txSeq = do
       resultMap = returnValues results workerState.genDict.rTypes
       -- union the return results with the new addresses
       !additions = force $ Map.unionsWith Set.union [resultMap, eventDiffs, diffs]
-      !constants' = force $ MapStrict.unionWith Set.union workerState.genDict.constants additions
-      !dictValues' = force $ Set.union
-        (mkDictValues $ Set.unions $ Map.elems additions)
-        workerState.genDict.dictValues
       -- append to the constants dictionary
-      updatedDict = workerState.genDict
-        { constants = constants'
-        , dictValues = dictValues'
-        }
+      !updatedDict = learnValues additions workerState.genDict
 
     -- Update the worker state
     in workerState
@@ -390,12 +383,13 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
       (tx:remainingTxs) -> do
         (result, vm') <- execFunc vm tx
         env <- ask
+        useful <- gets (isUseful . (.genDict))
         let
           -- Values from the events of a reverted call stay out of the dictionary.
           !txEventDiffs = case vm'.result of
             Just (VMFailure _) -> Map.empty
-            _ -> force $ extractEventValues env.dapp (vm { logs = [] }) vm'
-          !eventDiffs' = force $ Map.unionWith Set.union txEventDiffs eventDiffs
+            _ -> force $ extractEventValues env.dapp useful (vm { logs = [] }) vm'
+          !eventDiffs' = MapStrict.unionWith Set.union txEventDiffs eventDiffs
         modify' $ \workerState -> workerState { totalGas = workerState.totalGas + fromIntegral (vm'.burned - vm.burned) }
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
         -- the intermediate VMs are needed, they can be put next to the result
