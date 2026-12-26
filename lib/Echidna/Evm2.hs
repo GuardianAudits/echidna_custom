@@ -16,7 +16,7 @@ module Echidna.Evm2
   , noteTotals
   ) where
 
-import Control.Concurrent.MVar (modifyMVar, newMVar)
+import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar)
 import Control.Monad (forM_, replicateM, unless, void, when)
 import Control.Monad.State.Strict (StateT(..), evalStateT, execStateT, lift)
 import Data.Bits (bit, testBit)
@@ -155,17 +155,20 @@ newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef 
 
 -- | The first call decides which state is the starting state.
 sharedFor :: Env -> Evm2 -> VM Concrete -> IO Shared
-sharedFor env evm2 vm = modifyMVar evm2.shared $ \case
-  Just shared -> pure (Just shared, shared)
-  Nothing -> do
-    let !contracts = vm.env.contracts
-        live = if null (rpcUrls env) then 0 else 1
-        input = (fromIntegral vm.env.chainId :) . (live :) . (fromIntegral (Map.size contracts) :)
-          . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . account Nothing c) end contracts
-    base <- withWords input c_baseNew
-    learned <- newIORef Map.empty
-    let shared = Shared { base, start = contracts, learned }
-    pure (Just shared, shared)
+sharedFor env evm2 vm = readMVar evm2.shared >>= \case
+  -- every call comes here, and reading does not make the workers wait for each other
+  Just shared -> pure shared
+  Nothing -> modifyMVar evm2.shared $ \case
+    Just shared -> pure (Just shared, shared)
+    Nothing -> do
+      let !contracts = vm.env.contracts
+          live = if null (rpcUrls env) then 0 else 1
+          input = (fromIntegral vm.env.chainId :) . (live :) . (fromIntegral (Map.size contracts) :)
+            . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . account Nothing c) end contracts
+      base <- withWords input c_baseNew
+      learned <- newIORef Map.empty
+      let shared = Shared { base, start = contracts, learned }
+      pure (Just shared, shared)
 
 workerFor :: Shared -> IORef (Maybe Worker) -> IO Worker
 workerFor shared ref = readIORef ref >>= \case
