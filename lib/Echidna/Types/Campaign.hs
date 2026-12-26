@@ -14,6 +14,7 @@ import EVM.ABI (AbiValue(..))
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
+import Echidna.Types.Engine (Engine)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
 
@@ -180,6 +181,8 @@ data CampaignConf = CampaignConf
   , logicalCoverageMaxSamples :: Int
     -- ^ Maximum number of samples for future expansions
   , logicalCoverageMaxDepth :: Int
+  , engine :: Engine
+    -- ^ Which EVM runs the calls while fuzzing
     -- ^ Maximum depth for nested types in future expansions
   }
 

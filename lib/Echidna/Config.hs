@@ -17,6 +17,7 @@ import EVM.Types (Addr, VM(..), W256)
 
 import Echidna.Mutator.Corpus (defaultMutationConsts)
 import Echidna.Test
+import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
@@ -144,7 +145,14 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "logicalCoverageMaxReasons" ..!= defaultLogicalCoverageMaxReasons
         <*> v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
         <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
+        <*> engine
         where
+        engine = v ..:? "engine" >>= \case
+          Nothing                -> pure Hevm
+          Just ("hevm" :: String) -> pure Hevm
+          Just "evm2"            -> pure FastEvm
+          Just "compare"         -> pure CompareEngines
+          Just s                 -> fail $ "Unrecognized engine: " <> s
         smtSolver = v ..:? "symExecSMTSolver" >>= \case
           Just ("z3" :: String)  -> pure Z3
           Just "cvc5"            -> pure CVC5

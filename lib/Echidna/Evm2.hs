@@ -1,0 +1,420 @@
+{-# LANGUAGE GADTs #-}
+
+-- | Runs calls in evm2, a fast EVM written in Rust (see @evm2/@), in place of
+-- hevm. The 'VM' stays the truth: a call starts from its contracts, and what
+-- the call changed is written back into them. Whatever evm2 cannot do exactly
+-- as hevm does it, it refuses, and the caller runs that call in hevm.
+module Echidna.Evm2
+  ( Evm2
+  , newEvm2
+  , callEvm2
+  , sameOutcome
+  , noteRefused
+  , noteCompared
+  ) where
+
+import Control.Concurrent.MVar (modifyMVar, newMVar)
+import Control.Monad (forM_, replicateM, unless, void, when)
+import Control.Monad.State.Strict (StateT(..), evalStateT, execStateT, lift)
+import Data.Bits (bit, testBit)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.DoubleWord (Word128(..), Word160(..), Word256(..))
+import Data.IntMap.Strict qualified as IntMap
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (foldl')
+import Data.Map.Merge.Strict qualified as Merge
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
+import Data.Primitive.PrimArray (readPrimArray)
+import Data.Primitive.PrimVar (fetchAddInt)
+import Data.Text qualified as T
+import Data.Vector qualified as V
+import Data.Word (Word64)
+import Foreign (Ptr, alloca, castPtr, nullPtr, peek, plusPtr, withArrayLen)
+import Foreign.C.Types (CSize(..))
+import Prelude hiding (foldl')
+import System.IO (hPutStrLn, stderr)
+import Optics.Core
+
+import EVM (initialContract)
+import EVM.Fetch qualified
+import EVM.Types hiding (Env)
+
+import Echidna.Events (emptyEvents)
+import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
+import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
+import Echidna.Transaction (hasSelfdestructed, setupTx)
+import Echidna.Types (emptyAccount)
+import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Coverage (CovEntry(..), recordEdge)
+import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
+import Echidna.Types.Evm2
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
+
+foreign import ccall safe "evm2_base_new" c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
+foreign import ccall safe "evm2_learn_slot" c_learnSlot :: Ptr Base -> Ptr Word64 -> IO ()
+foreign import ccall safe "evm2_learn_account" c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO ()
+foreign import ccall safe "evm2_machine_new" c_machineNew :: Ptr Base -> IO (Ptr Machine)
+foreign import ccall safe "evm2_machine_reset" c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO ()
+foreign import ccall safe "evm2_machine_call" c_machineCall :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
+
+type Contracts = Map (Expr EAddr) Contract
+
+-- * Writing: numbers are four 64-bit words, lowest first; bytes are a length
+-- and then words.
+
+type Words = [Word64] -> [Word64]
+
+num :: W256 -> Words
+num (W256 (Word256 (Word128 a b) (Word128 c d))) = ([d, c, b, a] ++)
+
+address :: Addr -> Words
+address (Addr (Word160 a (Word128 b c))) = ([c, b, fromIntegral a, 0] ++)
+
+bytes :: ByteString -> Words
+bytes bs = (fromIntegral (BS.length bs) :) . go bs
+  where
+    go rest | BS.null rest = id
+            | otherwise = (BS.foldr' (\b w -> w * 256 + fromIntegral b) 0 (BS.take 8 rest) :) . go (BS.drop 8 rest)
+
+-- | An account, whole or as its difference to the one the engine has.
+-- flags: 1 exists, 2 code follows, 4 live contract, 8 slots replace all others
+account :: Maybe Contract -> Contract -> Words
+account old new =
+  ((1 + (if newCode then 2 else 0) + (if new.external then 4 else if whole then 8 else 0)) :)
+  . num (forceWord new.balance) . (maybe 0 fromIntegral new.nonce :)
+  . (if newCode then bytes (codeOf new) else id)
+  . (fromIntegral (Map.size slots) :)
+  . \end -> Map.foldrWithKey (\k v -> num k . num v) end slots
+  where
+    newCode = maybe True (\o -> not (ptrEq o.code new.code) && codeOf o /= codeOf new) old
+    (whole, slots) = case old of
+      Nothing -> (True, stored new)
+      Just o | ptrEq o.storage new.storage -> (False, Map.empty)
+             | Map.isSubmapOfBy (\_ _ -> True) before now ->
+                 (False, Map.differenceWith (\n b -> if n == b then Nothing else Just n) now before)
+             | otherwise -> (True, now)
+        where before = stored o
+              now = stored new
+
+stored :: Contract -> Map W256 W256
+stored c = case c.storage of
+  ConcreteStore m -> m
+  _ -> error "evm2: storage is not concrete"
+
+codeOf :: Contract -> ByteString
+codeOf c = case c.code of
+  RuntimeCode (ConcreteRuntimeCode bs) -> bs
+  InitCode bs _ -> bs
+  _ -> error "evm2: code is not concrete"
+
+withWords :: Words -> (Ptr Word64 -> CSize -> IO a) -> IO a
+withWords ws act = withArrayLen (ws []) $ \n p -> act p (fromIntegral n)
+
+-- * Reading
+
+type Reader = StateT (Ptr Word64) IO
+
+word64 :: Reader Word64
+word64 = StateT $ \p -> do
+  !w <- peek p
+  pure (w, p `plusPtr` 8)
+
+int :: Reader Int
+int = fromIntegral <$> word64
+
+getNum :: Reader W256
+getNum = do
+  d <- word64; c <- word64; b <- word64; a <- word64
+  pure $! W256 (Word256 (Word128 a b) (Word128 c d))
+
+getAddress :: Reader Addr
+getAddress = do
+  c <- word64; b <- word64; a <- word64; _ <- word64
+  pure $! Addr (Word160 (fromIntegral a) (Word128 b c))
+
+getBytes :: Reader ByteString
+getBytes = do
+  len <- int
+  StateT $ \p -> do
+    bs <- BS.packCStringLen (castPtr p, len)
+    pure (bs, p `plusPtr` (8 * ((len + 7) `div` 8)))
+
+times :: Reader a -> Reader [a]
+times one = int >>= (`replicateM` one)
+
+-- * State
+
+-- | One worker each may use the engine; deployment and replays stay in hevm.
+newEvm2 :: Int -> IO Evm2
+newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing) <*> newIORef Map.empty
+
+-- | The first call decides which state is the starting state.
+sharedFor :: Evm2 -> VM Concrete -> IO Shared
+sharedFor evm2 vm = modifyMVar evm2.shared $ \case
+  Just shared -> pure (Just shared, shared)
+  Nothing -> do
+    let !contracts = vm.env.contracts
+        input = (fromIntegral vm.env.chainId :) . (fromIntegral (Map.size contracts) :)
+          . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . account Nothing c) end contracts
+    base <- withWords input c_baseNew
+    learned <- newIORef Map.empty
+    let shared = Shared { base, start = contracts, learned }
+    pure (Just shared, shared)
+
+workerFor :: Shared -> IORef (Maybe Worker) -> IO Worker
+workerFor shared ref = readIORef ref >>= \case
+  Just worker -> pure worker
+  Nothing -> do
+    machine <- c_machineNew shared.base
+    holds <- newIORef shared.start
+    units <- newIORef IntMap.empty
+    let worker = Worker { machine, holds, units }
+    writeIORef ref (Just worker)
+    pure worker
+
+-- | Bring the machine to these contracts. Usually it has them already, from
+-- the call before, or they are those of the starting state.
+sync :: Shared -> Worker -> Contracts -> IO ()
+sync shared worker !contracts = do
+  held <- readIORef worker.holds
+  unless (ptrEq held contracts) $ do
+    if ptrEq contracts shared.start then c_machineReset worker.machine nullPtr 0 else do
+      learned <- readIORef shared.learned
+      let changes = Merge.merge
+            (Merge.mapMissing $ \_ _ -> \end -> 0 : end)
+            (Merge.mapMissing $ \a c -> account (Map.lookup (forceAddr a) learned) c)
+            (Merge.zipWithMaybeMatched $ \_ old new -> if unchanged old new then Nothing else Just (account (Just old) new))
+            shared.start contracts
+      withWords ((fromIntegral (Map.size changes) :)
+        . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . c) end changes) (c_machineReset worker.machine)
+    writeIORef worker.holds contracts
+  where
+    unchanged a b = ptrEq a b
+      || ptrEq a.storage b.storage && a.balance == b.balance && a.nonce == b.nonce && a.code == b.code
+
+-- * Calls
+
+-- | Run a call, or 'Nothing' when hevm has to do it. The 'VM' is that before
+-- the call. The first result is the 'VM' at the end of the call, before a
+-- revert is undone; the last one says whether coverage grew.
+callEvm2
+  :: Env -> Evm2 -> Int -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
+  -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
+callEvm2 env evm2 slot entryOf tx vm0
+  | Just ref <- evm2.workers V.!? slot, supported = do
+      shared <- sharedFor evm2 vm0
+      worker <- workerFor shared ref
+      let vm = vm0 & #traces .~ emptyEvents
+      sync shared worker vm.env.contracts
+      set <- execStateT (setupTx tx) vm
+      let run = withWords (input set) $ \p n -> alloca $ \len -> do
+            out <- c_machineCall worker.machine p n len
+            size <- peek len
+            answer <- evalStateT (getAnswer env shared worker entryOf vm set) out
+            c_free out size
+            case answer of
+              Left (Missing learn) -> learn >> run
+              Left (Refused why) -> pure (Left why)
+              Right done -> pure (Right done)
+      run
+  | otherwise = pure (Left "kind of call")
+  where
+    supported = tx.gasprice == 0 && not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
+      && Map.member (LitAddr tx.dst) vm0.env.contracts
+      && case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False }
+    input set = num (forceWord set.block.number) . num (forceWord set.block.timestamp)
+      . address (forceAddr set.block.coinbase) . num set.block.baseFee . num set.block.prevRandao
+      . num (fromIntegral set.block.gaslimit)
+      . address tx.src . address tx.dst . num tx.value . (set.state.gas :) . num tx.gasprice
+      . bytes (forceBuf set.state.calldata)
+
+data NoAnswer
+  = Missing (IO ()) -- ^ Do this and run the call again
+  | Refused String
+
+getAnswer
+  :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
+  -> Reader (Either NoAnswer (VM Concrete, VMResult Concrete, VM Concrete, Bool))
+getAnswer env shared worker entryOf vm set = word64 >>= \case
+  0 -> do
+    reverted <- (== 1) <$> word64
+    gasLeft <- word64
+    number <- getNum
+    timestamp <- getNum
+    output <- ConcreteBuf <$> getBytes
+    logs <- times $ do
+      a <- getAddress
+      topics <- times getNum
+      LogEntry (WAddr (LitAddr a)) <$> (ConcreteBuf <$> getBytes) <*> pure (Lit <$> topics)
+    learned <- lift $ readIORef shared.learned
+    changes <- times $ getChange learned
+    let !contracts = foldl' (\m (a, c) -> Map.insert (LitAddr a) c m) vm.env.contracts changes
+        result = if reverted then VMFailure (Revert output) else VMSuccess output
+        end = set & #result ?~ result
+                  & #logs .~ reverse logs ++ set.logs
+                  & #burned .~ set.burned + (set.state.gas - gasLeft)
+                  & #env .~ vm.env
+                  & #env % #contracts .~ contracts
+        after
+          | reverted = vm
+              & #block .~ set.block
+              & #result ?~ result
+              & #logs .~ end.logs
+              & #burned .~ end.burned
+              & #state % #calldata .~ set.state.calldata
+              & #state % #callvalue .~ set.state.callvalue
+              & #state % #codeContract .~ set.state.codeContract
+          | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
+    lift $ unless reverted $ writeIORef worker.holds contracts
+    grew <- getCoverage env worker entryOf (fromEnum $ getResult result)
+    pure $ Right (end, result, after, grew)
+  1 -> do
+    a <- getAddress
+    pure $ Left $ Missing $ do
+      c <- fetchAccount env a
+      atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
+      withWords (address a . account Nothing c) $ c_learnAccount shared.base
+  2 -> do
+    a <- getAddress
+    slot <- getNum
+    pure $ Left $ Missing $ do
+      value <- fetchSlot env a slot
+      withWords (address a . num slot . num value) $ \p _ -> c_learnSlot shared.base p
+  3 -> Left . Refused . T.unpack . T.pack . show <$> getBytes
+  _ -> do
+    -- the machine broke and is a new one
+    lift $ writeIORef worker.holds shared.start
+    pure $ Left $ Refused "evm2 panicked"
+  where
+    getChange learned = do
+      a <- getAddress
+      flags <- word64
+      balance <- Lit <$> getNum
+      nonce <- word64
+      code <- if testBit flags 0 then getBytes else pure ""
+      slots <- times $ (,) <$> getNum <*> getNum
+      let old | testBit flags 1 = initialContract (RuntimeCode (ConcreteRuntimeCode code))
+              | otherwise = fromMaybe emptyAccount $
+                  case Map.lookup (LitAddr a) vm.env.contracts of
+                    Nothing -> Map.lookup a learned
+                    known -> known
+          !storage = if null slots then old.storage else ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) (stored old) slots
+          !new = old { balance, nonce = Just (fromIntegral nonce), storage } :: Contract
+      pure (a, new)
+
+-- | What the call reached for the first time. Same marks as 'addCoverage':
+-- a call depth per instruction, jumps, and the result at the last instruction.
+getCoverage :: Env -> Worker -> (Contract -> IO (Maybe CovEntry)) -> Int -> Reader Bool
+getCoverage env worker entryOf result = do
+  void $ times $ do
+    unit <- int
+    creation <- (== 1) <$> word64
+    code <- getBytes
+    lift $ do
+      entry <- entryOf $ initialContract $ if creation then InitCode code mempty else RuntimeCode (ConcreteRuntimeCode code)
+      modifyIORef' worker.units $ IntMap.insert unit entry
+  units <- lift $ readIORef worker.units
+  let entryAt unit = fromMaybe (error "evm2: unknown code") $ IntMap.lookup unit units
+  blocks <- times $ do
+    entry <- entryAt <$> int
+    depth <- int
+    or <$> times (int >>= \pc -> lift $ maybe (pure False) (mark depth pc) entry)
+  edges <- times $ do
+    entry <- entryAt <$> int
+    from <- int
+    to <- int
+    lift $ case entry >>= (.edges) of
+      Just bitmap -> recordEdge env.coverageEdgePoints bitmap from to
+      Nothing -> pure False
+  lastEntry <- entryAt <$> int
+  lastPc <- int
+  grew <- lift $ case lastEntry of
+    Just entry | lastPc < entry.len -> do
+      old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
+      pure $ not (old `testBit` result)
+    _ -> pure False
+  restart <- word64
+  lift $ when (restart == 1) $ writeIORef worker.units IntMap.empty
+  pure $ or blocks || or edges || grew
+  where
+    mark depth pc entry
+      | pc >= entry.len = pure False
+      | otherwise = do
+          old <- fetchOrPrimArray entry.bits (2 * pc) (bit depth)
+          _ <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit (fromEnum Stop))
+          when (old == 0) $ void $ fetchAddInt env.coveragePoints 1
+          pure $ not (old `testBit` depth)
+
+-- * Values of a live chain, with the same answers as for hevm
+
+fetchAccount :: Env -> Addr -> IO Contract
+fetchAccount env a = case rpcUrls env of
+  [] -> pure emptyAccount
+  urls -> safeFetchContractFrom env.forkContracts env.fetchSession (rpcBlockOf env) urls a >>= \case
+    EVM.Fetch.FetchSuccess c _ -> pure c
+    EVM.Fetch.FetchFailure _ -> pure emptyAccount
+    EVM.Fetch.FetchError e -> error $ "ERROR: Failed to fetch contract " <> show a <> " " <> T.unpack e
+
+fetchSlot :: Env -> Addr -> W256 -> IO W256
+fetchSlot env a slot = case rpcUrls env of
+  [] -> pure 0
+  urls -> safeFetchSlotFrom env.fetchSession (rpcBlockOf env) urls a slot >>= \case
+    EVM.Fetch.FetchSuccess value _ -> pure value
+    EVM.Fetch.FetchFailure _ -> pure 0
+    EVM.Fetch.FetchError e -> error $ "ERROR: Failed to fetch slot " <> show slot <> " of " <> show a <> " " <> T.unpack e
+
+rpcUrls :: Env -> [T.Text]
+rpcUrls env = maybe [] (: env.cfg.fallbackRpcUrls) env.cfg.rpcUrl
+
+rpcBlockOf :: Env -> EVM.Fetch.BlockNumber
+rpcBlockOf env = maybe EVM.Fetch.Latest (EVM.Fetch.BlockNumber . fromIntegral) env.cfg.rpcBlock
+
+-- * Comparing with hevm
+
+-- | Count why calls went to hevm; the first time and at each power of ten it is printed.
+noteRefused :: Evm2 -> String -> IO ()
+noteRefused evm2 why = note evm2 ("evm2: call given to hevm: " <> why) []
+
+noteCompared :: Evm2 -> Tx -> Maybe String -> [String] -> IO ()
+noteCompared evm2 tx missed differences = do
+  note evm2 "evm2: calls compared" []
+  forM_ missed $ \what -> note evm2 ("evm2: coverage only seen by hevm: " <> name) [what]
+  unless (null differences) $ note evm2 ("evm2: DIFFERENT: " <> name) $ take 6 $ map (take 300) differences
+  where name = case tx.call of { SolCall (f, _) -> T.unpack f; _ -> "call" }
+
+note :: Evm2 -> String -> [String] -> IO ()
+note evm2 what details = do
+  n <- atomicModifyIORef' evm2.notes $ \m ->
+    let !n = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what n m, n)
+  when (n `elem` takeWhile (<= n) (iterate (* 10) (1 :: Int))) $
+    hPutStrLn stderr $ unlines $ (what <> " (" <> show n <> ")") : map ("  " <>) details
+
+-- | The differences between two ends of the same call.
+sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
+sameOutcome (r1, vm1) (r2, vm2) = concat
+  [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]
+  , [ "events: " <> show (length vm1.logs) <> " / " <> show (length vm2.logs) | vm1.logs /= vm2.logs ]
+  , [ "time" | (vm1.block.timestamp, vm1.block.number) /= (vm2.block.timestamp, vm2.block.number) ]
+  , concat $ Map.elems $ Merge.merge one one both vm1.env.contracts vm2.env.contracts
+  ]
+  where
+    brief = \case
+      VMSuccess out -> "ok " <> show out
+      VMFailure (Revert out) -> "revert " <> show out
+      VMFailure e -> "error " <> show e
+      _ -> "query"
+    one = Merge.mapMaybeMissing $ \a c -> if c.external || trivial c then Nothing else Just ["only one has " <> show a]
+    trivial c = forceWord c.balance == 0 && BS.null (codeOf c) && Map.null (Map.filter (/= 0) $ stored c)
+    both = Merge.zipWithMaybeMatched $ \a c d ->
+      let known m = Map.filter (/= 0) m
+          (s, t) | c.external = (Map.intersection (stored c) (stored d), Map.intersection (stored d) (stored c))
+                 | otherwise = (known $ stored c, known $ stored d)
+          slots = Map.keys $ Map.filter id $ Merge.merge (Merge.mapMissing $ \_ _ -> True) (Merge.mapMissing $ \_ _ -> True) (Merge.zipWithMatched $ \_ -> (/=)) s t
+          diffs = [ "balance" | forceWord c.balance /= forceWord d.balance ]
+            ++ [ "nonce" | c.nonce /= d.nonce ] ++ [ "code" | codeOf c /= codeOf d ]
+            ++ [ "slots " <> show (take 3 slots) <> " of " <> show (length slots) | not (null slots) ]
+      in if null diffs then Nothing else Just [show a <> ": " <> d' | d' <- diffs]

@@ -40,6 +40,7 @@ default-extensions:
 
 library:
   source-dirs: lib/
+  extra-libraries: echidna_evm2
   other-modules:
     - Echidna.Encoding
     - Paths_echidna

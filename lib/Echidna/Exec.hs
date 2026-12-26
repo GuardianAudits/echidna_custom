@@ -25,7 +25,7 @@ import Data.Primitive.PrimArray (indexPrimArray)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, fromJust, isNothing)
 import Data.Primitive.PrimArray (readPrimArray)
-import Data.Primitive.PrimVar (fetchAddInt)
+import Data.Primitive.PrimVar (atomicReadInt, fetchAddInt)
 import Data.Text qualified as T
 import Data.Vector qualified as V
 import Optics.Core
@@ -45,6 +45,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
+import Echidna.Evm2 (callEvm2, noteCompared, noteRefused, sameOutcome)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeTypeOf, lookupUsingCodehashOrInsert)
@@ -55,6 +56,7 @@ import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (Env(..), EConfig(..), UIConf(..), OperationMode(..), OutputFormat(Text))
 import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry, isJumpOp, newCovEntry, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
+import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (TxCall(..), Tx(call, dst, delay), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
 import Echidna.Utility (getTimestamp, timePrefix)
@@ -310,6 +312,40 @@ execTxWithCovObserving
   -> m (VMResult Concrete, Bool)
 execTxWithCovObserving observe slot tx = do
   env <- ask
+  case env.evm2 of
+    Nothing -> execTxInHevm observe slot tx
+    Just evm2 -> do
+      vm <- get
+      let entryOf contract = (.covEntry) <$> lookupContractCoverage env slot contract (RuntimeCode (ConcreteRuntimeCode ""))
+      fast <- liftIO $ callEvm2 env evm2 slot.slotIx entryOf tx vm
+      case fast of
+        Left why -> do
+          when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why
+          execTxInHevm observe slot tx
+        Right (end, r, after, grew)
+          | env.cfg.campaignConf.engine == CompareEngines -> do
+              let counts = liftIO $ (,) <$> atomicReadInt env.coveragePoints <*> atomicReadInt env.coverageEdgePoints
+              before <- counts
+              (r', grew') <- execTxInHevm observe slot tx
+              vm' <- get
+              now <- counts
+              let missed = if grew' then Just (show (fst now - fst before) <> " instructions, " <> show (snd now - snd before) <> " jumps") else Nothing
+              liftIO $ noteCompared evm2 tx missed $ sameOutcome (r, after) (r', vm')
+              pure (r', grew || grew')
+          | otherwise -> do
+              liftIO $ observe end
+              put after
+              pure (r, grew)
+
+-- | Execute a call in hevm, logging coverage at every step.
+execTxInHevm
+  :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
+  => (VM Concrete -> IO ())
+  -> CovSlot
+  -> Tx
+  -> m (VMResult Concrete, Bool)
+execTxInHevm observe slot tx = do
+  env <- ask
 
   liftIO $ beginTx slot
   covContextRef <- liftIO $ newIORef (False, Nothing)
@@ -421,9 +457,13 @@ addCoverage env slot cache ctx@(grew, lastLoc) !vm = do
 -- | Find (or create) the coverage entry of the contract being executed, and
 -- the slot's hit-count state for it
 lookupCoverage :: Env -> CovSlot -> VM Concrete -> IO CoverageCache
-lookupCoverage env slot vm = do
+lookupCoverage env slot vm =
   let contract = fromMaybe (error "no contract information on coverage") $ currentContract vm
-      covRef = case contract.code of
+  in lookupContractCoverage env slot contract vm.state.code
+
+lookupContractCoverage :: Env -> CovSlot -> Contract -> ContractCode -> IO CoverageCache
+lookupContractCoverage env slot contract executing = do
+  let covRef = case contract.code of
         InitCode _ _ -> env.coverageRefInit
         _ -> env.coverageRefRuntime
 
@@ -458,7 +498,7 @@ lookupCoverage env slot vm = do
     Just entry | entry.countsEligible -> Just <$> slotEntryFor slot entry
     _ -> pure Nothing
 
-  pure CoverageCache { code = vm.state.code, covEntry = maybeEntry, hit }
+  pure CoverageCache { code = executing, covEntry = maybeEntry, hit }
 
 -- | Worst-case payload every slot may allocate for a unit of this length.
 hitCountCost :: Env -> Int -> Int

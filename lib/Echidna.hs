@@ -26,6 +26,8 @@ import EVM.Fetch qualified
 import EVM.Solidity (BuildOutput(..), Contracts(Contracts), Method(..), Mutability(..), SolcContract(..))
 import EVM.Types hiding (Env)
 
+import Echidna.Evm2 (newEvm2)
+import Echidna.Types.Engine (Engine(..))
 import Echidna.ABI
 import Echidna.Cluster.Breaks (newCollector)
 import Echidna.Cluster.Setup (mkClusterEnv)
@@ -156,6 +158,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coverageSlots <- V.generateM (getNWorkers cfg.campaignConf + 1) newCovSlot
   let deploymentSlot = V.last coverageSlots
   testRefs <- traverse newIORef tests
+  evm2 <- if cfg.campaignConf.engine == Hevm then pure Nothing else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
   forkContracts <- newIORef mempty
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
   contractNameCache <- newIORef mempty
@@ -168,6 +171,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot
              , slitherInfo, useColor
+             , evm2
              , cluster = Nothing
              , breakCollector = Nothing
              }

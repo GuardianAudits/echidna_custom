@@ -136,6 +136,6 @@ isolatedCall observe vm tx = do
   coverageRefRuntime <- liftIO $ newIORef mempty
   coveragePoints <- liftIO $ newPrimVar 0
   coverageEdgePoints <- liftIO $ newPrimVar 0
-  let emptyEnv = env { coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, hitCountBudget = 0 }
+  let emptyEnv = env { coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, hitCountBudget = 0, evm2 = Nothing }
   (_, vm') <- runReaderT (runStateT (execTxWithCovObserving observe slot tx) (resetTxTransientState vm)) emptyEnv
   pure (emptyEnv, clearTxBookkeeping vm')

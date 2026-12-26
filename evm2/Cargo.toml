@@ -1,0 +1,23 @@
+[package]
+name = "echidna_evm2"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "secp256k1", "blst", "portable", "bn"] }
+alloy-primitives = { version = "1", features = ["map-foldhash", "asm-keccak"] }
+k256 = { version = "0.13", features = ["ecdsa"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "replay"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1

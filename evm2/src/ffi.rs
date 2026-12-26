@@ -1,0 +1,258 @@
+//! The C interface for Echidna. Everything is a list of 64-bit words: numbers
+//! and addresses take four (lowest first), bytes a length and then their words.
+use crate::{Account, Base, Block, Machine, Patch, Tx, Unsupported};
+use alloy_primitives::{Address, B256, Bytes, U256};
+use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
+use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::Arc};
+
+struct Reader<'a>(&'a [u64]);
+
+impl Reader<'_> {
+    fn u64(&mut self) -> u64 {
+        let (first, rest) = self.0.split_first().expect("short input");
+        self.0 = rest;
+        *first
+    }
+    fn word(&mut self) -> U256 {
+        U256::from_limbs(std::array::from_fn(|_| self.u64()))
+    }
+    fn address(&mut self) -> Address {
+        Address::from_word(B256::from(self.word()))
+    }
+    fn bytes(&mut self) -> Bytes {
+        let len = self.u64() as usize;
+        let (words, rest) = self.0.split_at(len.div_ceil(8));
+        self.0 = rest;
+        let mut out: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        out.truncate(len);
+        out.into()
+    }
+    /// flags: 1 exists, 2 code follows, 4 live contract, 8 slots replace all of the starting state
+    fn account(&mut self, old: Option<&Account>) -> Account {
+        let flags = self.u64();
+        if flags & 1 == 0 {
+            return Account { complete: true, ..Default::default() };
+        }
+        let mut info = AccountInfo::default().with_balance(self.word()).with_nonce(self.u64());
+        if flags & 2 != 0 {
+            let code = Bytecode::new_legacy(self.bytes());
+            code.seed_hash(alloy_primitives::keccak256(code.original_byte_slice()));
+            info = info.with_code(code);
+        } else if let Some(old) = old.and_then(|account| account.info.as_ref()) {
+            (info.code_hash, info.code) = (old.code_hash, old.code.clone());
+        }
+        let count = self.u64();
+        let storage = (0..count).map(|_| (self.word(), self.word())).collect();
+        Account { info: Some(info), storage, complete: flags & 12 == 8 }
+    }
+}
+
+#[derive(Default)]
+struct Writer(Vec<u64>);
+
+impl Writer {
+    fn u64(&mut self, value: u64) {
+        self.0.push(value)
+    }
+    fn word(&mut self, value: &U256) {
+        self.0.extend(value.as_limbs())
+    }
+    fn address(&mut self, value: &Address) {
+        self.word(&value.into_word().into())
+    }
+    fn bytes(&mut self, value: &[u8]) {
+        self.u64(value.len() as u64);
+        self.0.extend(value.chunks(8).map(|chunk| {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(word)
+        }));
+    }
+}
+
+unsafe fn reader<'a>(input: *const u64, len: usize) -> Reader<'a> {
+    Reader(unsafe { std::slice::from_raw_parts(input, len) })
+}
+
+/// Input: chain id, count, then address and account each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_base_new(input: *const u64, len: usize) -> *const Base {
+    let mut input = unsafe { reader(input, len) };
+    let mut base = Base { chain_id: input.u64(), ..Default::default() };
+    for _ in 0..input.u64() {
+        let address = input.address();
+        let account = input.account(None);
+        base.accounts.insert(address, account);
+    }
+    Arc::into_raw(Arc::new(base))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_learn_slot(base: *const Base, input: *const u64) {
+    let mut input = unsafe { reader(input, 12) };
+    let slot = (input.address(), input.word());
+    unsafe { &*base }.learned.write().unwrap().slots.insert(slot, input.word());
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_learn_account(base: *const Base, input: *const u64, len: usize) {
+    let mut input = unsafe { reader(input, len) };
+    let address = input.address();
+    let account = input.account(None);
+    unsafe { &*base }.learned.write().unwrap().accounts.insert(address, account);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_new(base: *const Base) -> *mut Machine {
+    unsafe { Arc::increment_strong_count(base) };
+    Box::into_raw(Box::new(Machine::new(unsafe { Arc::from_raw(base) })))
+}
+
+/// Input: count, then address and account each; nothing for the starting state itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_reset(machine: *mut Machine, input: *const u64, len: usize) {
+    let machine = unsafe { &mut *machine };
+    let mut patch = Patch::default();
+    if len > 0 {
+        let mut input = unsafe { reader(input, len) };
+        for _ in 0..input.u64() {
+            let address = input.address();
+            let base = machine.base.clone();
+            let learned = base.learned.read().unwrap();
+            let old = base.accounts.get(&address).or_else(|| learned.accounts.get(&address));
+            patch.0.insert(address, input.account(old));
+        }
+    }
+    machine.reset(patch);
+}
+
+/// Runs a call. The answer belongs to the caller, who gives it back to `evm2_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_call(
+    machine: *mut Machine,
+    input: *const u64,
+    len: usize,
+    out_len: *mut usize,
+) -> *mut u64 {
+    let machine = unsafe { &mut *machine };
+    let input = unsafe { reader(input, len) };
+    let out = catch_unwind(AssertUnwindSafe(|| call(machine, input))).unwrap_or_else(|_| {
+        // Nothing of a machine that broke off in the middle can be trusted.
+        *machine = Machine::new(machine.base.clone());
+        let mut out = Writer::default();
+        out.u64(4);
+        out
+    });
+    let out = out.0.into_boxed_slice();
+    unsafe { *out_len = out.len() };
+    Box::into_raw(out).cast()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_free(out: *mut u64, len: usize) {
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(out, len)) });
+}
+
+fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
+    let block = Block {
+        number: input.word(),
+        timestamp: input.word(),
+        coinbase: input.address(),
+        base_fee: input.word(),
+        randao: input.word(),
+        gas_limit: input.word(),
+    };
+    let tx = Tx {
+        sender: input.address(),
+        target: input.address(),
+        value: input.word(),
+        gas: input.u64(),
+        gas_price: input.word(),
+        input: input.bytes(),
+    };
+    let result = machine.call(block, tx);
+    let mut out = Writer::default();
+    let done = match result {
+        Ok(done) => done,
+        Err(Unsupported::Account(address)) => {
+            out.u64(1);
+            out.address(&address);
+            return out;
+        }
+        Err(Unsupported::Slot(address, key)) => {
+            out.u64(2);
+            out.address(&address);
+            out.word(&key);
+            return out;
+        }
+        Err(other) => {
+            out.u64(3);
+            out.bytes(other.to_string().as_bytes());
+            return out;
+        }
+    };
+    out.u64(0);
+    out.u64((done.stop == InstrStop::Revert) as u64);
+    out.u64(done.gas_left);
+    out.word(&done.number);
+    out.word(&done.timestamp);
+    out.bytes(&done.output);
+
+    out.u64(done.logs.len() as u64);
+    for log in &done.logs {
+        out.address(&log.address);
+        out.u64(log.data.topics().len() as u64);
+        log.data.topics().iter().for_each(|topic| out.word(&(*topic).into()));
+        out.bytes(&log.data.data);
+    }
+
+    // flags: 1 code follows, 2 a new account, whose slots start from nothing
+    out.u64(machine.changes.len() as u64);
+    for change in &machine.changes {
+        out.address(&change.address);
+        out.u64(change.new_code as u64 | (change.created as u64) << 1);
+        out.word(&change.info.balance);
+        out.u64(change.info.nonce);
+        if change.new_code {
+            out.bytes(change.info.code.as_ref().map_or(&[], |code| code.original_byte_slice()));
+        }
+        out.u64(change.slots.len() as u64);
+        for (key, value) in &change.slots {
+            out.word(key);
+            out.word(value);
+        }
+    }
+
+    let seen = machine.seen();
+    let mut fresh: Vec<u32> = seen.blocks.iter().map(|b| b.0).chain(seen.edges.iter().map(|e| e.0)).chain([done.last.0]).collect();
+    fresh.sort_unstable();
+    fresh.dedup();
+    fresh.retain(|unit| !std::mem::replace(&mut seen.units[*unit as usize].sent, true));
+    out.u64(fresh.len() as u64);
+    for unit in fresh {
+        let code = &seen.units[unit as usize].code;
+        out.u64(unit as u64);
+        out.u64(code.creation as u64);
+        out.bytes(&code.bytes);
+    }
+    out.u64(seen.blocks.len() as u64);
+    for (unit, block, depth) in std::mem::take(&mut seen.blocks) {
+        let code = &seen.units[unit as usize].code;
+        let block = code.blocks[block as usize];
+        out.u64(unit as u64);
+        out.u64(depth as u64);
+        out.u64(code.pcs(block).count() as u64);
+        code.pcs(block).for_each(|pc| out.u64(pc as u64));
+    }
+    out.u64(seen.edges.len() as u64);
+    for (unit, from, to) in std::mem::take(&mut seen.edges) {
+        out.u64(unit as u64);
+        out.u64(from as u64);
+        out.u64(to as u64);
+    }
+    out.u64(done.last.0 as u64);
+    out.u64(done.last.1 as u64);
+    // 1: the numbers of the codes start again with the next call
+    out.u64(seen.trim() as u64);
+    out
+}

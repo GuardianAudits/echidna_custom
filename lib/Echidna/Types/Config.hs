@@ -21,6 +21,7 @@ import EVM.Types (Addr, Contract, W256)
 
 import Echidna.SourceAnalysis.Slither (SlitherInfo)
 import Echidna.SourceMapping (CodehashMap)
+import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Cache
 import Echidna.Types.Campaign (CampaignConf)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
@@ -209,6 +210,10 @@ data Env = Env
   , contractNameCache :: IORef ContractNameCache
   , chainId :: Maybe W256
   , world :: World
+
+  -- | The fast engine, when the campaign uses it. Replays with their own
+  -- coverage maps must not have it: it reports each place only once.
+  , evm2 :: Maybe Evm2
 
   -- | Set when this process is a shard of a cluster.
   , cluster :: Maybe ClusterEnv
