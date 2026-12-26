@@ -166,10 +166,15 @@ initialCorpusReplayComplete ref = do
 -- sequence that touches a contract has to share it.
 type ForkContracts = IORef (Map Addr (Fetch.RPCContract, Contract))
 
+-- | The lines of each file that can be executed
+type RunnableLines = Map FilePath (Set Int)
+
 data Env = Env
   { cfg :: EConfig
   , dapp :: DappInfo
   , sourceCache :: SourceCache
+  , runnableLines :: RunnableLines
+    -- ^ of all contracts; lazy: computed by the first report that needs it
 
   -- | Whether stdout supports ANSI escape codes. Detected once at startup;
   -- false when output is redirected to a file or pipe so traces can be

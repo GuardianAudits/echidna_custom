@@ -351,9 +351,9 @@ lineExecutionsReported (env, _) = do
   snapshot <- snapshotCoverage env
   let contracts = Map.elems env.dapp.solcByName
       hits = snapshot.hits
-      executions = coverageLineExecutions env.sourceCache snapshot.units hits contracts []
-      lineHits = coverageLineHits env.sourceCache snapshot.merged contracts []
-      lcov = ppCoveredCode Lcov env.sourceCache contracts snapshot Nothing "" []
+      executions = coverageLineExecutions env.sourceCache env.runnableLines snapshot.units hits contracts []
+      lineHits = coverageLineHits env.sourceCache env.runnableLines snapshot.merged contracts []
+      lcov = ppCoveredCode Lcov env.sourceCache env.runnableLines contracts snapshot Nothing "" []
       lcovDA = Map.fromList
         [ (read (T.unpack l) :: Int, read (T.unpack c) :: Word64)
         | da <- T.lines lcov, Just rest <- [T.stripPrefix "DA:" da]

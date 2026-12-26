@@ -1,9 +1,11 @@
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE ViewPatterns #-}
 {-# LANGUAGE TemplateHaskell #-}
 
 module Echidna.Output.Source where
 
 import Control.Monad (unless)
+import Control.Monad.ST (runST)
 import Data.Aeson (ToJSON(..), object, (.=))
 import Data.Bits ((.|.))
 import Data.ByteString qualified as BS
@@ -11,8 +13,10 @@ import Data.Foldable
 import Data.List (intercalate, nub, sort, sortOn)
 import Data.List.NonEmpty qualified as NE
 import Data.Map (Map)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe, catMaybes)
+import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes)
 import Data.Sequence qualified as Seq
 import Data.Set qualified as S
 import Data.Text (Text, pack)
@@ -21,6 +25,7 @@ import Data.Text.IO (writeFile)
 import Data.Time (getCurrentTime, formatTime, defaultTimeLocale)
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
+import Data.Vector.Unboxed.Mutable qualified as VUM
 import Data.Word (Word64)
 import HTMLEntities.Text qualified as HTML
 import Prelude hiding (writeFile)
@@ -33,14 +38,15 @@ import Language.Haskell.TH.Syntax (addDependentFile)
 import Text.Mustache.Types (Template, Value(..))
 import Text.Printf (printf)
 
-import EVM.Dapp (srcMapCodePos, DappInfo(..))
+import EVM.Dapp (DappInfo(..))
 import EVM.Solidity (CodeType(..), SourceCache(..), SrcMap, SolcContract(..))
+import EVM.Solidity qualified as Solidity (SrcMap(..))
 import EVM.Types (W256)
 
 import Echidna.Encoding (decodeUtf8OrEscaped)
 import Echidna.SourceAnalysis.Slither (AssertLocation(..), assertLocationList, SlitherInfo(..))
 import Echidna.Types.Campaign (CampaignConf(..))
-import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Config (Env(..), EConfig(..), RunnableLines)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Types.Coverage
   (CoverageInfo, FrozenCoverageMap, OpIx, TxResults, unpackTxResults, CoverageFileType (..), mergeCoverageMaps, snapshotUnits)
@@ -71,31 +77,33 @@ saveCoverages
   -> Int
   -> FilePath
   -> SourceCache
+  -> RunnableLines
   -> [SolcContract]
   -> IO ()
-saveCoverages env seed d sc cs = do
+saveCoverages env seed d sc runnable cs = do
   let fileTypes = env.cfg.campaignConf.coverageFormats
       coverageExcludes = env.cfg.campaignConf.coverageExcludes
       projectName = env.cfg.projectName
   snapshot <- snapshotCoverage env
-  mapM_ (\ty -> saveCoverage ty seed d sc cs snapshot projectName coverageExcludes) fileTypes
+  mapM_ (\ty -> saveCoverage ty seed d sc runnable cs snapshot projectName coverageExcludes) fileTypes
 
 saveCoverage
   :: CoverageFileType
   -> Int
   -> FilePath
   -> SourceCache
+  -> RunnableLines
   -> [SolcContract]
   -> CoverageSnapshot
   -> Maybe Text
   -> [Text]
   -> IO ()
-saveCoverage fileType seed d sc cs snapshot projectName excludePatterns = do
+saveCoverage fileType seed d sc runnable cs snapshot projectName excludePatterns = do
   let extension = coverageFileExtension fileType
       fn = d </> "covered." <> show seed <> extension
   currentTime <- getCurrentTime
   let timestamp = T.pack $ formatTime defaultTimeLocale "%B %d, %Y at %H:%M:%S UTC" currentTime
-      cc = ppCoveredCode fileType sc cs snapshot projectName timestamp excludePatterns
+      cc = ppCoveredCode fileType sc runnable cs snapshot projectName timestamp excludePatterns
   createDirectoryIfMissing True d
   writeFile fn cc
 
@@ -117,7 +125,7 @@ saveLcovHook env d sc cs = do
   let timestamp = formatTime defaultTimeLocale "%Y%m%d_%H%M%S" currentTime
       fn = d </> "hook_" <> timestamp <> ".lcov"
       excludePatterns = env.cfg.campaignConf.coverageExcludes
-      cc = ppCoveredCode Lcov sc cs snapshot Nothing (T.pack timestamp) excludePatterns
+      cc = ppCoveredCode Lcov sc env.runnableLines cs snapshot Nothing (T.pack timestamp) excludePatterns
   createDirectoryIfMissing True d
   writeFile fn cc
   pure fn
@@ -151,8 +159,8 @@ type UnitCoverage = Map (CodeType, W256) (VU.Vector CoverageInfo)
 type HitCounts = Map (CodeType, W256) HitCountSnapshot
 
 -- | Pretty-print the covered code
-ppCoveredCode :: CoverageFileType -> SourceCache -> [SolcContract] -> CoverageSnapshot -> Maybe Text -> Text -> [Text] -> Text
-ppCoveredCode fileType sc cs snapshot projectName timestamp excludePatterns
+ppCoveredCode :: CoverageFileType -> SourceCache -> RunnableLines -> [SolcContract] -> CoverageSnapshot -> Maybe Text -> Text -> [Text] -> Text
+ppCoveredCode fileType sc runtimeLinesMap cs snapshot projectName timestamp excludePatterns
   | null snapshot.merged = "Coverage map is empty"
   | Html <- fileType = htmlTemplate filteredFiles runtimeLinesMap covLines showCounts projectName timestamp commonPrefix
   | otherwise = let
@@ -187,8 +195,6 @@ ppCoveredCode fileType sc cs snapshot projectName timestamp excludePatterns
     commonPrefix = findCommonPathPrefix (map fst allFiles)
     -- Filter out excluded files using relative paths
     filteredFiles = filterExcludedFiles excludePatterns commonPrefix allFiles
-    -- Excludes lines such as comments or blanks
-    runtimeLinesMap = buildRuntimeLinesMap sc cs
 
 -- | Mark one particular line, from a list of lines, keeping the order of them.
 -- Guardian Sentry reads the text and LCOV formats, so they are rendered from
@@ -198,7 +204,7 @@ markLines fileType codeLines runtimeLines resultMap =
   V.map markLine . V.filter shouldUseLine $ V.indexed codeLines
   where
   shouldUseLine (i, _) = case fileType of
-    Lcov -> i + 1 `elem` runtimeLines
+    Lcov -> (i + 1) `S.member` runtimeLines
     _ -> True
   markLine (i, codeLine) =
     let n = i + 1
@@ -211,7 +217,7 @@ markLines fileType codeLines runtimeLines resultMap =
                      "</span>"
           _ -> line
           where
-          cssClass = if n `elem` runtimeLines then getCSSClass markers else "n" -- fallback to 'neutral' class.
+          cssClass = if n `S.member` runtimeLines then getCSSClass markers else "n" -- fallback to 'neutral' class.
         result = case fileType of
           Lcov -> pack $ printf "DA:%d,%d" n (length results)
           _ -> pack $ printf " %-4s %s" markers (wrapLine codeLine)
@@ -273,6 +279,8 @@ srcMapCov :: SourceCache -> UnitCoverage -> Maybe HitCounts -> [SolcContract] ->
 srcMapCov sc units hits contracts =
   Map.unionsWith (Map.unionWith (<>)) [unitLines unit owners | (unit, owners) <- Map.toList unitOwners]
   where
+  position = positionIn sc
+
   unitOwners :: Map (CodeType, W256) [SolcContract]
   unitOwners = Map.fromListWith (++) $ concat
     [ [((Runtime, c.runtimeCodehash), [c]), ((Creation, c.creationCodehash), [c])] | c <- contracts ]
@@ -288,7 +296,7 @@ srcMapCov sc units hits contracts =
     _ -> const Nothing
 
   linesOf :: SolcContract -> CodeType -> VU.Vector CoverageInfo -> (Int -> Maybe Counts) -> LineMap
-  linesOf c kind vec countAt = VU.ifoldl' step mempty vec
+  linesOf c kind vec countAt = byPath (Map.unionWith maxLine) sc $ VU.ifoldl' step mempty vec
     where
     -- creation-code op indices follow the runtime source map (see srcMapForOpLocation)
     offset = case kind of
@@ -296,9 +304,9 @@ srcMapCov sc units hits contracts =
       Creation -> length c.runtimeSrcmap
     step acc pc (opIx, _stackDepths, txResults)
       | opIx == -1 = acc -- not covered
-      | otherwise = case srcMapForOpLocation c (opIx + offset) >>= srcMapCodePos sc of
+      | otherwise = case srcMapForOpLocation c (opIx + offset) >>= position of
           Just (file, line) ->
-            Map.insertWith (Map.unionWith maxLine) file
+            IntMap.insertWith (Map.unionWith maxLine) file
               (Map.singleton line (LineCoverage txResults (countAt pc))) acc
           Nothing -> acc
 
@@ -306,12 +314,13 @@ srcMapCov sc units hits contracts =
 -- @coverage_hits.json@: the same value as LCOV's @DA:@ record.
 coverageLineHits
   :: SourceCache
+  -> RunnableLines
   -> FrozenCoverageMap
   -> [SolcContract]
   -> [Text]
   -> Map FilePath (Map Int Word64)
-coverageLineHits sc merged contracts =
-  activeLineReport sc contracts (srcMapResults sc merged contracts) (maybe 0 (fromIntegral . length))
+coverageLineHits sc runnable merged contracts =
+  activeLineReport sc runnable (srcMapResults sc merged contracts) (maybe 0 (fromIntegral . length))
 
 -- | Executions of one line, as @coverage_exec_counts.json@ and the MCP
 -- executions feed report them. Both are 'Nothing' (JSON @null@) when the
@@ -331,13 +340,14 @@ instance ToJSON LineExecutions where
 -- 'coverageLineHits'. A line that never ran has zero executions.
 coverageLineExecutions
   :: SourceCache
+  -> RunnableLines
   -> UnitCoverage
   -> Maybe HitCounts
   -> [SolcContract]
   -> [Text]
   -> Map FilePath (Map Int LineExecutions)
-coverageLineExecutions sc units hits contracts =
-  activeLineReport sc contracts (srcMapCov sc units hits contracts) lineExecutions
+coverageLineExecutions sc runnable units hits contracts =
+  activeLineReport sc runnable (srcMapCov sc units hits contracts) lineExecutions
   where
     lineExecutions covered = case (hits, covered) of
       (Nothing, _) -> LineExecutions Nothing Nothing
@@ -348,17 +358,16 @@ coverageLineExecutions sc units hits contracts =
 -- relative to the sources' common prefix.
 activeLineReport
   :: SourceCache
-  -> [SolcContract]
+  -> RunnableLines
   -> Map FilePath (Map Int b)
   -> (Maybe b -> a)
   -> [Text]
   -> Map FilePath (Map Int a)
-activeLineReport sc contracts covLines valueOf excludePatterns =
+activeLineReport sc runtimeLinesMap covLines valueOf excludePatterns =
   let
     allFiles = decodedSourceFiles sc
     commonPrefix = findCommonPathPrefix (map fst allFiles)
     filteredFiles = filterExcludedFiles excludePatterns commonPrefix allFiles
-    runtimeLinesMap = buildRuntimeLinesMap sc contracts
     fileLines srcPath =
       let runtimeLines = fromMaybe mempty $ Map.lookup srcPath runtimeLinesMap
           covered = fromMaybe Map.empty (Map.lookup srcPath covLines)
@@ -380,24 +389,27 @@ srcMapResults :: SourceCache -> FrozenCoverageMap -> [SolcContract] -> Map FileP
 srcMapResults sc covMap contracts =
   Map.unionsWith Map.union $ linesCovered <$> contracts
   where
+  position = positionIn sc
+
   linesCovered :: SolcContract -> Map FilePath (Map Int [TxResult])
-  linesCovered c =
+  linesCovered c = byPath (Map.unionWith (<>)) sc $
     case Map.lookup c.runtimeCodehash covMap of
       Just vec -> VU.foldl' (\acc covInfo -> case covInfo of
         (-1, _, _) -> acc -- not covered
         (opIx, _stackDepths, txResults) ->
           case srcMapForOpLocation c opIx of
             Just srcMap ->
-              case srcMapCodePos sc srcMap of
+              case position srcMap of
                 Just (file, line) ->
-                  Map.alter
+                  IntMap.alter
                     (Just . innerUpdate . fromMaybe mempty)
                     file
                     acc
                   where
                   innerUpdate =
                     Map.alter
-                      (Just . (<> unpackTxResults txResults) . fromMaybe mempty)
+                      -- in front, as the lists get long; nobody reads their order
+                      (Just . (unpackTxResults txResults <>) . fromMaybe mempty)
                       line
                 Nothing -> acc
             Nothing -> acc
@@ -406,18 +418,56 @@ srcMapResults sc covMap contracts =
 
 -- | Given a contract, and tuple as coverage, return the corresponding mapped line (if any)
 srcMapForOpLocation :: SolcContract -> OpIx -> Maybe SrcMap
-srcMapForOpLocation contract opIx =
-  Seq.lookup opIx (contract.runtimeSrcmap <> contract.creationSrcmap)
+srcMapForOpLocation contract opIx
+  | opIx < runtimeOps = Seq.lookup opIx contract.runtimeSrcmap
+  | otherwise = Seq.lookup (opIx - runtimeOps) contract.creationSrcmap
+  where runtimeOps = Seq.length contract.runtimeSrcmap
 
--- | Builds a Map from file paths to lines that can be executed, this excludes
--- for example lines with comments
-buildRuntimeLinesMap :: SourceCache -> [SolcContract] -> Map FilePath (S.Set Int)
-buildRuntimeLinesMap sc contracts =
-  Map.fromListWith (<>)
-    [(k, S.singleton v) | (k, v) <- mapMaybe (srcMapCodePos sc) srcMaps]
+-- | File number and line of a source location, the line as hevm's
+-- 'srcMapCodePos' has it. That one counts the lines from the start of the file
+-- each time. Here each file is searched for its line breaks once: keep the
+-- partially applied function for all locations.
+positionIn :: SourceCache -> SrcMap -> Maybe (Int, Int)
+positionIn sc = \sm -> do
+  breaks <- IntMap.lookup sm.file files
+  pure (sm.file, before sm.offset breaks 0 (VU.length breaks) + 1)
   where
-  srcMaps = concatMap
-    (\c -> toList $ c.runtimeSrcmap <> c.creationSrcmap) contracts
+  files = IntMap.fromList [ (file, VU.fromList (BS.elemIndices 0xa src)) | (file, (_, src)) <- Map.toList sc.files ]
+  -- how many line breaks lie before the offset
+  before :: Int -> VU.Vector Int -> Int -> Int -> Int
+  before offset breaks lo hi
+    | lo >= hi = lo
+    | breaks VU.! mid < offset = before offset breaks (mid + 1) hi
+    | otherwise = before offset breaks lo mid
+    where mid = (lo + hi) `div` 2
+
+-- | From file numbers to paths. Only at the end: a big suite has millions of
+-- source locations, and comparing its long paths for each took minutes.
+byPath :: (a -> a -> a) -> SourceCache -> IntMap a -> Map FilePath a
+byPath merge sc files = Map.fromListWith merge
+  [ (path, a) | (file, a) <- IntMap.toList files, Just (path, _) <- [Map.lookup file sc.files] ]
+
+-- | The lines of each file that can be executed, so without comments and blank
+-- lines. A big suite has so many source locations that this takes seconds: for
+-- the campaign's own contracts use 'runnableLines' of the 'Env'.
+buildRunnableLines :: SourceCache -> [SolcContract] -> RunnableLines
+buildRunnableLines sc contracts = Map.filter (not . S.null) $ Map.fromListWith (<>)
+  [ (path, linesAt src seen) | (file, (path, src)) <- Map.toList sc.files, Just seen <- [IntMap.lookup file marked] ]
+  where
+  -- per file, which offsets some instruction points to
+  marked :: IntMap (VU.Vector Bool)
+  marked = runST $ do
+    marks <- IntMap.fromList <$> sequence
+      [ (file,) <$> VUM.replicate (BS.length src + 1) False | (file, (_, src)) <- Map.toList sc.files ]
+    let mark sm = forM_ (IntMap.lookup sm.file marks) $ \seen ->
+          VUM.write seen (max 0 (min sm.offset (VUM.length seen - 1))) True
+    forM_ contracts $ \c -> mapM_ mark c.runtimeSrcmap >> mapM_ mark c.creationSrcmap
+    traverse VU.unsafeFreeze marks
+
+  linesAt src seen = S.fromList
+    [ line | (line, start, end) <- zip3 [1..] (0 : map (+ 1) breaks) (breaks <> [BS.length src])
+           , VU.or (VU.slice start (end - start + 1) seen) ]
+    where breaks = BS.elemIndices 0xa src
 
 -- | Check that all assertions were hit, and log a warning if they weren't
 checkAssertionsCoverage

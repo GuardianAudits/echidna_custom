@@ -55,7 +55,7 @@ import EVM.Types hiding (Env)
 import Echidna.Onchain.Etherscan qualified as Etherscan
 import Echidna.Onchain.Sourcify qualified as Sourcify
 import Echidna.Onchain.Types (SourceData(..))
-import Echidna.Output.Source (saveCoverages)
+import Echidna.Output.Source (buildRunnableLines, saveCoverages)
 import Echidna.SymExec.Symbolic (forceBuf)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (Env(..), EConfig(..), ForkContracts)
@@ -341,6 +341,7 @@ saveCoverageReport env runId = do
                           runId
                           dir'
                           externalSourceCache
+                          (buildRunnableLines externalSourceCache [solcContract])
                           [solcContract]
           Nothing -> pure ()
 

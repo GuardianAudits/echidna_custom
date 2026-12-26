@@ -32,6 +32,7 @@ started through ssh, also for a run that is going on already.
 ### Fixed
 
 * `--cluster-sync` no longer refuses a suite whose config files name handlers with struct arguments
+* The coverage files at the end of a run take seconds on a big suite, not minutes: `coverage_hits.json` 4 s, before more than two minutes. The files are the same. Until they were written, Echidna looked as if it hung. The line coverage of the MCP server gains as much
 
 ## 4.5.2.1
 

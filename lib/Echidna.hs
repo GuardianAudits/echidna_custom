@@ -21,7 +21,7 @@ import System.IO (stderr, stdout, hPutStrLn)
 
 import EVM (cheatCode)
 import EVM.ABI (AbiValue(AbiAddress))
-import EVM.Dapp (dappInfo)
+import EVM.Dapp (DappInfo(..), dappInfo)
 import EVM.Effects (TTY(..), ReadConfig(..), defaultConfig)
 import EVM.Fetch qualified
 import EVM.Solidity (BuildOutput(..), Contracts(Contracts), Method(..), Mutability(..), SolcContract(..))
@@ -34,6 +34,7 @@ import Echidna.Cluster.Breaks (newCollector)
 import Echidna.Cluster.Setup (mkClusterEnv)
 import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
+import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
@@ -168,7 +169,8 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   -- TODO put in real path
   let dapp = dappInfo "/" buildOutput
       sourceCache = buildOutput.sources
-  pure $ Env { cfg, dapp, sourceCache, codehashMap, fetchSession, forkContracts, contractNameCache
+      runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
+  pure $ Env { cfg, dapp, sourceCache, runnableLines, codehashMap, fetchSession, forkContracts, contractNameCache
              , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, initialCorpusReplayRef, testRefs, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot

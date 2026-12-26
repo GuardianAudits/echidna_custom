@@ -489,7 +489,7 @@ showCoverageTool args env _ = do
             let contractsToUse = if null activeContracts then [solc] else activeContracts
 
             -- Generate full report using all active contracts, then filter by relevant files
-            let fullReport = ppCoveredCode Txt sc contractsToUse snapshot Nothing "" []
+            let fullReport = ppCoveredCode Txt sc env.runnableLines contractsToUse snapshot Nothing "" []
             let filterReport text =
                   let ls = T.lines text
                       splitSections [] = []
@@ -1222,8 +1222,8 @@ streamableComputeCoverage env = do
   snapshot <- snapshotCoverage env
   let contracts = Map.elems env.dapp.solcByName
       excludes = env.cfg.campaignConf.coverageExcludes
-      lineHits = toJSON $ coverageLineHits env.sourceCache snapshot.merged contracts excludes
-      executions = toJSON $ coverageLineExecutions env.sourceCache snapshot.units snapshot.hits contracts excludes
+      lineHits = toJSON $ coverageLineHits env.sourceCache env.runnableLines snapshot.merged contracts excludes
+      executions = toJSON $ coverageLineExecutions env.sourceCache env.runnableLines snapshot.units snapshot.hits contracts excludes
   BL8.length (encode lineHits) `seq` BL8.length (encode executions) `seq` pure (lineHits, executions)
 
 -- | Refresh both coverage feeds in the background. The line-hit feed decides

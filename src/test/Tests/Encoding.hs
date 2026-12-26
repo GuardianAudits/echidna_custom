@@ -48,7 +48,7 @@ encodingJSONTests =
               }
             covMap = Map.singleton (0 :: W256) VU.empty
             snapshot = CoverageSnapshot { merged = covMap, units = mempty, hits = Nothing }
-            output = ppCoveredCode Txt sourceCache [] snapshot Nothing "test" []
+            output = ppCoveredCode Txt sourceCache mempty [] snapshot Nothing "test" []
         assertBool "expected escaped invalid byte in coverage output" ("\\xfd" `T.isInfixOf` output)
-        coverageLineHits sourceCache covMap [] [] @?= Map.singleton "Bad.sol" Map.empty
+        coverageLineHits sourceCache mempty covMap [] [] @?= Map.singleton "Bad.sol" Map.empty
     ]

@@ -196,16 +196,16 @@ fuzz opts@Options{..} = do
 
       -- save source coverage reports
       let contracts = Map.elems env.dapp.solcByName
-      saveCoverages env runId dir buildOutput.sources contracts
+      saveCoverages env runId dir buildOutput.sources env.runnableLines contracts
       when cfg.campaignConf.coverageLineHits $ do
         snapshot <- snapshotCoverage env
         let excludes = cfg.campaignConf.coverageExcludes
-            hits = coverageLineHits buildOutput.sources snapshot.merged contracts excludes
+            hits = coverageLineHits buildOutput.sources env.runnableLines snapshot.merged contracts excludes
         LBS.writeFile (dir </> "coverage_hits.json") (encode hits)
         -- Execution counts go to their own file, next to the unchanged line hits
         when (isJust snapshot.hits) $
           LBS.writeFile (dir </> "coverage_exec_counts.json")
-            (encode $ coverageLineExecutions buildOutput.sources snapshot.units snapshot.hits contracts excludes)
+            (encode $ coverageLineExecutions buildOutput.sources env.runnableLines snapshot.units snapshot.hits contracts excludes)
 
   if isSuccessful tests then exitSuccess else exitWith (ExitFailure 1)
 
