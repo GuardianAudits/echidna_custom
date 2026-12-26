@@ -162,12 +162,13 @@ newEvm2 :: Int -> IO Evm2
 newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing) <*> newIORef Map.empty
 
 -- | The first call decides which state is the starting state.
-sharedFor :: Evm2 -> VM Concrete -> IO Shared
-sharedFor evm2 vm = modifyMVar evm2.shared $ \case
+sharedFor :: Env -> Evm2 -> VM Concrete -> IO Shared
+sharedFor env evm2 vm = modifyMVar evm2.shared $ \case
   Just shared -> pure (Just shared, shared)
   Nothing -> do
     let !contracts = vm.env.contracts
-        input = (fromIntegral vm.env.chainId :) . (fromIntegral (Map.size contracts) :)
+        live = if null (rpcUrls env) then 0 else 1
+        input = (fromIntegral vm.env.chainId :) . (live :) . (fromIntegral (Map.size contracts) :)
           . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . account Nothing c) end contracts
     base <- withWords input c_baseNew
     learned <- newIORef Map.empty
@@ -221,7 +222,7 @@ callEvm2
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
 callEvm2 env evm2 slot entryOf tx vm0
   | Just ref <- evm2.workers V.!? slot, supported = do
-      shared <- sharedFor evm2 vm0
+      shared <- sharedFor env evm2 vm0
       worker <- workerFor shared ref
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts

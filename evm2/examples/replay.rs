@@ -33,6 +33,8 @@ fn main() {
     let info: Vec<&str> = info.split_whitespace().collect();
     let (number, time): (U256, U256) = (info[1].parse().unwrap(), info[2].parse().unwrap());
     base.chain_id = info[3].parse().unwrap();
+    // to list the accounts that the state file does not have
+    base.live = true;
     let (mut machine, base) = { let base = Arc::new(base); (Machine::new(base.clone()), base) };
     let mut learned = Learned::default();
     let mut blocks = 0;

@@ -36,6 +36,9 @@ pub struct Account {
 pub struct Base {
     pub accounts: HashMap<Address, Account>,
     pub chain_id: u64,
+    /// Whether there is a live chain to ask for what is not here. Without one
+    /// it is empty, and nothing has to be learned or kept.
+    pub live: bool,
     pub learned: RwLock<Learned>,
     pub codes: Codes,
 }
@@ -104,6 +107,7 @@ impl Database for Db {
         }
         match self.base.learned.read().unwrap().accounts.get(address) {
             Some(account) => Ok(account.info.clone()),
+            None if !self.base.live => Ok(Some(AccountInfo::default())),
             None => self.miss(Unsupported::Account(*address)),
         }
     }
@@ -125,6 +129,7 @@ impl Database for Db {
         match learned.slots.get(&(*address, *key)) {
             Some(value) => Ok(*value),
             None if learned.accounts.get(address).is_some_and(|account| account.complete) => Ok(U256::ZERO),
+            None if !self.base.live => Ok(U256::ZERO),
             None => self.miss(Unsupported::Slot(*address, *key)),
         }
     }

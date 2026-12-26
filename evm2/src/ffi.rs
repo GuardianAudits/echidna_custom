@@ -74,11 +74,11 @@ unsafe fn reader<'a>(input: *const u64, len: usize) -> Reader<'a> {
     Reader(unsafe { std::slice::from_raw_parts(input, len) })
 }
 
-/// Input: chain id, count, then address and account each.
+/// Input: chain id, 1 with a live chain, count, then address and account each.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_base_new(input: *const u64, len: usize) -> *const Base {
     let mut input = unsafe { reader(input, len) };
-    let mut base = Base { chain_id: input.u64(), ..Default::default() };
+    let mut base = Base { chain_id: input.u64(), live: input.u64() != 0, ..Default::default() };
     for _ in 0..input.u64() {
         let address = input.address();
         let account = input.account(None);
