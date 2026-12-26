@@ -7,6 +7,19 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ## Unreleased
 
+### Fuzz in evm2
+
+Shards run their calls in evm2, a fast EVM written in Rust, instead of hevm.
+Nothing has to be set, `engine: hevm` in a config file switches back. See "The
+engine" in [docs/cluster.md](docs/cluster.md).
+
+* hevm still decides: it confirms every new break, computes the points that shards exchange, and proves every shared sequence
+* The minimizer searches with evm2 too, so that it keeps up with the finds
+* `--cluster-status` shows the engine of each shard. Shards with different engines can share a hub
+* Every 1000th sequence also runs in hevm, and a difference is printed (`engineCheck`)
+* Set `shrinkLimit: 1`: shrinking still runs in hevm and holds up the worker
+* With `--mcp true`, the line coverage is computed when somebody asks for it. Before, every find started it, which on a big suite took one core all the time. The first answer after a find is the one from before it
+
 ### Read a run with an agent
 
 `--cluster-mcp RUN` is a read-only MCP server for all shards of a run: their

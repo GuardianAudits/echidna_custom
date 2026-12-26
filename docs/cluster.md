@@ -57,6 +57,37 @@ other keys, with their defaults, are in
 The token comes from `tokenFile` or `ECHIDNA_CLUSTER_TOKEN`, never from the
 config file or the command line.
 
+## The engine
+
+If `echidna --version` ends with `with evm2`, the shards fuzz in evm2, a fast EVM
+written in Rust. Nothing has to be set for that: `engine: evm2` is the default of
+such a build, and `engine: hevm` in a YAML file takes it back for that shard. A
+build without evm2 runs hevm, and refuses a file that asks for `engine: evm2`.
+The column `ENGINE` of `--cluster-status` says what each shard really runs.
+
+evm2 only finds things. What a shard tells the others is established in hevm:
+
+- the points of a call, those of an import on arrival included, so shards with
+  different engines can work together
+- the target call of a minimization, and the whole final proof. The search runs
+  the calls before the target in evm2
+- every new break, from the start of its sequence. One that hevm does not see is
+  not recorded, but counted in the log: `hevm does not confirm the break in ...`
+- known breaks after `--cluster-sync`
+- the deployment, and calls that evm2 refuses, for example those with `ffi`
+
+Shrinking also runs in hevm, on the fuzz worker that found the failure, and that
+worker does nothing else until it is done. With evm2 this costs far more fuzzing
+than before. The hub's minimized sequence does not need it, so set
+`shrinkLimit: 1`.
+
+Every `engineCheck`-th sequence of a worker (default 1000) runs in hevm as well. A
+line `sequences checked in hevm, DIFFERENT` in a shard's log is a mistake in one of
+the engines and worth a report.
+
+evm2 keeps its state outside of the Haskell heap, so `-M` does not limit it. Leave
+room for that between `rts=-M...` and `mem=...` in the pool file.
+
 ## Breaks
 
 A handler often checks many invariants, but its Echidna test is over after the
