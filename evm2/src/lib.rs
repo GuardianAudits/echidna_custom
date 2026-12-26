@@ -201,7 +201,12 @@ impl Watcher {
             return self.give_up(interp, Unsupported::Cheatcode(selector));
         };
         match self.run_cheat(interp, message.depth - 1, cheat, &input) {
-            Ok(output) => Some(done(message.gas_limit + WARM, output)),
+            Ok(output) => {
+                // Without an answer to decode, Solidity first asks for the size
+                // of the cheatcodes' code, which is free in hevm too.
+                let asked = if output.is_empty() { WARM } else { 0 };
+                Some(done(message.gas_limit + WARM + asked, output))
+            }
             Err(why) => self.give_up(interp, why),
         }
     }
@@ -568,6 +573,9 @@ impl Machine {
         let state = self.evm.state_mut();
         for address in [tx.sender, tx.target, block.coinbase, CHEATCODE, CONSOLE] {
             state.prewarm(&address);
+        }
+        for precompile in (1..=0x11).chain([0x100]) {
+            state.prewarm(&Address::from_word(U256::from(precompile).into()));
         }
         self.missing.lock().unwrap().take();
         let lost = |_| Unsupported::Account(tx.target);

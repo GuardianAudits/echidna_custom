@@ -54,7 +54,8 @@ import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Coverage (CovEntry(..), recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Evm2
-import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
+import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult(Stop), getResult)
 
 type Contracts = Map (Expr EAddr) Contract
 
@@ -228,7 +229,7 @@ callEvm2 env evm2 slot entryOf tx vm0
       let run = withWords (input ready) $ \p n -> alloca $ \len -> do
             out <- c_machineCall worker.machine p n len
             size <- peek len
-            answer <- evalStateT (getAnswer env shared worker entryOf vm ready) out
+            answer <- evalStateT (getAnswer env shared worker entryOf tx vm ready) out
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
@@ -237,7 +238,7 @@ callEvm2 env evm2 slot entryOf tx vm0
       run
   | otherwise = pure (Left "kind of call")
   where
-    supported = tx.gasprice == 0 && not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
+    supported = not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
       && Map.member (LitAddr tx.dst) vm0.env.contracts
       && case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False }
     input ready = num (forceWord ready.block.number) . num (forceWord ready.block.timestamp)
@@ -251,9 +252,9 @@ data NoAnswer
   | Refused String
 
 getAnswer
-  :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
+  :: Env -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete -> VM Concrete
   -> Reader (Either NoAnswer (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-getAnswer env shared worker entryOf vm ready = word64 >>= \case
+getAnswer env shared worker entryOf tx vm ready = word64 >>= \case
   0 -> do
     reverted <- (== 1) <$> word64
     gasLeft <- word64
@@ -272,7 +273,10 @@ getAnswer env shared worker entryOf vm ready = word64 >>= \case
                     & #logs .~ reverse logs ++ ready.logs
                     & #burned .~ ready.burned + (ready.state.gas - gasLeft)
                     & #env .~ vm.env
-                    & #env % #contracts .~ contracts
+                    & #env % #contracts .~ Map.adjust (#balance %~ addGasMoney) (LitAddr tx.src) contracts
+        -- hevm pays the sender for the gas that is left, at the end of a call
+        -- that did not revert. It also pays refunds, which are not known here.
+        addGasMoney balance = Lit $ forceWord balance + tx.gasprice * fromIntegral gasLeft
         after
           | reverted = vm
               & #block .~ ready.block
@@ -442,9 +446,10 @@ noteTotals evm2 = do
     "evm2: totals" : [ "  " <> show n <> " x " <> what | (what, n) <- Map.toList notes ]
 
 -- | What differs, evm2 first and hevm second. Gas is left out: hevm counts it
--- a little differently, which only a contract that reads it can see.
-sameOutcome :: (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
-sameOutcome (r1, vm1) (r2, vm2) = concat
+-- a little differently, which only a contract that reads it can see. With gas
+-- prices it also shows in the balance of the senders, so that is left out then.
+sameOutcome :: Env -> (VMResult Concrete, VM Concrete) -> (VMResult Concrete, VM Concrete) -> [String]
+sameOutcome env (r1, vm1) (r2, vm2) = concat
   [ [ "result: " <> brief r1 <> " / " <> brief r2 | brief r1 /= brief r2 ]
   , [ "events: " <> show (length vm1.logs) <> " / " <> show (length vm2.logs) | vm1.logs /= vm2.logs ]
   , [ "time" | (vm1.block.timestamp, vm1.block.number) /= (vm2.block.timestamp, vm2.block.number) ]
@@ -459,13 +464,14 @@ sameOutcome (r1, vm1) (r2, vm2) = concat
     only who = Merge.mapMaybeMissing $ \a c -> if c.external || trivial c then Nothing else Just
       [ "only " <> who <> " has " <> show a <> ": balance " <> show (forceWord c.balance) <> ", "
         <> show (BS.length (codeOf c)) <> " bytes of code, " <> show (Map.size $ nonZero $ stored c) <> " slots" ]
+    paysGas a = env.cfg.txConf.maxGasprice > 0 && any ((a ==) . LitAddr) env.cfg.solConf.sender
     trivial c = forceWord c.balance == 0 && BS.null (codeOf c) && Map.null (nonZero $ stored c)
     nonZero = Map.filter (/= 0)
     both = Merge.zipWithMaybeMatched $ \a c d ->
       let (s, t) | c.external = (Map.intersection (stored c) (stored d), Map.intersection (stored d) (stored c))
                  | otherwise = (nonZero $ stored c, nonZero $ stored d)
           slots = Map.keys $ Map.filter id $ Merge.merge (Merge.mapMissing $ \_ _ -> True) (Merge.mapMissing $ \_ _ -> True) (Merge.zipWithMatched $ \_ -> (/=)) s t
-          diffs = [ "balance" | forceWord c.balance /= forceWord d.balance ]
+          diffs = [ "balance" | forceWord c.balance /= forceWord d.balance, not (paysGas a) ]
             ++ [ "nonce" | c.nonce /= d.nonce ] ++ [ "code" | codeOf c /= codeOf d ]
             ++ [ "slots " <> show (take 3 slots) <> " of " <> show (length slots) | not (null slots) ]
       in if null diffs then Nothing else Just [show a <> ": " <> d' | d' <- diffs]

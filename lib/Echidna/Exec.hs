@@ -116,11 +116,16 @@ execTxWith executeTx tx = do
     case tx.call of
       NoCall -> pure $ VMSuccess (ConcreteBuf "")
       _ -> do
+        #env % #contracts %= Map.map rememberStorage
         vmResult <- runFully
         handleErrorsAndConstruction vmResult vmBeforeTx
         fromEVM clearTStorages
         pure vmResult
   where
+  -- What a slot held when the transaction began decides what a write costs.
+  rememberStorage c
+    | ptrEq c.origStorage c.storage = c
+    | otherwise = c { origStorage = c.storage } :: Contract
   runFully = do
     config <- asks (.cfg)
     -- TODO: Is the latest block a good default? It makes fuzzing hard to reproduce. Rethink this.
@@ -330,7 +335,7 @@ execTxWithCovObserving observe slot tx = do
               vm' <- get
               now <- counts
               let missed = if grew' then Just (show (fst now - fst before) <> " instructions, " <> show (snd now - snd before) <> " jumps") else Nothing
-              liftIO $ noteCompared evm2 tx missed $ sameOutcome (r, after) (r', vm')
+              liftIO $ noteCompared evm2 tx missed $ sameOutcome env (r, after) (r', vm')
               -- Go on with evm2's end, so that the machine keeps its state and
               -- a mistake in it shows in one of the next calls.
               put after

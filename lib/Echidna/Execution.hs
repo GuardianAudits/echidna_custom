@@ -304,7 +304,7 @@ checkInHevm evm2 private = go (1 :: Int)
   go n vm ((tx, fast) : rest) = do
     answer <- tryAny $ do
       slow <- runReaderT (execTx vm tx) private
-      differences <- evaluate $ force $ sameOutcome fast slow
+      differences <- evaluate $ force $ sameOutcome private fast slow
       pure (differences, snd slow)
     case answer of
       Right ([], vm') -> go (n + 1) vm' rest
