@@ -9,8 +9,10 @@
 module Echidna.Cluster.Breaks
   ( newCollector
   , collectBreak
+  , onlyFor
   , collectMissed
   , failedAssertion
+  , failsAnAssertion
   , failedCall
   , describeFailure
   , lastOutcome
@@ -57,7 +59,7 @@ import Echidna.SymExec.Symbolic (forceBuf, forceWord)
 import Echidna.Test (checkETest)
 import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
-import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..))
+import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestType(..), TestValue(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 import Echidna.Unconfirmed (Dispute(..), askHevm, keepFirst)
 
@@ -73,10 +75,17 @@ newCollector vm tests conf = do
   replayed <- newTVarIO 0
   pure BreakCollector
     { shard = conf.shard, initialVm = vm
-    , handlerTests = Map.fromList
-        [ ((addr, selectorBytes (hashSig (encodeSig sig))), test) | test@EchidnaTest { testType = AssertionTest _ sig addr } <- tests ]
+    , handlerTests = byFunction tests
     , anyAssertion = listToMaybe [ test | test <- tests, isAnyAssertion test ]
     , known, pending, toMinimize, pendingMinimized, executed, replayed }
+
+byFunction :: [EchidnaTest] -> Map.Map (Addr, ByteString) EchidnaTest
+byFunction tests = Map.fromList
+  [ ((addr, selectorBytes (hashSig (encodeSig sig))), test) | test@EchidnaTest { testType = AssertionTest _ sig addr } <- tests ]
+
+-- | To look at a call by this test, which may say more about what is a failure.
+onlyFor :: EchidnaTest -> BreakCollector -> BreakCollector
+onlyFor test collector = collector { handlerTests = byFunction [test] }
 
 -- | The one test that looks for assertions in every other call.
 isAnyAssertion :: EchidnaTest -> Bool
@@ -155,12 +164,25 @@ failedAssertion collector callLogs tx vm = case tx.call of
   check' test = checkETest test vm >>= \case
     (BoolValue False, _) -> do
       dapp <- asks (.dapp)
-      pure $ Just (assertionHandler test, failedCall dapp callLogs vm)
+      asserted <- failsAnAssertion test vm
+      let failure = failedCall dapp callLogs vm
+      pure $ Just (assertionHandler test, if asserted then failure else
+        FailedCall { reason = Just $ "the invariant reverted: " <> fromMaybe failure.outcome failure.reason
+                   , outcome = failure.outcome, logs = failure.logs })
     _ -> pure Nothing
 
   assertionHandler test = case test.testType of
     AssertionTest _ sig _ -> encodeSig sig
     _ -> handlerOf tx
+
+-- | Of a call that fails this test: is it by an assertion, not by another revert?
+failsAnAssertion :: (MonadIO m, MonadReader Env m, MonadThrow m) => EchidnaTest -> VM Concrete -> m Bool
+failsAnAssertion test vm = case test.testType of
+  AssertionTest OnAssertionOrRevert sig addr -> do
+    (value, _) <- checkETest test { testType = AssertionTest OnAssertion sig addr } vm
+    -- the end of the call too: a stored state has no events any more
+    pure $ value == BoolValue False || "Panic(1)" `T.isPrefixOf` lastOutcome vm
+  _ -> pure True
 
 -- | Count a break, and report it if it is new here.
 recordBreak :: MonadIO m => BreakCollector -> Maybe Text -> FailedCall -> Text -> [Tx] -> m ()

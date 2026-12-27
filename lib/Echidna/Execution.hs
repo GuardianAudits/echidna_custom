@@ -35,7 +35,7 @@ import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..))
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
-import Echidna.Cluster.Breaks (collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
+import Echidna.Cluster.Breaks (onlyFor, collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked)
@@ -48,7 +48,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (AskInvariants(..), Rules(invariants), nameOf)
+import Echidna.Types.Core (Rules(invariants), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -494,18 +494,21 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
     forTests $ \testRef test ->
       unless (otherFunction lastCall test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
-    rule <- gets (.rules.invariants)
-    let reverted = case vm.result of Just (VMFailure _) -> True; _ -> False
-        asks = maybe False (\r -> r.afterReverts || not reverted) rule
-        due = maybe False (\r -> r.interval > 0 && made `mod` r.interval == 0) rule
+    interval <- gets (.rules.invariants)
+    let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
+        -- a call that reverted changes only the time. Foundry:
+        -- crates/evm/evm/src/executors/invariant/result.rs, can_continue
+        asBefore = interval == Just 1 && case (executedSoFar, vm.result) of
+          (tx : _, Just (VMFailure _)) -> tx.delay == (0, 0)
+          _ -> False
     -- before the next call is chosen: a core that chose one waits for its end
-    when (asks && due) $ askInvariants vm0 vm executedSoFar
+    when (due && not asBefore) $ askInvariants vm0 vm executedSoFar
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     chosen <- maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
       Nothing -> do
-        when (asks && not due) $ askInvariants vm0 vm executedSoFar
+        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
         pure ([], resetTxTransientState vm, eventDiffs)
       Just tx -> do
         (result, vm') <- execFunc vm tx
@@ -539,13 +542,15 @@ askInvariants vm0 vm soFar = do
   env <- ask
   slot <- gets (.covSlot)
   how <- gets (.nowRunning)
-  forTests $ \testRef test -> case (test.testType, test.state) of
-    (AssertionTest False signature@(name, _) addr, Open) | isInvariant signature -> do
+  let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
+  forTests $ \testRef open -> case (open.testType, open.state) of
+    (AssertionTest OnAssertion signature@(name, _) addr, Open) | isInvariant signature -> do
       let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
           whole = reverse $ question : soFar
+          test = open { testType = AssertionTest failsOn signature addr }
       (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
       updateOpenTest vm0 after whole testRef test
-      forM_ env.breakCollector $ \collector -> collectBreak collector how vm0 after.logs whole question after
+      forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) how vm0 after.logs whole question after
     _ -> pure ()
 
 -- | The test for the assertions of one function cannot fail after a call of a
@@ -554,7 +559,7 @@ askInvariants vm0 vm soFar = do
 -- in a contract with many functions.
 otherFunction :: Maybe TxCall -> EchidnaTest -> Bool
 otherFunction (Just (SolCall (called, _))) test
-  | AssertionTest False (name, _) _ <- test.testType = called /= name
+  | AssertionTest OnAssertion (name, _) _ <- test.testType = called /= name
 otherFunction _ _ = False
 
 forTests

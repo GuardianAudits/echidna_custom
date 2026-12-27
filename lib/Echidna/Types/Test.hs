@@ -52,10 +52,19 @@ instance Show TestValue where
   show (IntValue x)  = show x
   show NoValue       = ""
 
+-- | What of the function of an 'AssertionTest' is a failure
+data FailsOn
+  = OnAssertion
+  | OnRevert
+    -- ^ In Foundry mode: a revert of a test or an invariant
+  | OnAssertionOrRevert
+    -- ^ An invariant that a foundry worker asks, with 'foundryInvariantReverts'
+  deriving (Eq, Show)
+
 data TestType
   = PropertyTest Text Addr
   | OptimizationTest Text Addr
-  | AssertionTest Bool SolSignature Addr
+  | AssertionTest FailsOn SolSignature Addr
   | CallTest Text (DappInfo -> VM Concrete -> TestValue)
   | Exploration
 

@@ -225,7 +225,7 @@ targetsOf env vm = do
   let callable = [ (addr, NE.fromList rest) | (addr, signatures) <- all', let rest = NE.filter (/= fallback) signatures, not (null rest) ]
   contracts <- forM callable $ \(addr, signatures) -> do
     (_, source) <- lookupUsingCodehash env.codehashMap (vm.env.contracts Map.! LitAddr addr) env.dapp (snd <$> env.dapp.solcByHash)
-    pure (addr, source, NE.partition (isTarget besideEchidna source) signatures)
+    pure (addr, source, NE.partition (isTarget withViews source) signatures)
   -- a contract that has nothing else is fuzzed with what it has
   let few = [ (addr, source, some) | (addr, source, (some, _)) <- contracts, not (null some) ]
       used = if null few then [ (addr, source, some <> others) | (addr, source, (some, others)) <- contracts ] else few
@@ -234,19 +234,21 @@ targetsOf env vm = do
     , chosen = [ ((addr, NE.fromList signatures), declarations source signatures) | (addr, source, signatures) <- used ]
     , leftOut = if null few then [] else [ name | (_, _, (_, others)) <- contracts, (name, _) <- others ]
     }
-  where besideEchidna = Echidna `elem` kindsIn env.cfg.campaignConf.cores
+  where
+  withViews = fromMaybe (Echidna `notElem` kindsIn conf.cores) conf.foundryCallsViews
+  conf = env.cfg.campaignConf
 
 -- | Whether Foundry would call it in a test contract: not what it reserves for
 -- itself, and no function that cannot change the state (in Foundry:
 -- crates/evm/evm/src/executors/invariant/mod.rs, @select_selectors@, and
 -- crates/common/src/traits.rs, @is_reserved@). Here an assertion may stand in any
 -- function. So with foundry workers alone they do call views and what is named
--- like a test, except what has nothing to find.
+-- like a test, except what has nothing to find. 'foundryCallsViews' changes that.
 isTarget :: Bool -> Maybe SolcContract -> SolSignature -> Bool
-isTarget besideEchidna source signature@(name, inputs) = not $
+isTarget withViews source signature@(name, inputs) = not $
   isInvariant signature || lower `elem` ["beforetestsetup", "afterinvariant"] || (lower == "setup" && null inputs)
   || begins ["fixture"] || (null inputs && name `elem` forgeStd)
-  || besideEchidna && (onlyReads || begins ["test", "table", "invariant", "statefulFuzz"])
+  || not withViews && (onlyReads || begins ["test", "table", "invariant", "statefulFuzz"])
   where
   lower = T.toLower name
   begins = any (`T.isPrefixOf` name)

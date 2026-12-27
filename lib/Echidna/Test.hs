@@ -135,18 +135,18 @@ createTests m td ts seqLen r ss = case m of
   "optimization" ->
     map (\t -> createTest (OptimizationTest t r)) ts
   "assertion" ->
-    map (\s -> createTest (AssertionTest False s r))
+    map (\s -> createTest (AssertionTest OnAssertion s r))
         (filter (/= fallback) ss) ++ [createTest (CallTest "AssertionFailed(..)" checkAssertionTest)]
   "verification" ->
-    map (\s -> createTest (AssertionTest False s r)) (filter (/= fallback) ss)
+    map (\s -> createTest (AssertionTest OnAssertion s r)) (filter (/= fallback) ss)
   -- In foundry mode, seqLen distinguishes fuzz tests (seqLen == 1) from
   -- invariant tests (seqLen > 1), which determines how functions are filtered.
   "foundry" ->
     if seqLen == 1 then
-      map (\s -> createTest (AssertionTest True s r))
+      map (\s -> createTest (AssertionTest OnRevert s r))
         (filter (\(n, xs) -> T.isPrefixOf "test" n && not (null xs)) ss)
     else
-      map (\s -> createTest (AssertionTest True s r))
+      map (\s -> createTest (AssertionTest OnRevert s r))
           (filter (\(n, xs) -> T.isPrefixOf "invariant_" n || not (null xs)) ss)
   _ -> error validateTestModeError
   ++ (if td then [sdt, sdat] else [])
@@ -198,8 +198,8 @@ checkETestWith run test vm = case test.testType of
   Exploration -> pure (BoolValue True, vm) -- These values are never used
   PropertyTest n a -> checkProperty run vm n a
   OptimizationTest n a -> checkOptimization run vm n a
-  AssertionTest dt n a -> if dt then checkFoundryAssertion vm n a
-                                else checkStatefulAssertion vm n a
+  AssertionTest OnRevert n a -> checkFoundryAssertion vm n a
+  AssertionTest failsOn n a -> checkStatefulAssertion failsOn vm n a
   CallTest _ f -> checkCall vm f
 
 type RunCall m = VM Concrete -> Tx -> m (VMResult Concrete, VM Concrete)
@@ -258,11 +258,12 @@ checkOptimization run vm f a = do
 
 checkStatefulAssertion
   :: (MonadReader Env m, MonadThrow m)
-  => VM Concrete
+  => FailsOn
+  -> VM Concrete
   -> SolSignature
   -> Addr
   -> m (TestValue, VM Concrete)
-checkStatefulAssertion vm sig addr = do
+checkStatefulAssertion failsOn vm sig addr = do
   dappInfo <- asks (.dapp)
   let
     -- Whether the last transaction called the function `sig`.
@@ -282,7 +283,12 @@ checkStatefulAssertion vm sig addr = do
     -- Otherwise it passes if it doesn't cause an assertion failure.
     events = extractEvents False dappInfo vm
     eventFailure = not (null events) && (checkAssertionEvent events || checkPanicEvent "1" events)
-    isFailure = isCorrectTarget && (eventFailure || isAssertionFailure)
+    reverted = case vm.result of
+      Just (VMFailure AssumeCheatFailed) -> False
+      Just (VMFailure _) -> True
+      _ -> False
+    isFailure = isCorrectTarget
+      && (eventFailure || isAssertionFailure || (failsOn == OnAssertionOrRevert && reverted))
   pure (BoolValue (not isFailure), vm)
 
 checkFoundryAssertion

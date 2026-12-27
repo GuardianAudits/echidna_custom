@@ -81,13 +81,6 @@ data ValueRule = EchidnaValues | MedusaValues
 data Build = EchidnaMutators | MedusaStrategies
   deriving (Eq, Show)
 
-data AskInvariants = AskInvariants
-  { interval     :: !Int
-    -- ^ After every so many calls of a sequence, and after its last one. With 0 only then.
-  , afterReverts :: !Bool
-    -- ^ Also after a call that reverted: only the time can have changed
-  } deriving (Eq, Show)
-
 data Rules = Rules
   { decide      :: !Decide
   , keep        :: !Keep
@@ -101,8 +94,9 @@ data Rules = Rules
   , freshShare  :: !Double
     -- ^ The share of sequences that take no call from the corpus
   , build       :: !Build
-  , invariants  :: !(Maybe AskInvariants)
-    -- ^ Whether the invariants, see 'isInvariant', are asked after the calls
+  , invariants  :: !(Maybe Int)
+    -- ^ With a number the invariants, see 'isInvariant', are asked after every
+    -- so many calls of a sequence and after its last one. With 0 only then.
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -135,9 +129,7 @@ rulesOf Medusish = Rules
 rulesOf Foundry = (rulesOf Echidna)
   { decide = CallByCall
   , newRule = NewToAll
-    -- crates/config/src/invariant.rs, check_interval, and
-    -- crates/evm/evm/src/executors/invariant/result.rs, can_continue
-  , invariants = Just AskInvariants { interval = 1, afterReverts = False }
+  , invariants = Just 1       -- crates/config/src/invariant.rs, check_interval
   }
 
 -- | The names for `switchesOff`. Each sets one rule back to that of an

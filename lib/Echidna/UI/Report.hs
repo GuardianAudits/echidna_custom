@@ -1,7 +1,7 @@
 module Echidna.UI.Report where
 
 import Control.Monad (forM)
-import Control.Monad.Reader (MonadReader, MonadIO (liftIO), asks, ask)
+import Control.Monad.Reader (MonadReader, MonadIO (liftIO), asks, ask, runReaderT)
 import Data.Foldable (toList)
 import Data.IORef (readIORef, atomicModifyIORef')
 import Data.List (intercalate, nub)
@@ -18,6 +18,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types (W256, VM(labels), VMType(Concrete), Addr, Expr (LitAddr), Contract(..))
 
 import Echidna.ABI (GenDict(..), encodeSig)
+import Echidna.Cluster.Breaks (failsAnAssertion, lastOutcome)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalCoverageReport)
 import Echidna.Pretty (ppTxCall)
 import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
@@ -303,8 +304,12 @@ ppTests tests = do
         status <- ppTS t.state t.result (fromJust t.vm) t.reproducer
         pure $ Just (T.unpack n <> ": " <> status)
       AssertionTest _ s _ -> do
-        status <- ppTS t.state t.result (fromJust t.vm) t.reproducer
-        pure $ Just (T.unpack (encodeSig s) <> ": " <> status)
+        let vm = fromJust t.vm
+        status <- ppTS t.state t.result vm t.reproducer
+        env <- ask
+        asserted <- if didFail t then liftIO $ runReaderT (failsAnAssertion t vm) env else pure True
+        pure $ Just (T.unpack (encodeSig s) <> ": " <> status
+          <> if asserted then "" else "\n  No assertion failed, the invariant reverted: " <> T.unpack (lastOutcome vm) <> "\n")
       OptimizationTest n _ -> do
         status <- ppOPT t.state (fromJust t.vm) t.reproducer
         pure $ Just (T.unpack n <> ": max value: " <> show t.value <> "\n" <> status)

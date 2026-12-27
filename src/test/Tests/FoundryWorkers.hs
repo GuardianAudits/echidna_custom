@@ -3,11 +3,12 @@ module Tests.FoundryWorkers (foundryWorkerTests) where
 
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, tryReadMVar)
 import Control.Concurrent.STM (newBroadcastTChanIO)
+import Control.Monad.Reader (runReaderT)
 import Control.Monad (forM_, replicateM, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
-import Data.List (isPrefixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Map qualified as Map
 import Data.Maybe (isJust)
 import Data.Primitive.PrimVar (readPrimVar)
@@ -38,7 +39,7 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.World (World(..))
-import Echidna.UI.Report (ppTroubles)
+import Echidna.UI.Report (ppTests, ppTroubles)
 import Echidna.Config (defaultConfig)
 import Tests.Cores (prepare, prepareFor)
 
@@ -167,14 +168,28 @@ foundryWorkerTests = testGroup "Foundry workers"
       assertBool "a failure without the calls before the saved state" $ all ((> 110) . length) long
       -- both kinds of workers replay such a sequence whole when they start
       forM_ [Foundry, Echidna] $ \kind -> replayed kind "Deep" long >>= failures . fst >>= (@?= ["deep"])
-  , testCase "what Foundry does not call is left out, views only beside an echidna worker" $
-      forM_ [([Foundry], []), ([Echidna, Foundry], ["testLook", "look"])] $ \(cores, more) -> do
-        (env, vm, _) <- prepare "cores/Foundry.sol" "Reserved" Hevm $ \conf -> conf { cores }
+  , testCase "what Foundry does not call is left out, views only beside an echidna worker" $ do
+      let views = ["testLook", "look"]
+      forM_ [([Foundry], Nothing, []), ([Foundry], Just False, views), ([Echidna, Foundry], Nothing, views)] $ \(cores, foundryCallsViews, more) -> do
+        (env, vm, _) <- prepare "cores/Foundry.sol" "Reserved" Hevm $ \conf -> conf { cores, foundryCallsViews }
         targets <- targetsOf env vm
         sort targets.leftOut @?= sort (["setUp", "IS_TEST", "fixtureAmount", "invariant_small", "invariant_view"] <> more)
         length (concat [ toList signatures | (_, signatures) <- targets.callable ]) @?= 8
   , withCores "invariants are asked after every call, and are the last one of the failing sequence" $
       finds "assertion" "Reserved" 1 callsOf [("invariant_small", ["add", "invariant_small"]), ("invariant_view", ["add", "invariant_view"])]
+  , withCores "another revert of an invariant is a failure only with foundryInvariantReverts" $
+      forM_ [(False, []), (True, ["invariant_share"])] $ \(on, failed) -> do
+        (env, _) <- fuzzed "Divides" 1 5000 $ \conf -> conf { foundryInvariantReverts = on }
+        failures env >>= (@?= failed)
+        tests <- traverse readIORef env.testRefs
+        report <- runReaderT (ppTests tests) env
+        assertBool report $ on == ("No assertion failed, the invariant reverted: Panic" `isInfixOf` report)
+  , withCores "a failed assertion is not called another revert" $ do
+      (env, _) <- fuzzed "Reserved" 1 1000 $ \conf -> conf { foundryInvariantReverts = True }
+      tests <- traverse readIORef env.testRefs
+      report <- runReaderT (ppTests tests) env
+      failures env >>= (@?= ["invariant_small", "invariant_view"]) . sort
+      assertBool report $ not ("the invariant reverted" `isInfixOf` report)
   , withCores "an interval of 0 asks them only after the last call" $ do
       (env, _) <- fuzzed "Reserved" 1 1000 $ \conf -> conf { foundryCheckInterval = 0, shrinkLimit = 0 }
       tests <- traverse readIORef env.testRefs

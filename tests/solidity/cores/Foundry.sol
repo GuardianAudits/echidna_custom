@@ -145,6 +145,15 @@ contract Reserved {
     function invariant_view() external view { assert(sum == 0); }
 }
 
+// An invariant that fails only as Foundry sees it: by a division by zero.
+contract Divides {
+    uint256 public sum = 1;
+
+    function add(uint8 n) external { require(n > 100); sum = 0; }
+    function handler(uint8 n) external { sum = 100 / uint256(n % 2); }
+    function invariant_share() external { require(1 / sum <= 1); }
+}
+
 // Calls that no engine here can run: evm2 leaves them to hevm because it does not
 // know the cheatcode, and hevm lacks some of the precompiled contracts.
 contract Precompiled {
