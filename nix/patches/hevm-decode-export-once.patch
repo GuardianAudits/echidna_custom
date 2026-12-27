@@ -1,0 +1,22 @@
+--- a/src/EVM/Solidity.hs
++++ b/src/EVM/Solidity.hs
+@@ -53,6 +53,7 @@
+ import Control.Applicative
+ import Control.Monad
+ import Control.Monad.IO.Unlift
++import Data.Aeson (decodeStrict)
+ import Data.Aeson.Text qualified as AesonText
+ import Data.Aeson.Types
+ import Data.Aeson.Optics
+@@ -564,7 +565,10 @@
+ 
+ -- TODO: deprecate me soon
+ readCombinedJSON :: Text -> Either BytecodeReadingError BuildArtifacts
+-readCombinedJSON json = do
++readCombinedJSON text = do
++  -- decoded once for all: with the syntax trees of solc it can have many
++  -- megabytes, and a key of a Text decodes the whole of it each time
++  json <- maybeToEither (MissingOrInvalidJsonField "contracts") (decodeStrict (encodeUtf8 text) :: Maybe Value)
+   rawContracts <- maybeToEither (MissingOrInvalidJsonField "contracts") (json ^? key "contracts" % _Object)
+   contracts <- Map.traverseWithKey extractContract $ KeyMap.toMapText rawContracts
+   sources <- maybeToEither (MissingOrInvalidJsonField "sourceList") $ toList . fmap (preview _String) <$> json ^? key "sourceList" % _Array

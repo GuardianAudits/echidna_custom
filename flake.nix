@@ -90,6 +90,7 @@
               ./nix/patches/hevm-touched-accounts-set.patch
               ./nix/patches/hevm-more-precompiles.patch
               ./nix/patches/hevm-clock-cheatcodes.patch
+              ./nix/patches/hevm-decode-export-once.patch
             ] ++ extraPatches;
           }) { secp256k1 = pkgs.secp256k1; })
           ([
