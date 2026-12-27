@@ -14,19 +14,22 @@ module Echidna.Foundry
   , Next(..)
   , endRun
   , importSequence
+  , shareOf
   , numbersOf
   -- * For the tests
   , functionsOf
   , targetsOf
   , decodeCall
   , calldataOf
-  , withoutWaits
+  , onlyCalls
   ) where
 
 import Control.Exception (bracket, throwIO)
 import Control.Monad (forM, void)
+import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (evalStateT)
 import Data.Binary.Get (runGetOrFail)
+import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
@@ -35,14 +38,14 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Vector qualified as V
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import Foreign (Ptr, alloca, intPtrToPtr, peek)
 import Foreign.C.Types (CSize)
 
@@ -56,6 +59,7 @@ import Echidna.ABI qualified as Echidna (abiCalldata)
 import Echidna.Evm2 (startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
+import Echidna.Exec (execTx)
 import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.Transaction (callableContracts)
@@ -64,7 +68,7 @@ import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), coreOf)
 import Echidna.Types.Evm2 (Core, Shared(..), Worker(..))
 import Echidna.Types.Signature (ContractA, SolSignature)
-import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.Types.World (World(..))
 import Echidna.Worker (pushCampaignEvent)
@@ -74,7 +78,12 @@ data FoundryCore = FoundryCore
   , worker    :: Worker
     -- ^ The machine in which the calls run
   , functions :: Functions
+  , place     :: (Int, Int)
+    -- ^ Its number among the foundry workers, and how many these are
   , senders   :: Set Addr
+  , gone      :: Tx -> Bool
+    -- ^ Is it a call of a function that the contract no longer has? In a corpus
+    -- of an older version there are many. They do nothing but revert.
   , gasOfCall :: Word64
   , works     :: IORef Bool
     -- ^ Until it fails
@@ -103,10 +112,14 @@ newCore env number vm seed = do
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
   works <- newIORef True
+  whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst . fst) targets
   pure FoundryCore
     { core, worker, works
     , functions = functionsOf [contract | (contract, _) <- targets]
+    , place = placeOf env number
     , senders = env.world.senders
+    , gone = \tx -> maybe False (Set.notMember $ selectorOf $ calldataOf tx.call) (Map.lookup tx.dst whole)
+        && BS.length (calldataOf tx.call) >= 4
     , gasOfCall = env.cfg.txConf.txGas
     , report = pushCampaignEvent env . WorkerEvent number FuzzWorker . Log
     }
@@ -122,7 +135,7 @@ freeCore foundry = do
 -- one of three or more a work of their own, so they are counted among themselves.
 settings :: Env -> Int -> Int -> Words
 settings env number seed =
-  word number' . word (length foundryWorkers) . num (fromIntegral seed) . word env.cfg.campaignConf.seqLen
+  word place . word count . num (fromIntegral seed) . word env.cfg.campaignConf.seqLen
   . limit 32 txConf.maxTimeDelay . limit 32 txConf.maxBlockDelay
   . (1 :) . num txConf.maxValue
   . limit 64 txConf.maxGasprice
@@ -131,14 +144,38 @@ settings env number seed =
   . word 0                      -- values to make as large as possible
   where
     txConf = env.cfg.txConf
-    foundryWorkers = [w | w <- [0 .. getNFuzzWorkers env.cfg.campaignConf - 1], coreOf env.cfg.campaignConf.cores w == Foundry]
-    number' = length $ takeWhile (< number) foundryWorkers
+    (place, count) = placeOf env number
     nothing = word 0
     no = word 0
     -- a limit of 0 is that there is none of it: no waits, no gas price
     limit :: Int -> W256 -> Words
     limit bits n | n == 0 = nothing
                  | otherwise = (1 :) . (fromIntegral (min n (2 ^ bits - 1)) :)
+
+-- | All functions of a contract whose source is known and that has no fallback
+-- function: a call of a function that it does not have reverts without a reason.
+functionsWithoutFallback :: Env -> VM Concrete -> Addr -> IO (Maybe (Addr, Set FunctionSelector))
+functionsWithoutFallback env vm addr = do
+  (_, source) <- lookupUsingCodehash env.codehashMap (vm.env.contracts Map.! LitAddr addr) env.dapp (snd <$> env.dapp.solcByHash)
+  let own = Set.fromList [ hashSig $ encodeSig (m.name, snd <$> m.inputs) | m <- foldMap (Map.elems . (.abiMap)) source ]
+      missing = head' [ n | n <- [maxBound :: Word32, maxBound - 1 ..], Set.notMember (FunctionSelector n) own ]
+      calldata = BS.pack [ fromIntegral (missing `shiftR` bits) | bits <- [24, 16, 8, 0] ]
+      probe = (basicTx "" [] (head' $ toList env.world.senders) addr env.cfg.txConf.txGas (0, 0)) { call = SolCalldata calldata }
+  (result, _) <- runReaderT (execTx vm probe) env
+  pure $ case (source, result) of
+    (Just _, VMFailure (Revert (ConcreteBuf ""))) -> Just (addr, own)
+    _ -> Nothing
+  where head' = NE.head . NE.fromList
+
+selectorOf :: ByteString -> FunctionSelector
+selectorOf = FunctionSelector . BS.foldl' (\n b -> n * 256 + fromIntegral b) 0 . BS.take 4
+
+-- | The number of a foundry worker among those of its kind, and how many there are.
+placeOf :: Env -> Int -> (Int, Int)
+placeOf env number = (length $ takeWhile (< number) ofKind, length ofKind)
+  where
+    ofKind = [w | w <- [0 .. getNFuzzWorkers conf - 1], coreOf conf.cores w == Foundry]
+    conf = env.cfg.campaignConf
 
 -- | The contracts that an echidna worker would call too, each with its functions
 -- and events as Solidity writes them. The fallback function has no signature.
@@ -216,20 +253,31 @@ endRun foundry = void $ fromCore foundry (c_coreEnd foundry.core 1) (const $ pur
 
 numbersOf :: FoundryCore -> IO (Maybe CoreNumbers)
 numbersOf foundry = fromCore foundry (c_coreStats foundry.core) $ const $
-  CoreNumbers <$> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int
+  CoreNumbers <$> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int
 
--- | Give the core a sequence of the corpus folder, which is then the next run,
--- of so many calls. 'Nothing' if it cannot be one: it is empty, too long, or has
--- a call that the core does not make.
-importSequence :: FoundryCore -> [Tx] -> IO (Maybe Int)
-importSequence foundry txs = case withoutWaits txs of
-  Just calls | all possible calls -> withWords (list putCall calls) $ \p n -> do
-    taken <- fromCore foundry (c_coreImport foundry.core p n) (const word64)
-    pure $ if taken == Just 1 then Just (length calls) else Nothing
-  _ -> pure Nothing
+-- | Give the core a sequence of the corpus folder. The workers replay them all
+-- together, before their own runs. The text says why the core cannot take it.
+importSequence :: FoundryCore -> [Tx] -> IO (Either Text ())
+importSequence foundry txs = case onlyCalls foundry.gone txs of
+  Nothing -> pure $ Left "it creates a contract"
+  Just [] -> pure $ Left "it has no calls"
+  Just calls -> do
+    taken <- withWords (list putCall calls) $ \p n ->
+      fromCore foundry (c_coreImport foundry.core p n) (const $ (== 1) <$> word64)
+    pure $ if taken == Just True then Right () else Left $ whyNot calls
   where
-    possible tx = Set.member tx.src foundry.senders && isFunction (decodeCall foundry.functions tx.dst $ calldataOf tx.call)
-    isFunction = \case { SolCall _ -> True; _ -> False }
+  whyNot calls = case filter (not . possible) calls of
+    tx : _ -> "of a call that is not one of its own: " <> nameOf tx.call <> " from " <> T.pack (show tx.src)
+    [] -> "it has " <> T.pack (show $ length calls) <> " calls"
+  possible tx = Set.member tx.src foundry.senders && Map.member (tx.dst, selectorOf $ calldataOf tx.call) foundry.functions
+  nameOf = \case
+    SolCall (name, args) -> encodeSig (name, abiValueType <$> args)
+    other -> "calldata " <> T.pack (show $ ByteStringS $ BS.take 4 $ calldataOf other)
+
+-- | This worker's part of something that the foundry workers divide.
+shareOf :: FoundryCore -> [a] -> [a]
+shareOf foundry things = [ thing | (n, thing) <- zip [0 ..] things, n `mod` count == number ]
+  where (number, count) = foundry.place
 
 -- | Ask the core, if it did not fail before. The first failure is reported.
 fromCore :: FoundryCore -> (Ptr CSize -> IO (Ptr Word64)) -> (Word64 -> Reader a) -> IO (Maybe a)
@@ -242,16 +290,17 @@ fromCore foundry function continue = readIORef foundry.works >>= \case
       foundry.report $ "The Foundry core failed, from now on this worker is like an echidna worker: " <> T.unpack why
       pure Nothing
 
--- | The core has no waits without a call, so each goes to the call after it. It
--- has no calls that create a contract either.
-withoutWaits :: [Tx] -> Maybe [Tx]
-withoutWaits = go (0, 0)
+-- | The core knows no transactions without a call. Their waits go to the next
+-- call, and so do those of calls that are left out. 'Nothing' if a contract is created.
+onlyCalls :: (Tx -> Bool) -> [Tx] -> Maybe [Tx]
+onlyCalls leftOut = go (0, 0)
   where
     go _ [] = Just []
     go (time, blocks) (tx : rest) = case tx.call of
       NoCall -> go delay rest
       SolCreate _ -> Nothing
-      _ -> (tx { delay } :) <$> go (0, 0) rest
+      _ | leftOut tx -> go delay rest
+        | otherwise -> (tx { delay } :) <$> go (0, 0) rest
       where delay = (time + fst tx.delay, blocks + snd tx.delay)
 
 -- * Calls
@@ -282,9 +331,8 @@ calldataOf = \case
 -- encoded again stays as it is.
 decodeCall :: Functions -> Addr -> ByteString -> TxCall
 decodeCall functions dst calldata = fromMaybe (SolCalldata calldata) $ do
-  let (first, encoded) = BS.splitAt 4 calldata
-      selectorOf = BS.foldl' (\n b -> n * 256 + fromIntegral b) 0
-  (name, types) <- Map.lookup (dst, FunctionSelector $ selectorOf first) functions
+  (name, types) <- Map.lookup (dst, selectorOf calldata) functions
+  let encoded = BS.drop 4 calldata
   case runGetOrFail (getAbi $ AbiTupleType $ V.fromList types) (LBS.fromStrict encoded) of
     Right (_, _, args@(AbiTuple values)) | encodeAbiValue args == encoded -> Just $ SolCall (name, V.toList values)
     _ -> Nothing

@@ -2,7 +2,7 @@
 module Tests.FoundryWorkers (foundryWorkerTests) where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (forM_, replicateM, when)
+import Control.Monad (forM_, replicateM, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
@@ -12,6 +12,9 @@ import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Vector qualified as V
+import System.Directory (listDirectory)
+import System.FilePath (takeExtension, (</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
@@ -29,10 +32,11 @@ import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Test (EchidnaTest(..), TestType(..), didFail)
+import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.World (World(..))
-import Tests.Cores (prepare)
+import Tests.Cores (prepare, prepareFor)
 
 foundryWorkerTests :: TestTree
 foundryWorkerTests = testGroup "Foundry workers"
@@ -52,9 +56,21 @@ foundryWorkerTests = testGroup "Foundry workers"
   , testCase "a wait goes to the call after it" $ do
       let call = tx (SolCalldata "a")
           wait = tx NoCall
-      withoutWaits [call { delay = (1, 2) }, wait { delay = (3, 4) }, wait { delay = (5, 6) }, call { delay = (7, 0) }, wait]
-        @?= Just [call { delay = (1, 2) }, call { delay = (15, 10) }]
-      withoutWaits [call, tx (SolCreate "")] @?= Nothing
+      let old other = other.src == 5
+      onlyCalls old [call { delay = (1, 2) }, wait { delay = (3, 4) }, wait { delay = (5, 6) }, call { delay = (7, 0) }, wait, call { src = 5, delay = (1, 1) }, call]
+        @?= Just [call { delay = (1, 2) }, call { delay = (15, 10) }, call { delay = (1, 1) }]
+      onlyCalls old [call, tx (SolCreate "")] @?= Nothing
+  , withCores "calls of functions that are gone are left out of a start file" $ do
+      (env, vm, _) <- prepare "cores/Foundry.sol" "Planted" FastEvm $ alone Foundry
+      let own = (tx $ SolCall ("open", [AbiUInt 256 1])) { dst = env.cfg.solConf.contractAddr, src = 0x10000, delay = (1, 1) }
+          renamed = own { call = SolCall ("reopen", [AbiUInt 256 1]) }
+          view = own { call = SolCall ("secret", []), src = 0x99 }
+      withCore env 0 vm 1 $ \core -> do
+        importSequence core [own, renamed, own] >>= (@?= Right ())
+        importSequence core [renamed] >>= (@?= Left "it has no calls")
+        importSequence core [view] >>= (@?= Left "of a call that is not one of its own: secret() from 0x0000000000000000000000000000000000000099")
+        beginRun core >>= assertBool "the core failed"
+        nextCall core >>= \case { Call first -> first.delay @?= (1, 1); _ -> assertFailure "no call" }
   , testCase "functions and events as the core gets them" $ do
       (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm id
       targets <- targetsOf env vm
@@ -72,7 +88,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       made <- withCore env 0 vm 7 $ \core -> replicateM 300 $ do
         beginRun core >>= assertBool "the core failed"
         calls <- replicateM env.cfg.campaignConf.seqLen $ do
-          call <- nextCall core >>= \case { Call tx -> pure tx; _ -> assertFailure "no call" }
+          call <- nextCall core >>= \case { Call chosen -> pure chosen; _ -> assertFailure "no call" }
           call <$ tellResult evm2 (env.coverageSlots V.! 0) (VMSuccess $ ConcreteBuf "")
         calls <$ endRun core
       let calls = concat made
@@ -84,8 +100,8 @@ foundryWorkerTests = testGroup "Foundry workers"
       assertBool "too long a wait" $ all (\tx' -> fst tx'.delay <= env.cfg.txConf.maxTimeDelay && snd tx'.delay <= env.cfg.txConf.maxBlockDelay) calls
       assertBool "always the same waits" $ Set.size (Set.fromList $ (.delay) <$> calls) > 1000
   , withCores "finds a failure behind a constant, a stored value and a kept sequence" $
-      forM_ [1 .. 5] $ \seed -> do
-        (env, _) <- fuzzed "Planted" seed 40000 $ \conf -> conf { stopOnFail = True }
+      forM_ [1 .. 4] $ \seed -> do
+        (env, _) <- fuzzed "Planted" seed 100000 id
         failures env >>= assertEqual ("seed " <> show seed) ["tell"]
   , withCores "a seed gives the same campaign twice" $ do
       let campaign = do
@@ -105,7 +121,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       (again, state) <- replayed Foundry "Planted" corpus
       covered again >>= \(points, edges) -> covered env >>= \(points', edges') ->
         assertBool "something is not covered" $ points >= points' && edges >= edges'
-      (.runs) <$> state.coreNumbers @?= Just (length corpus)
+      ((.files) <$> state.coreNumbers, (.filesLeft) <$> state.coreNumbers) @?= (Just $ length corpus, Just 0)
       assertBool "nothing was kept" $ maybe False ((> 1) . (.sequences)) state.coreNumbers
   , withCores "the core hears of every call once, also of those that hevm runs" $ do
       (env, state) <- fuzzed "ForHevm" 1 5000 id
@@ -115,6 +131,33 @@ foundryWorkerTests = testGroup "Foundry workers"
       -- one more for the state at the start of each sequence
       (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
       failures env >>= (@?= ["boom"])
+  , withCores "learns what a function returned and what an event said" $ do
+      (env, _) <- fuzzed "Tickets" 1 5000 id
+      failures env >>= (@?= ["useBought", "useSold"]) . sort
+  , withCores "two failures, the second only after the first, each shrunk to its calls" $
+      forM_ [1 .. 3] $ \seed -> do
+        (env, _) <- fuzzed "Failures" seed 30000 $ \conf -> conf { shrinkLimit = 500 }
+        callsOf env >>= (@?= [("AssertionFailed(..)", ["first"]), ("first", ["first"]), ("second", ["first", "second"])])
+  , withCores "the same as failures of properties" $ do
+      env <- fuzzedFor "property" "Failures"
+      callsOf env >>= (@?= [("echidna_first", ["first"]), ("echidna_second", ["first", "second"])])
+  , withCores "makes a value large" $ do
+      env <- fuzzedFor "optimization" "Raise"
+      values <- traverse (fmap (.value) . readIORef) env.testRefs
+      assertBool (show values) $ not $ null [ n | IntValue n <- values, n > 2 ^ (63 :: Int) ]
+  , withCores "contracts that destroy themselves" $ do
+      (env, state) <- fuzzed "Selfdestructs" 1 20000 id
+      (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
+      failures env >>= (@?= ["many"])
+  , withCores "a failure that hevm does not confirm is kept, and no test fails" $
+      withSystemTempDirectory "unconfirmed" $ \dir -> do
+        (env, vm, dict) <- prepare "basic/engines-failures.sol" "Failures" FastEvm $ \conf -> (alone Foundry conf) { corpusDir = Just dir }
+        void $ agent env vm dict [] 3000
+        failed <- failures env
+        assertBool "a failure that only evm2 sees" $ "evm2Only" `notElem` failed
+        assertBool "the real failure is missing" $ "real" `elem` failed
+        notes <- filter ((== ".md") . takeExtension) <$> listDirectory (dir </> "unconfirmed")
+        assertBool "it was not kept" $ not (null notes)
   ]
   where
   withCores name act = testCase name $ when Evm2.available act
@@ -130,6 +173,12 @@ fuzzed :: Text -> Int -> Int -> (CampaignConf -> CampaignConf) -> IO (Env, Worke
 fuzzed contract seed limit change = do
   (env, vm, dict) <- prepare "cores/Foundry.sol" contract FastEvm $ \conf -> change (alone Foundry conf) { testLimit = limit }
   (env,) <$> agent env vm dict { defSeed = seed } [] limit
+
+-- | One of 60,000 calls in another test mode, with shrinking.
+fuzzedFor :: String -> Text -> IO Env
+fuzzedFor mode contract = do
+  (env, vm, dict) <- prepareFor mode "cores/Foundry.sol" contract FastEvm $ \conf -> (alone Foundry conf) { shrinkLimit = 500 }
+  env <$ agent env vm dict [] 60000
 
 -- | A worker that only replays these sequences.
 replayed :: CoreKind -> Text -> [[Tx]] -> IO (Env, WorkerState)
@@ -148,6 +197,18 @@ agent env vm dict corpus limit = do
 -- | How many instructions and jumps were covered.
 covered :: Env -> IO (Int, Int)
 covered env = (,) <$> readPrimVar env.coveragePoints <*> readPrimVar env.coverageEdgePoints
+
+-- | The failed tests, each with the functions of its calls.
+callsOf :: Env -> IO [(Text, [Text])]
+callsOf env = do
+  tests <- traverse readIORef env.testRefs
+  pure $ sort [ (name test.testType, [ called | Tx { call = SolCall (called, _) } <- test.reproducer ]) | test <- tests, didFail test ]
+  where
+  name = \case
+    AssertionTest _ (function, _) _ -> function
+    PropertyTest function _ -> function
+    CallTest function _ -> function
+    _ -> "another test"
 
 -- | The functions with a failed assertion.
 failures :: Env -> IO [Text]

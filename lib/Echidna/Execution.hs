@@ -66,13 +66,13 @@ replayCorpus
   -> VM Concrete -- ^ VM to start replaying from
   -> [(FilePath, IO (Maybe [Tx]))] -- ^ corpus to replay
   -> m ()
-replayCorpus publishState vm = replayCorpusWith vm $ \_ txSeq ->
+replayCorpus publishState vm = replayCorpusWith vm $ \txSeq ->
   void $ callseqWithStateFlush publishState vm txSeq True
 
--- | 'replayCorpus' with another way to run a sequence, which also gets its number
+-- | 'replayCorpus' with another way to run a sequence
 replayCorpusWith
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
-  => VM Concrete -> (Int -> [Tx] -> m ()) -> [(FilePath, IO (Maybe [Tx]))] -> m ()
+  => VM Concrete -> ([Tx] -> m ()) -> [(FilePath, IO (Maybe [Tx]))] -> m ()
 replayCorpusWith vm replay txSeqs =
   forM_ (zip [1..] txSeqs) $ \(i, (file, readTxs)) -> liftIO readTxs >>= \case
     Nothing -> pushWorkerEvent (Log ("Not a readable transaction sequence, skipped: " <> file))
@@ -82,7 +82,7 @@ replayCorpusWith vm replay txSeqs =
               List.filter (\case Tx { call = NoCall } -> False; _ -> True) txSeq
       case maybeFaultyTx of
         Nothing -> do
-          replay i txSeq
+          replay txSeq
           pushWorkerEvent (TxSequenceReplayed file i (length txSeqs))
         Just faultyTx ->
           pushWorkerEvent (TxSequenceReplayFailed file faultyTx)

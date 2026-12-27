@@ -209,6 +209,14 @@ data CoreNumbers = CoreNumbers
     -- ^ values, without the addresses
   , addresses   :: !Int
   , savedStates :: !Int
+  , passedOn    :: !Int
+    -- ^ finds that went to the other foundry workers
+  , received    :: !Int
+  , dropped     :: !Int
+    -- ^ finds of others that came too fast
+  , filesLeft   :: !Int
+    -- ^ files of the start corpus that this core does not know yet
+  , files       :: !Int
   } deriving (Eq, Show)
 
 -- | The state of a fuzzing campaign.
@@ -226,9 +234,6 @@ data WorkerState = WorkerState
     -- ^ How this worker chooses calls and what it keeps
   , coreNumbers :: !(Maybe CoreNumbers)
     -- ^ Of a foundry worker, after its last run
-  , replaying   :: !(Maybe (Int, Int))
-    -- ^ How many sequences of the start corpus a foundry worker has replayed,
-    -- and of how many. 'Nothing' when it is done.
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -257,7 +262,6 @@ initialWorkerState =
               , core = Echidna
               , rules = rulesOf Echidna
               , coreNumbers = Nothing
-              , replaying = Nothing
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0

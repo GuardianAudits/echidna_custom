@@ -9,7 +9,7 @@ module Echidna.Agent.Fuzzer where
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (atomically, tryReadTChan, dupTChan, putTMVar)
 import Control.Exception (finally)
-import Control.Monad (foldM, replicateM, void, forM_, unless, when)
+import Control.Monad (forM, foldM, replicateM, void, forM_, unless, when)
 import Control.Monad.Reader (runReaderT, liftIO, asks, MonadReader, ask)
 import Control.Monad.State.Strict (runStateT, get, gets, modify', MonadState)
 import Control.Monad.Random.Strict (evalRandT, MonadRandom, RandT, getRandom, getRandomR)
@@ -41,7 +41,7 @@ import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
 import Echidna.Execution (replayCorpus, replayCorpusWith, callseqDeciding, callseqWithStateFlush, updateTests)
-import Echidna.Foundry (FoundryCore, Next(..), beginRun, endRun, importSequence, nextCall, numbersOf, withCore)
+import Echidna.Foundry (FoundryCore, Next(..), beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Shrink (shrinkTest)
@@ -51,7 +51,7 @@ import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
-import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
+import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (CoreKind(..), coreOf)
 import Echidna.Types.Corpus (Corpus)
@@ -60,7 +60,7 @@ import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen,
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
 import qualified Echidna.Types.Worker as Worker
-import Echidna.Worker (pushCampaignEvent)
+import Echidna.Worker (pushWorkerEvent, pushCampaignEvent)
 
 instance (MonadThrow m) => MonadThrow (RandT g m) where
   throwM = lift . throwM
@@ -102,7 +102,6 @@ instance Agent FuzzerAgent where
           , core
           , rules = rulesFor env.cfg.campaignConf core
           , coreNumbers = Nothing
-          , replaying = Nothing
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0
@@ -391,26 +390,34 @@ noteNumbers core = do
   numbers <- liftIO $ numbersOf core
   modify' $ \worker -> worker { coreNumbers = numbers }
 
--- | Replay the corpus as the first runs of a core. It has to see the calls to
--- learn from them. What it could not have made itself runs without it.
+-- | Replay the corpus as the first runs of the cores. Each core gets all files,
+-- then every one of them runs in one of the workers, and all learn from it. What
+-- they could not have made themselves runs without them.
 replayAsRuns
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -> VM Concrete -> FoundryCore -> [(FilePath, IO (Maybe [Tx]))] -> m ()
 replayAsRuns callback vm core corpus = do
-  progress 0
-  replayCorpusWith vm replay corpus
-  modify' $ \worker -> worker { replaying = Nothing }
+  given <- forM corpus $ \file@(_, readTxs) -> liftIO $
+    (file,) <$> (readTxs >>= maybe (pure $ Left "it cannot be read") (importSequence core))
+  let refused = [ (file, why) | (file, Left why) <- given ]
+  unless (null corpus) $ pushWorkerEvent $ Worker.Log $ "The Foundry core took " <> show (length corpus - length refused)
+    <> " of " <> show (length corpus) <> " start files, refused " <> show (length refused)
+    <> concat [ ", the first, " <> name <> ", because " <> T.unpack why | ((name, _), why) <- take 1 refused ]
+  noteNumbers core
   callback
+  runFiles
+  replayCorpusWith vm (\txs -> callseqWithStateFlush callback vm txs True >> shrinkOwn) (shareOf core $ fst <$> refused)
   where
-  progress n = modify' $ \worker -> worker { replaying = Just (n, length corpus) }
-  replay n txs = do
-    asRun <- liftIO (importSequence core txs) >>= \case
-      Nothing -> pure False
-      Just len -> foundryRun callback vm StartupCorpus len core
-    unless asRun $ void $ callseqWithStateFlush callback vm txs True
-    progress n
-    -- It can last for hours, too long to leave a failure as it was found.
-    shrinkOwn
+  -- A worker that finds no file left while others still run theirs already
+  -- makes calls of its own.
+  runFiles = do
+    left <- gets $ maybe 0 (.filesLeft) . (.coreNumbers)
+    seqLen <- asks (.cfg.campaignConf.seqLen)
+    when (left > 0) $ do
+      ran <- foundryRun callback vm StartupCorpus seqLen core
+      -- It can last for hours, too long to leave a failure as it was found.
+      shrinkOwn
+      when ran runFiles
   shrinkOwn = do
     limit <- asks (.cfg.campaignConf.shrinkLimit)
     worker <- gets (.workerId)

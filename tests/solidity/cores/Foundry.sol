@@ -1,4 +1,4 @@
-// Contracts for the tests of Tests/Foundry.hs.
+// Contracts for the tests of Tests/FoundryWorkers.hs.
 pragma solidity >=0.8.0;
 
 // What a declaration can have.
@@ -59,4 +59,58 @@ contract ForHevm {
     function assumed(uint8 n) external { vm.assume(n > 100); count++; }
     function plain(uint256 n) external { require(n > 5); count++; }
     function boom(uint256 n) external { vm.toString(n); assert(count < 50); }
+}
+
+// A number that the next call needs and that is in no storage, no source and no
+// comparison: only what a function returned or an event says has it.
+contract Tickets {
+    event Sold(uint256 number);
+    uint256 count;
+    mapping(uint256 => bool) bought;
+    mapping(uint256 => bool) sold;
+
+    function next() internal returns (uint256) { return uint256(keccak256(abi.encode(++count, address(this)))); }
+    function buy() external returns (uint256 number) { number = next(); bought[number] = true; }
+    function sell() external { uint256 number = next(); sold[number] = true; emit Sold(number); }
+    function useBought(uint256 number) external { assert(!bought[number]); }
+    function useSold(uint256 number) external { assert(!sold[number]); }
+}
+
+// Two failures, the second one only after the first.
+contract Failures {
+    event AssertionFailed(string);
+    uint256 public stage;
+
+    function first(uint256 key) external {
+        if (key == 314159265358979323) { stage = 1; emit AssertionFailed("first"); }
+    }
+    function second(uint256 key) external {
+        if (stage == 1 && key == 141421356237309504) { stage = 2; assert(false); }
+    }
+
+    function echidna_first() external view returns (bool) { return stage == 0; }
+    function echidna_second() external view returns (bool) { return stage < 2; }
+    function echidna_never() external pure returns (bool) { return true; }
+}
+
+// A value to make as large as possible.
+contract Raise {
+    int256 best;
+
+    function raise(uint64 by) external { if (int256(uint256(by)) > best && by % 3 == 0) best = int256(uint256(by)); }
+    function echidna_best() external view returns (int256) { return best; }
+}
+
+contract Child {
+    function end() external { selfdestruct(payable(msg.sender)); }
+}
+
+// Contracts that come and go in a sequence.
+contract Selfdestructs {
+    Child child;
+    uint256 ended;
+
+    function make() external { child = new Child(); }
+    function end() external { child.end(); ended++; }
+    function many(uint8 n) external { assert(n != 77 || ended < 2); }
 }

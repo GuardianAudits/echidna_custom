@@ -201,8 +201,8 @@ ppFoundryCores env workerStates
       <> ", runs " <> total (.runs) <> ", calls " <> total (.calls)
       <> ", sequences " <> total (.sequences) <> " (" <> total (.favored) <> " favored), jumps " <> most (.jumps)
       <> ", dictionary " <> most (.inDictionary) <> " + " <> most (.addresses) <> " addresses"
-      <> concat [ ", foundry worker " <> show state.workerId <> ": " <> show done <> " of " <> show count <> " start sequences"
-                | state <- workerStates, Just (done, count) <- [state.replaying] ]
+      <> ", passed on " <> total (.passedOn) <> ", received " <> total (.received)
+      <> (if any ((> 0) . (.filesLeft)) cores then ", start files " <> most (\core -> core.files - core.filesLeft) <> " of " <> most (.files) else "")
   where
     conf = env.cfg.campaignConf
     workers = length $ filter ((== Foundry) . coreOf conf.cores) [0 .. getNFuzzWorkers conf - 1]
