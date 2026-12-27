@@ -124,7 +124,8 @@ instance Agent FuzzerAgent where
            flip runReaderT env $
              flip runStateT initialState $ do
                liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))
-               when (rules.choose == MedusaChoice && core `notElem` map (coreOf env.cfg.campaignConf.cores) [0 .. workerId - 1]) $
+               -- not again when it only comes back to shrink
+               when (agent.emitStopEvent && rules.choose == MedusaChoice && core `notElem` map (coreOf env.cfg.campaignConf.cores) [0 .. workerId - 1]) $
                  liftIO $ sayFunctions env core workerId
                callback
                void $ replayCorpus callback vm corpus
@@ -144,7 +145,7 @@ sayFunctions env core workerId = do
   let functions = env.world.medusaFunctions
       say what signatures = unless (Set.null signatures) $ pushCampaignEvent env $ WorkerEvent workerId FuzzWorker $ Worker.Log $
         nameOf core <> " workers " <> what <> ": " <> T.unpack (T.intercalate ", " $ fst <$> Set.toList signatures)
-  say "do not call (see callTestFunctions)" functions.leftOut
+  say "do not call (for test* see callTestFunctions)" functions.leftOut
   say "ask after every call" functions.properties
 
 fuzzerLoop
