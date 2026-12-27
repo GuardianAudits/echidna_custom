@@ -135,6 +135,9 @@ data GenDict = GenDict
     -- ^ How values are made: with 'MedusaValues' see 'medusaValue'
   , arithmetic :: !Bool
     -- ^ Whether 'MedusaValues' may change an integer by a step of arithmetic
+  , medusaStart :: !(Set AbiValue)
+    -- ^ What is in the dictionary at the start with 'MedusaValues', in place of
+    -- 'sourceConstants'
   }
 
 hashMapBy
@@ -172,6 +175,7 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , callbackSigs = callbacks
   , valueRule = EchidnaValues
   , arithmetic = False
+  , medusaStart = Set.empty
   }
   where known = hashMapBy abiValueType abiValues
 
@@ -215,7 +219,10 @@ learnValues found dict
     source = Map.intersection dict.sourceConstants full
     constants = Map.unionWith Set.union source full
       <> Map.unionWith Set.union dict.constants useful
-    numbers = mkDictValues . Set.unions . Map.elems . Map.filterWithKey (\t _ -> isNumber t)
+
+-- | All integers of a dictionary.
+numbers :: Map AbiType (Set AbiValue) -> Set W256
+numbers = mkDictValues . Set.unions . Map.elems . Map.filterWithKey (\t _ -> isNumber t)
 
 -- | Whether values of a type are worth learning. Numbers always are: of any
 -- size they serve as delays and as the ether of a call.
@@ -524,16 +531,24 @@ genInteractionsM genDict solSignatures =
 -- Values as Medusa makes them. The files named here are in its folder
 -- fuzzing/valuegeneration, the numbers are in fuzzing/fuzzer.go:886-903.
 
--- | The dictionary for a worker with these rules.
+-- | The dictionary for a worker with these rules. With Medusa's values it has
+-- what Medusa starts with, and not the times, the limits of the types and the
+-- neighbours of the constants that Echidna adds: a step of arithmetic takes any
+-- two integers, so each one more makes a given pair rarer.
 dictFor :: Core.Rules -> GenDict -> GenDict
 dictFor rules dict = case rules.values of
   EchidnaValues -> dict
   MedusaValues -> dict
     { valueRule = MedusaValues
     , arithmetic = rules.arithmetic
-      -- numbers that a step of arithmetic needs, generator_mutational.go:97-100
-    , dictValues = dict.dictValues <> Set.fromList [0, 1, 2, -1]
+    , constants = Map.unionWith Set.union start $ Map.differenceWith without dict.constants dict.sourceConstants
+    , sourceConstants = start
+    , dictValues = numbers start <> (dict.dictValues `Set.difference` numbers dict.sourceConstants)
     }
+  where
+  without values others = Just $ values `Set.difference` others
+  -- numbers that a step of arithmetic needs, generator_mutational.go:97-100
+  start = hashMapBy abiValueType $ dict.medusaStart <> Set.fromList (AbiUInt 256 <$> [0, 1, 2, -1])
 
 -- | A value of a type for which Medusa has a rule of its own. Bytes, strings,
 -- and how long an array is stay as Echidna makes them.

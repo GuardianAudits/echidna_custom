@@ -42,6 +42,18 @@ enhanceConstants si =
     enh (AbiString s) = makeArrayAbiValues s
     enh v = [v]
 
+-- | The constants as Medusa takes them (fuzzing/valuegeneration/value_set_from_slither.go
+-- :12-52): of a number itself and its negation, both as words of 256 bits.
+-- Strings and bytes are those of 'enhanceConstants'.
+medusaConstants :: SlitherInfo -> Set AbiValue
+medusaConstants si =
+  Set.fromList . concatMap values . concat . concat . Map.elems $ Map.elems <$> si.constantValues
+  where
+    values (AbiUInt _ n) = AbiUInt 256 <$> [n, negate n]
+    values (AbiInt _ n) = AbiUInt 256 . fromIntegral <$> [n, negate n]
+    values (AbiString s) = makeArrayAbiValues s
+    values v = [v]
+
 data AssertLocation = AssertLocation
   { start :: Int
   , filenameRelative :: String

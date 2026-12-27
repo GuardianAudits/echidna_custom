@@ -28,8 +28,10 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
+import EVM (cheatCode)
 import EVM.ABI (AbiType(..), AbiValue(..))
-import EVM.Types (VM, VMType(Concrete), W256, keccak')
+import EVM.Types (VM(..), VMType(Concrete), W256, keccak')
+import EVM.Types qualified as EVM (Env(..))
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
 import Echidna (prepareContract)
@@ -42,6 +44,8 @@ import Echidna.Execution (callseqDeciding, callseqFrom)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
+import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
+import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Transaction (changeTx)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
@@ -239,6 +243,30 @@ coreTests = testGroup "Kinds of workers"
       -- nothing is divided by zero
       let zero = emptyDict { arithmetic = True, dictValues = Set.fromList [0] }
       assertBool "" $ all (>= 0) $ evalRand (replicateM 20000 $ medusaInt zero Nothing False 64) (mkStdGen 4)
+  , testCase "what the dictionary has at the start" $ do
+      -- the constants of the source: a number, itself and negated, and no neighbours
+      let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"
+            [AbiUInt 32 86400, AbiInt 16 (-5), AbiUInt 256 (2 ^ (255 :: Int) + 9), AbiAddress 0xabc, AbiBool True] }
+      medusaConstants source @?= Set.fromList
+        (AbiAddress 0xabc : AbiBool True : [ AbiUInt 256 x | n <- [86400, 5, 2 ^ (255 :: Int) + 9], x <- [n, negate n] ])
+      -- a contract, without Slither: no times, no limits of the types
+      campaign@(env, vm, dict) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 200 }
+      let medusish = dictFor (rulesOf Medusish) dict
+          solConf = env.cfg.solConf
+          addresses = Set.fromList $ filter (/= forceAddr cheatCode) $
+            solConf.deployer : Set.toList solConf.sender <> (forceAddr <$> Map.keys vm.env.contracts)
+      medusish.dictValues @?= Set.fromList [0, 1, 2, maxBound]
+      Map.lookup AbiAddressType medusish.constants @?= Just (Set.map AbiAddress addresses)
+      -- a value that was put there otherwise stays
+      let more = dict { dictValues = Set.insert 12345678 dict.dictValues }
+      (dictFor (rulesOf Medusish) more).dictValues @?= Set.fromList [0, 1, 2, maxBound, 12345678]
+      -- in one run each worker has its own, and an echidna worker what it always had
+      let sameAs expected got = do
+            got.sourceConstants @?= expected.sourceConstants
+            assertBool "numbers are missing" $ expected.dictValues `Set.isSubsetOf` got.dictValues
+      assertBool "nothing to compare" $ Set.size dict.dictValues > 50
+      stateAfter 0 campaign >>= sameAs dict . (.genDict)
+      stateAfter 1 campaign >>= sameAs medusish . (.genDict)
   , testCase "the other values, and changing those of a kept call" $ do
       let own = AbiAddress 0xabc
           dict = dictFor (rulesOf Medusish) emptyDict { constants = Map.singleton AbiAddressType (Set.singleton own) }
@@ -332,10 +360,15 @@ prepareSeed seed contract engine change = do
 
 -- | Fuzz with one worker, to the limit of the campaign.
 fuzzAs :: Int -> Campaign -> IO ()
-fuzzAs number (env, vm, dict) = do
+fuzzAs number = void . stateAfter number
+
+-- | The same, and the state of the worker at the end.
+stateAfter :: Int -> Campaign -> IO WorkerState
+stateAfter number (env, vm, dict) = do
   bus <- newBroadcastTChanIO
   stateRef <- newIORef initialWorkerState
   runAgent (FuzzerAgent number number vm dict [] env.cfg.campaignConf.testLimit stateRef True) bus env
+  readIORef stateRef
 
 -- | Do something as a medusish worker with these rules.
 asWorker :: Rules -> Campaign -> Worker a -> IO a
