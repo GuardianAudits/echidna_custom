@@ -8,6 +8,7 @@ module Echidna.Exec
   , execTxWithCov
   , execQuestion
   , execTxWithCovObserving
+  , execTxForWorker
   , initialVM
   , pattern Reversion
   , resetTxTransientState
@@ -346,25 +347,33 @@ data CoverageCache = CoverageCache
     -- when the unit is eligible for hit counts
   }
 
--- | Execute a transaction, logging coverage at every step. It is for deployments:
--- when hevm cannot run it there is an error.
+-- | Execute a transaction, logging coverage at every step.
 execTxWithCov
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
   => CovSlot -- ^ private coverage slot of the calling agent
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxWithCov = execTxUsing execTxInHevm (const $ pure ())
+execTxWithCov = execTxWithCovObserving (const $ pure ())
 
 -- | Like 'execTxWithCov', and also shows the VM each time execution stops: at a
--- query, before it is answered, and at the end, before a revert is undone. A
--- call that hevm cannot run counts as reverted.
+-- query, before it is answered, and at the end, before a revert is undone. It
+-- throws an error when hevm cannot run the call, the minimizer relies on that.
 execTxWithCovObserving
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
   => (VM Concrete -> IO ())
   -> CovSlot
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxWithCovObserving = execTxUsing $ \observe slot tx -> unlessHevmStops False tx $ execTxInHevm observe slot tx
+execTxWithCovObserving = execTxUsing execTxInHevm
+
+-- | The same for a fuzz worker: a call that hevm cannot run counts as reverted.
+execTxForWorker
+  :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
+  => (VM Concrete -> IO ())
+  -> CovSlot
+  -> Tx
+  -> m (VMResult Concrete, Bool)
+execTxForWorker = execTxUsing $ \observe slot tx -> unlessHevmStops False tx $ execTxInHevm observe slot tx
 
 -- | Run something in hevm that hevm may not be able to run, because it lacks an
 -- instruction or a precompiled contract, or cannot reach the chain. No fuzz

@@ -456,7 +456,7 @@ execTxOptC
   -> m (VMResult Concrete, VM Concrete)
 execTxOptC = execTxOptCObserving (const $ pure ())
 
--- | 'execTxOptC' that shows the VM like 'execTxWithCovObserving'.
+-- | 'execTxOptC' that shows the VM like 'execTxForWorker'.
 execTxOptCObserving
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m, MonadThrow m)
   => (VM Concrete -> IO ())
@@ -465,7 +465,7 @@ execTxOptCObserving
 execTxOptCObserving observe vm tx = do
   env <- ask
   slot <- gets (.covSlot)
-  ((res, grew), vm') <- runStateT (execTxWithCovObserving observe (env.coverageSlots V.! slot) tx) (resetTxTransientState vm)
+  ((res, grew), vm') <- runStateT (execTxForWorker observe (env.coverageSlots V.! slot) tx) (resetTxTransientState vm)
   let vm'' = clearTxBookkeeping vm'
   when grew $ do
     modify' $ \workerState ->

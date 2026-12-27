@@ -26,6 +26,7 @@ import EVM.Types (Addr, Expr(ConcreteBuf), VM, VMResult(VMSuccess), VMType(Concr
 
 import Echidna.ABI (GenDict(..))
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
+import Echidna.Cluster.Minimizer (MinimizerResult(..), runMinimizer)
 import Echidna.Evm2 (tellResult)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Foundry
@@ -37,7 +38,7 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
-import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.World (World(..))
 import Echidna.UI.Report (ppTests, ppTroubles)
 import Echidna.Config (defaultConfig)
@@ -196,6 +197,14 @@ foundryWorkerTests = testGroup "Foundry workers"
       let long = [ length test.reproducer | test <- tests, didFail test ]
       length long @?= 2
       assertBool ("before the end of a sequence: " <> show long) $ all ((== 1) . (`mod` 100)) long
+  , withCores "the minimizer of a cluster takes a sequence of five run lengths" $ do
+      (env, vm, _) <- prepare "cores/Foundry.sol" "Deep" FastEvm $ alone Foundry
+      let call name args = basicTx name args 0x10000 env.cfg.solConf.contractAddr 10000000 (1, 1)
+          txs = [ call "step" [AbiUInt 8 (if n `mod` 3 == 0 then 1 else 4)] | n <- [1 .. 499 :: Int] ] <> [call "deep" []]
+      (result, used) <- runReaderT (runMinimizer 2000 vm txs 499) env
+      case result of
+        Shortened { txs = short } -> assertBool (show (length short, used)) $ length short < 300 && used <= 2000
+        NotMinimized why -> assertFailure (show (why, used))
   , withCores "without saved states every run begins after setUp" $ do
       (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = False }
       (.savedStates) <$> state.coreNumbers @?= Just 0
