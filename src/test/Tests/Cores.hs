@@ -366,17 +366,15 @@ coreTests = testGroup "Kinds of workers"
       several <- report [Echidna, Medusish]
       map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
         ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
-  , testCase "the outcome: three failures in 200,000 calls" $ when Evm2.available $
-      forM_ [1, 2, 3] $ \seed -> do
-        (env, vm, dict) <- prepareSeed seed "Outcome" FastEvm $ \conf -> conf { cores = [Medusish], seqLen = 100, testLimit = 200000 }
-        -- the two constants, as from Slither, which not every host has
-        let constants = Set.fromList
-              [ 0x3b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe
-              , 0x243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89 ]
-        fuzzAs 0 (env, vm, dict { dictValues = dict.dictValues <> constants })
+  , testCase "the outcome: three failures, 200,000 calls for each contract" $ when Evm2.available $
+      forM_ [ (contract, failures, seed) | (contract, failures) <- [("Outcome", ["guess", "top"]), ("Sum", ["narrow"])], seed <- [1, 2, 3] ] $
+       \(contract, failures, seed) -> do
+        campaign@(env, _, _) <- prepareFile ("cores/" <> T.unpack contract <> ".sol") seed contract FastEvm $ \conf ->
+          conf { cores = [Medusish], seqLen = 100, testLimit = 200000 }
+        fuzzAs 0 campaign
         tests <- traverse readIORef env.testRefs
         let failed = [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]
-        assertEqual ("seed " <> show seed) ["guess", "narrow", "top"] $ sort failed
+        assertEqual (T.unpack contract <> ", seed " <> show seed) failures $ sort failed
   , testCase "a new entry is evaluated in full, and those of the corpus are left alone" $ do
       campaign@(env, _, _) <- prepare "Steps" Hevm id
       let keeps txs = asWorker (rulesOf Medusish) campaign $ keepSequence txs
@@ -445,10 +443,7 @@ type Campaign = (Env, VM Concrete, GenDict)
 
 -- | A contract of Cores.sol, deployed.
 prepare :: Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepare = prepareSeed 7
-
-prepareSeed :: Int -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepareSeed = prepareFile "cores/Cores.sol"
+prepare = prepareFile "cores/Cores.sol" 7
 
 prepareFile :: FilePath -> Int -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
 prepareFile path seed contract engine change = do
