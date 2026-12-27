@@ -1,6 +1,7 @@
 //! Tests through the C functions, used as Echidna uses them.
 use super::*;
 use crate::{Account, ffi::*};
+use foundry_core::Found;
 use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::hex;
 use evm2::{bytecode::Bytecode, evm::AccountInfo};

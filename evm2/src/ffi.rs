@@ -1,7 +1,7 @@
 //! The C interface for Echidna. Everything is a list of 64-bit words: numbers
 //! and addresses take four (lowest first), bytes a length and then their words.
 use crate::{Account, Base, Block, Done, Machine, Patch, Tx, Unsupported};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
 use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::{Arc, atomic::Ordering}};
 
@@ -211,16 +211,20 @@ fn call(machine: &mut Machine, input: Reader<'_>) -> Writer {
     out
 }
 
-/// The input of a call: block, call and mode.
-pub(crate) fn read_call(mut input: Reader<'_>) -> (Block, Tx, u64) {
-    let block = Block {
+pub(crate) fn read_block(input: &mut Reader<'_>) -> Block {
+    Block {
         number: input.word(),
         timestamp: input.word(),
         coinbase: input.address(),
         base_fee: input.word(),
         randao: input.word(),
         gas_limit: input.word(),
-    };
+    }
+}
+
+/// The input of a call: block, call and mode.
+pub(crate) fn read_call(mut input: Reader<'_>) -> (Block, Tx, u64) {
+    let block = read_block(&mut input);
     let tx = Tx {
         sender: input.address(),
         target: input.address(),
@@ -253,6 +257,16 @@ pub(crate) fn not_done(why: Unsupported) -> Writer {
     out
 }
 
+pub(crate) fn write_logs(out: &mut Writer, logs: &[Log]) {
+    out.u64(logs.len() as u64);
+    for log in logs {
+        out.address(&log.address);
+        out.u64(log.data.topics().len() as u64);
+        log.data.topics().iter().for_each(|topic| out.word(&(*topic).into()));
+        out.bytes(&log.data.data);
+    }
+}
+
 /// The first part of the answer to a finished call: how it ended, and its changes once they are kept.
 pub(crate) fn write_result(out: &mut Writer, machine: &Machine, done: &Done) {
     out.u64(0);
@@ -262,13 +276,7 @@ pub(crate) fn write_result(out: &mut Writer, machine: &Machine, done: &Done) {
     out.word(&done.timestamp);
     out.bytes(&done.output);
 
-    out.u64(done.logs.len() as u64);
-    for log in &done.logs {
-        out.address(&log.address);
-        out.u64(log.data.topics().len() as u64);
-        log.data.topics().iter().for_each(|topic| out.word(&(*topic).into()));
-        out.bytes(&log.data.data);
-    }
+    write_logs(out, &done.logs);
 
     // flags: 1 code follows, 2 a new account, whose slots start from nothing
     out.u64(machine.changes.len() as u64);
@@ -289,7 +297,7 @@ pub(crate) fn write_result(out: &mut Writer, machine: &Machine, done: &Done) {
 }
 
 /// The second part: what is new in Echidna's coverage. It is gone from the machine then, and the next
-/// run of a call, also one with `ask`, would take it away.
+/// run of a call would take it away.
 pub(crate) fn write_coverage(out: &mut Writer, machine: &mut Machine) {
     let seen = machine.seen();
     let fresh = std::mem::take(&mut seen.unsent);

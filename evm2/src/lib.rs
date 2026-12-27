@@ -1,5 +1,6 @@
 //! Runs Echidna's calls in evm2. State in, one call, state changes out.
 pub mod cheats;
+mod check;
 #[cfg(feature = "foundry")]
 mod cores;
 pub mod coverage;
@@ -187,6 +188,8 @@ struct Watcher {
     /// The slots that were read and written since `record()`, in this order.
     accesses: Option<Accesses>,
     abort: Option<Unsupported>,
+    /// Only the answer matters. Then nobody looks at the coverage, which takes a third of the time.
+    asking: bool,
     /// Frames started in this run.
     started: u32,
     /// Frames of this run that stopped with an error at an instruction that
@@ -264,6 +267,9 @@ impl Watcher {
     /// so it has to be known.
     fn ended(&mut self, depth: u16, stop: InstrStop, left: u64) {
         use InstrStop::*;
+        if self.asking {
+            return;
+        }
         // The caller goes on, watched as it was, or more if the call took its gas.
         let caller = depth.checked_sub(1).and_then(|depth| self.frames.get_mut(depth as usize));
         self.stepping = caller.is_some_and(|caller| {
@@ -407,6 +413,8 @@ const WARM: u64 = 100;
 /// what a frame stops at with an error more often than at anything else.
 const WATCHED: [u8; WATCHED_LEN] = [op::JUMPDEST, op::JUMPI, op::SLOAD, op::SSTORE, op::EXTCODESIZE, op::INVALID];
 const WATCHED_LEN: usize = 6;
+/// Those that change the answer, see `Watcher::asking`.
+const NEEDED: [u8; 3] = [op::SLOAD, op::SSTORE, op::EXTCODESIZE];
 
 /// What JUMPI costs, in every version of the EVM.
 const JUMPI_GAS: u64 = 10;
@@ -419,6 +427,9 @@ const LOW_GAS: u64 = 1000;
 
 impl Inspector<T> for Watcher {
     fn inspector_config(&self) -> InspectorConfig {
+        if self.asking {
+            return InspectorConfig::new().with_steps(OpcodeSet::from_iter(NEEDED));
+        }
         if self.stepping {
             return InspectorConfig::new();
         }
@@ -428,6 +439,10 @@ impl Inspector<T> for Watcher {
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         let message = interp.message();
         let depth = message.depth;
+        if self.asking {
+            *self.frame(depth) = Frame::default();
+            return;
+        }
         let code = &message.code;
         let unit = self.seen.unit(&self.base.codes, message.kind.is_create(), code.hash_slow(), code.original_byte_slice());
         let number = self.started;
@@ -453,10 +468,12 @@ impl Inspector<T> for Watcher {
             self.trace.push((self.frames[depth as usize].unit, depth, interp.pc() as u32));
         }
         let opcode = interp.opcode();
-        if matches!(opcode, op::JUMPDEST | op::JUMPI) && self.low(interp) {
+        if !self.asking && matches!(opcode, op::JUMPDEST | op::JUMPI) && self.low(interp) {
             return;
         }
         match opcode {
+            // A probe beside this one may have asked for them.
+            op::JUMPDEST | op::JUMPI if self.asking => {}
             op::JUMPDEST => self.enter(interp.pc(), interp.message().depth),
             // Not taken, if it has the gas to run at all. A JUMPDEST right
             // behind it is seen on its own.
@@ -651,7 +668,7 @@ pub struct Done {
     /// Time after the call, which `warp` and `roll` may have moved.
     pub number: U256,
     pub timestamp: U256,
-    /// Unit and pc of the last instruction.
+    /// Unit and pc of the last instruction. Not known with `ask`.
     pub last: (u32, u32),
     /// Only filled by `Machine::call_probed`.
     pub loaded: Vec<probe::Loaded>,
@@ -702,6 +719,7 @@ impl Machine {
             logs: Vec::new(),
             accesses: None,
             abort: None,
+            asking: false,
             started: 0,
             lost: Vec::new(),
             find: Vec::new(),
@@ -775,14 +793,18 @@ impl Machine {
         probe: &dyn Fn() -> Option<Box<dyn probe::Probe>>,
     ) -> Result<Done, Unsupported> {
         self.changes.clear();
-        self.seen().before_call();
+        self.watcher().asking = ask;
         self.probe = probe();
+        if ask {
+            return self.run(block, tx);
+        }
+        self.seen().before_call();
         let mut result = self.run(block, tx);
         // Inner frames stopped with an error where nobody watched. The call
         // runs again with every instruction of those frames watched, which
         // costs time only there. Nothing of the first run stays.
         let mut lost = std::mem::take(&mut self.watcher().lost);
-        if let (Ok(first), false, false) = (&result, ask, lost.is_empty()) {
+        if let (Ok(first), false) = (&result, lost.is_empty()) {
             let first = (first.stop, first.gas_left);
             lost.sort_unstable();
             self.watcher().find = lost;
@@ -799,12 +821,11 @@ impl Machine {
             }
         }
         match &result {
-            Ok(_) if ask => self.seen().undo(),
-            Ok(_) => {}
+            Ok(done) => {
+                let reverted = done.stop == InstrStop::Revert;
+                self.seen().keep(reverted)
+            }
             Err(_) => self.seen().undo(),
-        }
-        if let (Ok(done), false) = (&result, ask) {
-            self.seen().keep(done.stop == InstrStop::Revert);
         }
         result
     }
@@ -882,8 +903,12 @@ impl Machine {
             return Err(Unsupported::Stopped(result.stop));
         }
         let top = &watcher.frames[0];
-        let code = &watcher.seen.units[top.unit as usize].code;
-        let last = (top.unit, code.blocks.get(top.block as usize).map_or(0, |block| block.last));
+        let last = if watcher.asking {
+            (0, 0)
+        } else {
+            let code = &watcher.seen.units[top.unit as usize].code;
+            (top.unit, code.blocks.get(top.block as usize).map_or(0, |block| block.last))
+        };
         let env = self.evm.block();
         Ok(Done {
             stop: result.stop,
@@ -980,7 +1005,8 @@ mod tests {
     /// every instruction: what starts there is what hevm marks and counts,
     /// the instruction that fails included. The other works as in a campaign
     /// and has to report the same coverage after every call, and the same
-    /// counts at the end. Returns how many calls it had to run twice.
+    /// counts at the end. Returns how many calls it had to run twice. A question
+    /// has the same answer and leaves the coverage alone.
     fn same_as_watching_all(codes: &[Vec<u8>], counting: bool, inputs: impl Iterator<Item = u64>) -> u64 {
         let (mut all, mut fast) = (machine(codes), machine(codes));
         all.watcher().all = true;
@@ -992,8 +1018,10 @@ mod tests {
         let mut twice = 0;
         for input in inputs {
             let (block, tx) = first_call(input);
-            let end = |machine: &mut Machine| machine.call(block, tx.clone(), false).map(|done| (done.stop, done.gas_left)).ok();
-            let (slow, done) = (end(&mut all), end(&mut fast));
+            let end = |machine: &mut Machine, ask| machine.call(block, tx.clone(), ask).map(|done| (done.stop, done.gas_left)).ok();
+            let asked = end(&mut fast, true);
+            let (slow, done) = (end(&mut all, false), end(&mut fast, false));
+            assert_eq!(asked, done, "input {input}");
             assert_eq!(done, slow, "input {input}");
             assert!(done.is_some(), "input {input}");
             for (unit, depth, pc) in std::mem::take(&mut all.watcher().trace) {

@@ -59,7 +59,7 @@ use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_json_abi::{AbiItem, JsonAbi, StateMutability};
 use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256, map::HashMap};
 use foundry_core::{
-    Account, Build, Call, CallRecord, Compared, Core, Fixture, Found, Literals, Rerun, RunStart, Settings, Start, State, Target, Told, Wants,
+    Account, Build, Call, CallRecord, Compared, Core, Fixture, Literals, Rerun, RunStart, Settings, Start, State, Target, Told, Wants,
 };
 use std::{
     any::Any,
