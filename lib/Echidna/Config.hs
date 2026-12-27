@@ -151,6 +151,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "engineCheck" ..!= 1000
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
+        <*> v ..:? "callTestFunctions" ..!= False
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)

@@ -98,7 +98,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
   unless solConf.quiet $ mapM_ (hPutStrLn stderr) $
     withoutSourceHash campaignConf.cores $ (.runtimeCode) <$> contracts
 
-  let world = mkWorld cfg.solConf mainContract signatureMap selectedContract slitherInfo contracts
+  let world = mkWorld cfg.solConf cfg.campaignConf.callTestFunctions mainContract signatureMap selectedContract slitherInfo contracts
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
 

@@ -35,5 +35,7 @@ data MedusaFunctions = MedusaFunctions
   , fallbacks  :: SignatureMap
   , properties :: Set SolSignature
     -- ^ In none of the maps: they are not chosen but asked after every call
+  , leftOut    :: Set SolSignature
+    -- ^ In none of the maps and never asked either, see 'Echidna.Types.Signature.isEntryPoint'
   }
   deriving Show

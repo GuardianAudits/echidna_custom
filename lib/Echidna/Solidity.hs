@@ -51,7 +51,7 @@ import Echidna.Test (createTests, isAssertionMode, isPropertyMode, isFoundryMode
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Signature
-  (ContractName, SolSignature, SignatureMap, FunctionName)
+  (ContractName, SolSignature, SignatureMap, FunctionName, isEntryPoint)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestMode, EchidnaTest(..))
 import Echidna.Types.Tx
@@ -460,13 +460,14 @@ chooseContract cs (Just n) =
 -- for running a 'Campaign' against the tests found.
 mkWorld
   :: SolConf
+  -> Bool -- ^ callTestFunctions
   -> SolcContract -- ^ the one that has the tests
   -> SignatureMap
   -> Maybe ContractName
   -> SlitherInfo
   -> [SolcContract]
   -> World
-mkWorld SolConf{sender, testMode} mainContract sigMap maybeContract slitherInfo contracts =
+mkWorld SolConf{sender, testMode, methodFilter} callTests mainContract sigMap maybeContract slitherInfo contracts =
   let
     eventMap = Map.unions $ map (.eventMap) contracts
     payableSigs = filterResults maybeContract slitherInfo.payableFunctions
@@ -477,27 +478,32 @@ mkWorld SolConf{sender, testMode} mainContract sigMap maybeContract slitherInfo 
     cs = if isFoundryMode testMode then [] else filterResults maybeContract slitherInfo.constantFunctions \\ as
     callable = filterFallbacks slitherInfo.fallbackDefined slitherInfo.receiveDefined contracts sigMap
     (highSignatureMap, lowSignatureMap) = prepareHashMaps cs as callable
+    -- with a list the suite says itself what to call, and only that is callable
+    mayChoose = case methodFilter of { Whitelist _ -> const True; Blacklist _ -> isEntryPoint callTests }
   in World { senders = sender
            , highSignatureMap
            , lowSignatureMap
            , payableSigs
            , payableInAbi
-           , medusaFunctions = groupFunctions testMode mainContract contracts callable
+           , medusaFunctions = groupFunctions testMode mayChoose mainContract contracts callable
            , assertSigs
            , eventMap
            }
 
--- | Who is in which group; a function that gives a value to optimize is in none. Only in assertion mode a property is a test of its own
+-- | Who is in which group. Only in assertion mode a property is a test of its own
 -- and can be asked, see 'Echidna.Types.Test.AssertionTest'.
-groupFunctions :: TestMode -> SolcContract -> [SolcContract] -> SignatureMap -> MedusaFunctions
-groupFunctions testMode mainContract contracts callable = MedusaFunctions
+groupFunctions :: TestMode -> (SolSignature -> Bool) -> SolcContract -> [SolcContract] -> SignatureMap -> MedusaFunctions
+groupFunctions testMode mayChoose mainContract contracts callable = MedusaFunctions
   { changing = those (\hash sig -> sig /= fallback && not (isView hash sig) && not (isProperty hash sig))
   , views = those (\hash sig -> isView hash sig && not (isProperty hash sig))
   , fallbacks = those (\_ sig -> sig == fallback)
   , properties
+  , leftOut = Set.fromList
+      [ sig | (hash, sigs) <- Map.toList callable, sig <- NE.toList sigs, not (isChosen hash sig), not (isProperty hash sig) ]
   }
   where
-  those wanted = Map.mapMaybeWithKey (\hash -> NE.nonEmpty . NE.filter (\sig -> not (isOptimization hash sig) && wanted hash sig)) callable
+  those wanted = Map.mapMaybeWithKey (\hash -> NE.nonEmpty . NE.filter (\sig -> isChosen hash sig && wanted hash sig)) callable
+  isChosen hash sig = not (isOptimization hash sig) && mayChoose sig
   isView hash sig = any (Set.member sig) (Map.lookup hash viewsOf)
   viewsOf = Map.fromList
     [ (contract.runtimeCodehash, Set.fromList [ signatureOf m | m <- Map.elems contract.abiMap, m.mutability `elem` [View, Pure] ])

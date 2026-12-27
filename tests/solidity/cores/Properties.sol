@@ -23,6 +23,14 @@ contract Properties {
     function invariant_takes(uint8) external returns (bool) { return false; }
 }
 
+// By default only the handler is called.
+contract Named {
+    function handler() external {}
+    function testOrder(uint8) external {}
+    function setUp() external {}
+    function failed() external view returns (bool) { return false; }
+}
+
 // No call changes anything, only time passes.
 contract Waits {
     uint256 immutable start = block.timestamp;

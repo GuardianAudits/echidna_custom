@@ -192,6 +192,8 @@ data CampaignConf = CampaignConf
     -- ^ The kinds of the fuzz workers, see 'coreOf'. Empty: all are 'Echidna'.
   , medusishRules :: Rules
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
+  , callTestFunctions :: Bool
+    -- ^ Whether the other kinds of workers call functions named like a test, see 'isEntryPoint'
   }
 
 -- | The state of a fuzzing campaign.

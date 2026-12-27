@@ -52,13 +52,14 @@ import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Transaction (changeTx, genTx)
+import Echidna.Types (ExecException(..))
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
 import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), Keep(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
-import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (WorkerType(..))
@@ -309,6 +310,23 @@ coreTests = testGroup "Kinds of workers"
       let onlyViews = env.world { medusaFunctions = env.world.medusaFunctions { changing = mempty } }
       few <- asWorker (rulesOf Medusish) campaign $ replicateM 100 $ genTx onlyViews vm.env.contracts
       Set.fromList (nameIn <$> few) @?= views
+  , testCase "functions named like a test are not chosen by default" $ do
+      let chosen contract change = do
+            campaign@(env, vm, _) <- prepareWith "cores/Properties.sol" 7 contract change
+            calls <- asWorker (rulesOf Medusish) campaign $ replicateM 1000 $ genTx env.world vm.env.contracts
+            pure (Set.fromList $ calledIn <$> calls, Set.map fst env.world.medusaFunctions.leftOut)
+          tests conf = conf { campaignConf = conf.campaignConf { callTestFunctions = True } } :: EConfig
+          listed methodFilter conf = conf { solConf = conf.solConf { methodFilter } } :: EConfig
+          always = ["failed", "setUp"]
+      chosen "Named" id >>= (@?= (Set.fromList ["handler"], Set.fromList $ always <> ["testOrder"]))
+      chosen "Named" tests >>= (@?= (Set.fromList ["handler", "testOrder"], Set.fromList always))
+      -- the list of the suite has the last word, in both directions
+      chosen "Named" (listed $ Whitelist ["Named.testOrder(uint8)"]) >>= (@?= (Set.fromList ["testOrder"], mempty))
+      chosen "Named" (tests . listed (Blacklist ["Named.testOrder(uint8)"])) >>= (@?= (Set.fromList ["handler"], Set.fromList always))
+      -- if nothing is left there is no call, and not one of a test
+      try (chosen "Named" $ listed $ Blacklist ["Named.handler()"]) >>= \case
+        Left (NoCallableContracts _) -> pure ()
+        other -> assertFailure $ show other
   , testCase "properties are asked after every call" $ do
       let failures contract engine kind = do
             campaign@(env, _, _) <- prepareFile "cores/Properties.sol" 7 contract engine $ \conf ->
@@ -540,11 +558,15 @@ prepare :: Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
 prepare = prepareFile "cores/Cores.sol" 7
 
 prepareFile :: FilePath -> Int -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepareFile path seed contract engine change = do
+prepareFile path seed contract engine change = prepareWith path seed contract $ \conf ->
+  conf { campaignConf = change conf.campaignConf { engine } }
+
+prepareWith :: FilePath -> Int -> Text -> (EConfig -> EConfig) -> IO Campaign
+prepareWith path seed contract change = do
   let file = path :| []
-      conf = overrideQuiet defaultConfig
+      conf = change $ overrideQuiet defaultConfig
         { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
-        , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }
+        , campaignConf = defaultConfig.campaignConf { engine = Hevm, seqLen = 10, shrinkLimit = 0 }
         }
   buildOutput <- compileContracts conf.solConf file
   (vm, env, dict) <- prepareContract conf file buildOutput (Just contract) seed

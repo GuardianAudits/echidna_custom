@@ -7,6 +7,7 @@ import Data.ByteString qualified as BS
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map (Map)
 import Data.Text (Text)
+import Data.Text qualified as T
 
 import EVM.ABI (AbiType, AbiValue)
 import EVM.Types (Addr, W256)
@@ -42,3 +43,19 @@ knownBzzrPrefixes =
   -- a2 64 "ipfs" 0x58 0x22 (solc >= 0.6.0)
   , BS.pack [0xa2, 0x64, 0x69, 0x70, 0x66, 0x73, 0x58, 0x22]
   ]
+
+-- | Whether a generator of calls may choose this function by itself. The entry
+-- points of a suite are its handlers, whatever their names. Not among them are
+-- setUp, what the test contract of forge-std has and, without
+-- 'callTestFunctions', what is named like a test of Foundry. Echidna workers do
+-- not ask this: they call everything.
+isEntryPoint :: Bool -> SolSignature -> Bool
+isEntryPoint callTests (name, inputs) = not $
+  lower `elem` ["beforetestsetup", "afterinvariant"] || (lower == "setup" && null inputs)
+  || (null inputs && name `elem` forgeStd)
+  || not callTests && any (`T.isPrefixOf` name) ["test", "table"]
+  where
+  lower = T.toLower name
+  forgeStd =
+    [ "IS_TEST", "failed", "excludeArtifacts", "excludeContracts", "excludeSelectors", "excludeSenders", "targetArtifacts"
+    , "targetArtifactSelectors", "targetContracts", "targetInterfaces", "targetSelectors", "targetSenders" ]

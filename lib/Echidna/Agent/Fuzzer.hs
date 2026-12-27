@@ -54,13 +54,14 @@ import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(Generated))
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (Build(..), Decide(..), Rules(..), coreOf)
+import Echidna.Types.Core (Build(..), Choose(..), CoreKind, Decide(..), Rules(..), coreOf, nameOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
 import qualified Echidna.Types.Worker as Worker
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Worker (pushCampaignEvent)
 
 instance (MonadThrow m) => MonadThrow (RandT g m) where
@@ -123,6 +124,8 @@ instance Agent FuzzerAgent where
            flip runReaderT env $
              flip runStateT initialState $ do
                liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))
+               when (rules.choose == MedusaChoice && core `notElem` map (coreOf env.cfg.campaignConf.cores) [0 .. workerId - 1]) $
+                 liftIO $ sayFunctions env core workerId
                callback
                void $ replayCorpus callback vm corpus
                unless (null corpus) $
@@ -134,6 +137,15 @@ instance Agent FuzzerAgent where
       liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (WorkerStopped reason))
 
     return ()
+
+-- | Who misses a failure looks here first.
+sayFunctions :: Env -> CoreKind -> Int -> IO ()
+sayFunctions env core workerId = do
+  let functions = env.world.medusaFunctions
+      say what signatures = unless (Set.null signatures) $ pushCampaignEvent env $ WorkerEvent workerId FuzzWorker $ Worker.Log $
+        nameOf core <> " workers " <> what <> ": " <> T.unpack (T.intercalate ", " $ fst <$> Set.toList signatures)
+  say "do not call (see callTestFunctions)" functions.leftOut
+  say "ask after every call" functions.properties
 
 fuzzerLoop
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)

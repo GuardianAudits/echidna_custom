@@ -59,8 +59,8 @@ getSignatures hmm (Just lmm) =
   -- once in a while, this will use the low-priority signature for the input generation
   usuallyVeryRarely hmm lmm
 
--- | One of the groups of functions, and those to take when nothing in it can be
--- called. fuzzing/fuzzer_worker_sequence_generator.go:288-304: a view or the
+-- | One of the groups of functions, and the others to take when nothing in it can
+-- be called. fuzzing/fuzzer_worker_sequence_generator.go:288-304: a view or the
 -- fallback function has one of 1,000 calls.
 medusaGroups :: MonadRandom m => World -> m [SignatureMap]
 medusaGroups world = getRandomR (0, 999 :: Int) <&> \case
@@ -69,7 +69,7 @@ medusaGroups world = getRandomR (0, 999 :: Int) <&> \case
   _ -> others
   where
   groups = world.medusaFunctions
-  others = [groups.changing, groups.views, groups.fallbacks, world.highSignatureMap]
+  others = [groups.changing, groups.views, groups.fallbacks]
 
 -- | Generate a random 'Transaction' with either synthesis or mutation of dictionary entries.
 genTx
