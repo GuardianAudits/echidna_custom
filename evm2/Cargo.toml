@@ -15,7 +15,7 @@ referee = []
 
 [dependencies]
 evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "secp256k1", "blst", "portable", "bn"] }
-alloy-primitives = { version = "1", features = ["map-foldhash", "asm-keccak"] }
+alloy-primitives = { version = "1", features = ["map-foldhash", "asm-keccak", "keccak-cache-global"] }
 foundry_core = { path = "../foundry-core/core", optional = true }
 foundry-shim = { path = "../foundry-core/shim", optional = true }
 alloy-dyn-abi = { version = "1.8.1", optional = true }
