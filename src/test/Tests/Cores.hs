@@ -8,7 +8,7 @@ import Control.Monad (forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom, Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
 import Control.Monad.Reader (ReaderT, runReaderT)
-import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, state)
+import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, runStateT, state)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
 import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
@@ -37,6 +37,7 @@ import Echidna.ABI (GenDict(..), dictFor, emptyDict, genAbiValueM, medusaInt)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Exec (execTxWithCov)
 import Echidna.Execution (callseqDeciding, callseqFrom)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
@@ -261,6 +262,20 @@ coreTests = testGroup "Kinds of workers"
       -- a wait and raw calldata stay as they are
       forM_ [NoCall, SolCalldata "1234"] $ \other ->
         Set.fromList (many $ changeTx dict tx { call = other }) @?= Set.singleton tx { call = other }
+  , testCase "what is new for a medusish worker" $ when Evm2.available $ do
+      (env, vm, _) <- prepare "Steps" FastEvm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2 }
+      let new slot calls = do
+            let results = runStateT (mapM (fmap snd . execTxWithCov (env.coverageSlots V.! slot)) calls) vm
+            fst <$> runReaderT results env
+          same = replicate 3 (call "first" 1)
+      -- the first echidna worker marks the maps of the campaign
+      new 0 same >>= (@?= [True, False, False])
+      -- to a medusish one the same calls are new, once
+      new 1 same >>= (@?= [True, False, False])
+      -- and the other way round
+      let other = replicate 3 (call "second" 1)
+      new 1 other >>= (@?= [True, False, False])
+      new 0 other >>= (@?= [True, False, False])
   , testCase "a medusish worker fuzzes with its corpus" $ do
       campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
       fuzzAs 0 campaign

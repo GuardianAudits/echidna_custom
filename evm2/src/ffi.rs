@@ -141,8 +141,9 @@ pub unsafe extern "C" fn evm2_machine_call(
     let input = unsafe { reader(input, len) };
     let out = catch_unwind(AssertUnwindSafe(|| call(machine, input))).unwrap_or_else(|_| {
         // Nothing of a machine that broke off in the middle can be trusted.
-        let counting = machine.counting;
+        let (counting, history) = (machine.counting, machine.history.take());
         *machine = Machine::new(machine.base.clone());
+        machine.history = history;
         if counting {
             machine.count();
         }
@@ -165,6 +166,13 @@ unsafe fn give(out: Vec<u64>, out_len: *mut usize) -> *mut u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_count(machine: *mut Machine) {
     unsafe { &mut *machine }.count();
+}
+
+/// From now on the machine says for each call whether it is new to the
+/// workers of this kind, by Medusa's rule.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_judge(machine: *mut Machine, kind: u64) {
+    unsafe { &mut *machine }.judge(kind);
 }
 
 /// The counts since the last time, see `Seen::take_counts`. The answer belongs to the caller.
@@ -293,6 +301,7 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
     }
     out.u64(done.last.0 as u64);
     out.u64(done.last.1 as u64);
+    out.u64(done.new as u64);
     // 1: the numbers of the codes start again with the next call, 2: take the counts first
     out.u64(seen.after_call());
     out

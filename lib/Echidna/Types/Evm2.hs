@@ -71,8 +71,9 @@ data Worker = Worker
   }
 
 -- | When a call is new for a worker that is compared with its own kind only.
-newtype Judge
-  = ByCoverage KindCoverage -- ^ something is new to this coverage, by Echidna's rule
+data Judge
+  = BySteps -- ^ a step is new, by Medusa's rule: the machine says it
+  | ByCoverage KindCoverage -- ^ something is new to this coverage, by Echidna's rule
 
 -- | What the workers of one kind have covered. No report shows it.
 data KindCoverage = KindCoverage

@@ -1,6 +1,7 @@
 //! Coverage by pieces of straight code: Echidna marks every instruction and
 //! every jump, here each piece and jump is reported once per worker and depth.
 use alloy_primitives::{B256, hex, keccak256, map::HashMap};
+use crate::history::{Step, Steps};
 use evm2::interpreter::op;
 use std::{borrow::Cow, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
 
@@ -98,8 +99,13 @@ struct Mark {
     reverted: u64,
 }
 
+/// Whether it creates a contract, and the hash of the code. For clones it is
+/// the hash of their common program, see `clone_program`.
+pub type CodeKey = (bool, B256);
+
 /// What one worker has seen of a code.
 pub struct Unit {
+    pub key: CodeKey,
     pub code: Arc<Code>,
     /// Echidna knows the bytes behind this number.
     pub sent: bool,
@@ -112,7 +118,7 @@ pub struct Unit {
 #[derive(Default)]
 pub struct Seen {
     pub units: Vec<Unit>,
-    numbers: HashMap<(bool, B256), u32>,
+    numbers: HashMap<CodeKey, u32>,
     /// The codes that Echidna has not been sent yet. One that only runs
     /// deeper than the depths that are marked is never new, and still counted.
     pub unsent: Vec<u32>,
@@ -140,6 +146,8 @@ pub struct Seen {
     waiting: u32,
     /// Too many codes: forget everything before the next call.
     full: bool,
+    /// For a worker that goes by Medusa's rule for what is new.
+    pub steps: Steps,
 }
 
 /// Echidna takes the counts after this many calls.
@@ -222,11 +230,12 @@ impl Seen {
         let program = code_program(creation, bytes);
         let (hash, bytes) = program.as_ref().map_or((hash, bytes), |program| (keccak256(program), &program[..]));
         let next = self.units.len() as u32;
-        let number = *self.numbers.entry((creation, hash)).or_insert(next);
+        let key = (creation, hash);
+        let number = *self.numbers.entry(key).or_insert(next);
         if number == next {
             let code = codes.get(creation, hash, bytes);
             let marks = vec![Mark::default(); code.blocks.len()];
-            self.units.push(Unit { code, sent: false, marks, edges: vec![0; 1024] });
+            self.units.push(Unit { key, code, sent: false, marks, edges: vec![0; 1024] });
             self.unsent.push(number);
         }
         number
@@ -265,6 +274,29 @@ impl Seen {
             }
         }
         (at, fresh)
+    }
+
+    /// Notes for Medusa's rule that a frame at `place` goes from block `from`,
+    /// or from `START`, to the instruction at `pc`.
+    pub fn step(&mut self, place: u32, number: u32, from: u32, pc: usize) {
+        let code = &self.units[number as usize].code;
+        // Behind the end of the code is a STOP that is no instruction of it.
+        if pc >= code.bytes.len() {
+            return;
+        }
+        if from == START {
+            self.steps.note(place, Step::Enter);
+        } else if let block = code.blocks[from as usize] && block.jumps {
+            self.steps.note(place, Step::Jump { from: block.last, to: pc as u32 });
+        }
+    }
+
+    /// Notes for Medusa's rule that a frame at `place` ended in `block`, at
+    /// its last instruction or, if it stopped before that, at `at`.
+    pub fn end(&mut self, place: u32, number: u32, block: u32, at: Option<u32>, failed: bool) {
+        if let Some(block) = self.units[number as usize].code.blocks.get(block as usize) {
+            self.steps.note(place, Step::End { at: at.unwrap_or(block.last), failed });
+        }
     }
 
     /// A frame stopped at the instruction `at` and did not finish `block`,
@@ -326,6 +358,7 @@ impl Seen {
     /// The call is given back to hevm, which reports its coverage itself, or
     /// it runs again.
     pub fn undo(&mut self) {
+        self.steps.undo();
         for (unit, block) in self.entered.drain(..) {
             self.units[unit as usize].marks[block as usize].in_call = 0;
         }

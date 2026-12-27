@@ -1,6 +1,7 @@
 //! Runs Echidna's calls in evm2. State in, one call, state changes out.
 pub mod cheats;
 pub mod coverage;
+pub mod history;
 mod ffi;
 #[cfg(feature = "referee")]
 pub mod referee;
@@ -9,6 +10,7 @@ mod stack;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U256, keccak256, map::{HashMap, HashSet}};
 use cheats::{CHEATCODE, CONSOLE, Cheat};
 use coverage::{Codes, Seen};
+use history::History;
 use evm2::{
     BaseEvmTypes, Evm, ExecutionError, Inspector, InspectorConfig, OpcodeSet, Precompiles, SpecId,
     Version,
@@ -44,6 +46,20 @@ pub struct Base {
     pub live: bool,
     pub learned: RwLock<Learned>,
     pub codes: Codes,
+    /// What the workers of one kind have seen, by the number of the kind.
+    histories: Mutex<HashMap<u64, Arc<History>>>,
+}
+
+impl Base {
+    pub fn history(&self, kind: u64) -> Arc<History> {
+        self.histories.lock().unwrap().entry(kind).or_default().clone()
+    }
+
+    /// The address at which Medusa's rule counts what runs at this one.
+    fn place(&self, address: Address) -> Address {
+        let info = self.accounts.get(&address).and_then(|account| account.info.as_ref());
+        if info.is_some_and(|info| info.code_hash != KECCAK256_EMPTY) { address } else { Address::ZERO }
+    }
 }
 
 #[derive(Default)]
@@ -151,6 +167,8 @@ impl Database for Db {
 #[derive(Default, Clone)]
 struct Frame {
     unit: u32,
+    /// For Medusa's rule: the number of its place, see `Steps`.
+    place: Option<u32>,
     /// The block this frame is in, and whether it was new at this depth when
     /// the frame entered it.
     block: u32,
@@ -172,6 +190,8 @@ struct Watcher {
     base: Arc<Base>,
     frames: Vec<Frame>,
     seen: Seen,
+    /// Whether to note steps for Medusa's rule.
+    steps: bool,
     logs: Vec<Log>,
     /// The slots that were read and written since `record()`, in this order.
     accesses: Option<Accesses>,
@@ -190,9 +210,9 @@ struct Watcher {
     /// Counts every instruction on its own, see `referee.rs`.
     #[cfg(feature = "referee")]
     lines: Option<referee::LineCollector>,
-    /// Every instruction that started while `all` was set: (unit, depth, pc).
+    /// Every instruction that started while `all` was set, and the ends of frames.
     #[cfg(test)]
-    trace: Vec<(u32, u16, u32)>,
+    trace: Vec<tests::Traced>,
 }
 
 #[derive(Default)]
@@ -219,6 +239,9 @@ impl Watcher {
     #[inline]
     fn enter(&mut self, pc: usize, depth: u16) {
         let frame = &mut self.frames[depth as usize];
+        if let Some(place) = frame.place {
+            self.seen.step(place, frame.unit, frame.block, pc);
+        }
         (frame.block, frame.fresh) = self.seen.enter(frame.unit, depth, frame.block, pc);
     }
 
@@ -260,19 +283,29 @@ impl Watcher {
             caller.stepped
         });
         let Some(frame) = self.frames.get_mut(depth as usize) else { return };
+        if !std::mem::take(&mut frame.running) {
+            return;
+        }
+        #[cfg(test)]
+        if self.all {
+            self.trace.push(tests::Traced::End { depth, failed: !stop.is_success() });
+        }
         // These end a block, or come after the code of a creation has returned.
         let whole = matches!(
             stop,
             Stop | Return | SelfDestruct | Revert | InvalidJump | CreateContractSizeLimit | CreateContractStartingWithEF
         );
-        if !std::mem::take(&mut frame.running) || whole {
-            return;
+        let known = whole || frame.stopped.is_some();
+        if let (Some(place), true) = (frame.place, known) {
+            let at = if whole { None } else { frame.stopped };
+            self.seen.end(place, frame.unit, frame.block, at, !stop.is_success());
         }
         match frame.stopped {
+            _ if whole => {}
             Some(at) => self.seen.cut(frame.unit, frame.block, depth, frame.fresh, at),
             // Nobody watched that instruction: the call runs again, see
-            // `Machine::call`, unless the block is known and nothing is counted.
-            None if frame.fresh || self.seen.counting => self.lost.push(frame.number),
+            // `Machine::call`, unless the block is known and nobody asks for more.
+            None if frame.fresh || self.seen.counting || frame.place.is_some() => self.lost.push(frame.number),
             None => {}
         }
     }
@@ -423,7 +456,11 @@ impl Inspector<T> for Watcher {
         self.started += 1;
         let stepped = self.all || self.find.binary_search(&number).is_ok() || interp.gas().remaining() < LOW_GAS;
         self.stepping = stepped;
-        *self.frame(depth) = Frame { unit, block: coverage::START, running: true, number, stepped, ..Frame::default() };
+        let place = self.steps.then(|| {
+            let address = self.base.place(message.destination);
+            self.seen.steps.place((address, self.seen.units[unit as usize].key))
+        });
+        *self.frame(depth) = Frame { unit, place, block: coverage::START, running: true, number, stepped, ..Frame::default() };
         // A JUMPDEST is seen on its own, here as well.
         if interp.opcode() != op::JUMPDEST {
             self.enter(0, depth);
@@ -438,8 +475,9 @@ impl Inspector<T> for Watcher {
         }
         #[cfg(test)]
         if self.all {
-            let depth = interp.message().depth;
-            self.trace.push((self.frames[depth as usize].unit, depth, interp.pc() as u32));
+            let (depth, address) = (interp.message().depth, interp.message().destination);
+            let unit = self.frames[depth as usize].unit;
+            self.trace.push(tests::Traced::Instruction { unit, depth, address, pc: interp.pc() as u32 });
         }
         let opcode = interp.opcode();
         if matches!(opcode, op::JUMPDEST | op::JUMPI) && self.low(interp) {
@@ -642,6 +680,8 @@ pub struct Done {
     pub timestamp: U256,
     /// Unit and pc of the last instruction.
     pub last: (u32, u32),
+    /// Whether the call is new to its kind, for a machine with a history.
+    pub new: bool,
 }
 
 /// One worker's machine. Calls build on each other until `reset`.
@@ -650,6 +690,8 @@ pub struct Machine {
     base: Arc<Base>,
     /// Whether it counts how often each block is entered.
     counting: bool,
+    /// Of the kind of its worker, if that goes by Medusa's rule.
+    history: Option<Arc<History>>,
     /// Here between calls, inside `evm` during a call.
     watcher: Option<Box<Watcher>>,
     /// The changes of the last successful call.
@@ -681,6 +723,7 @@ impl Machine {
             base: base.clone(),
             frames: Vec::new(),
             seen: Seen::default(),
+            steps: false,
             logs: Vec::new(),
             accesses: None,
             abort: None,
@@ -698,6 +741,7 @@ impl Machine {
             evm,
             base,
             counting: false,
+            history: None,
             watcher: Some(Box::new(watcher)),
             changes: Vec::new(),
             missing,
@@ -726,6 +770,11 @@ impl Machine {
         self.seen().counting = true;
     }
 
+    /// From now on say what is new by Medusa's rule, for workers of this kind.
+    pub fn judge(&mut self, kind: u64) {
+        self.history = Some(self.base.history(kind));
+    }
+
     /// The counts since the last time, see `Seen::take_counts`.
     pub fn take_counts(&mut self) -> Vec<u64> {
         let mut out = Vec::new();
@@ -738,6 +787,7 @@ impl Machine {
     pub fn call(&mut self, block: Block, tx: Tx, ask: bool) -> Result<Done, Unsupported> {
         self.changes.clear();
         self.seen().before_call();
+        self.watcher().steps = self.history.is_some() && !ask;
         let mut result = self.run(block, &tx);
         // Inner frames stopped with an error where nobody watched. The call
         // runs again with every instruction of those frames watched, which
@@ -767,8 +817,10 @@ impl Machine {
             Ok(_) => {}
             Err(_) => self.seen().undo(),
         }
-        if let (Ok(done), false) = (&result, ask) {
-            self.seen().keep(done.stop == InstrStop::Revert);
+        if let (Ok(done), false) = (&mut result, ask) {
+            let watcher = self.watcher.as_mut().expect("between calls");
+            watcher.seen.keep(done.stop == InstrStop::Revert);
+            done.new = self.history.as_ref().is_some_and(|history| watcher.seen.steps.keep(history));
         }
         self.evm.state_mut().clear_transaction_state();
         result
@@ -840,6 +892,7 @@ impl Machine {
             number: env.number,
             timestamp: env.timestamp,
             last,
+            new: false,
         })
     }
 
@@ -856,7 +909,15 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::hex;
+    use history::Step;
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// What a machine notes that watches every instruction.
+    pub enum Traced {
+        Instruction { unit: u32, depth: u16, address: Address, pc: u32 },
+        End { depth: u16, failed: bool },
+    }
 
     /// An instruction of a code.
     type Place = (Vec<u8>, u32);
@@ -866,13 +927,17 @@ mod tests {
 
     /// A machine with these codes at the addresses `FIRST` + 1, 2, ...
     fn machine(codes: &[Vec<u8>]) -> Machine {
+        Machine::new(base(codes))
+    }
+
+    fn base(codes: &[Vec<u8>]) -> Arc<Base> {
         let mut base = Base::default();
         for (at, code) in codes.iter().enumerate() {
             let info = AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code)));
             let account = Account { info: Some(info), storage: HashMap::default(), complete: true };
             base.accounts.insert(Address::with_last_byte(FIRST + at as u8 + 1), account);
         }
-        Machine::new(Arc::new(base))
+        Arc::new(base)
     }
 
     /// What the last call reported as new: instruction and depth.
@@ -922,27 +987,78 @@ mod tests {
         (Block { gas_limit: U256::MAX, ..Block::default() }, tx)
     }
 
+    /// Calls the first code with this input and more than enough gas.
+    fn call(machine: &mut Machine, input: u64) -> Result<Done, Unsupported> {
+        let (block, tx) = first_call(input);
+        machine.call(block, tx, false)
+    }
+
+    /// The steps of a call as Medusa's tracer takes them from every instruction,
+    /// fuzzing/coverage/coverage_tracer.go:171-273.
+    fn steps(machine: &mut Machine, trace: &[Traced]) -> HashSet<(history::Place, Step)> {
+        struct FrameState { place: history::Place, last: u32, just_jumped: bool }
+        let mut frames: HashMap<u16, FrameState> = HashMap::default();
+        let mut out = HashSet::default();
+        for traced in trace {
+            match *traced {
+                Traced::Instruction { unit, depth, address, pc } => {
+                    let place = (machine.base.place(address), machine.seen().units[unit as usize].key);
+                    // The STOP behind the end of a code, which Medusa takes for an instruction.
+                    let Some(&opcode) = machine.seen().units[unit as usize].code.bytes.get(pc as usize) else { continue };
+                    match frames.get(&depth) {
+                        None => _ = out.insert((place, Step::Enter)),
+                        Some(frame) if frame.just_jumped => _ = out.insert((place, Step::Jump { from: frame.last, to: pc })),
+                        Some(_) => {}
+                    }
+                    frames.insert(depth, FrameState { place, last: pc, just_jumped: matches!(opcode, op::JUMP | op::JUMPI) });
+                }
+                Traced::End { depth, failed } => {
+                    if let Some(FrameState { place, last, .. }) = frames.remove(&depth) {
+                        out.insert((place, Step::End { at: last, failed }));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Calls the first code with each of the inputs in two machines. One watches
     /// every instruction: what starts there is what hevm marks and counts,
     /// the instruction that fails included. The other works as in a campaign
     /// and has to report the same coverage after every call, and the same
-    /// counts at the end. Returns how many calls it had to run twice.
-    fn same_as_watching_all(codes: &[Vec<u8>], counting: bool, inputs: impl Iterator<Item = u64>) -> u64 {
+    /// counts at the end. By Medusa's rule it has to find the same steps, and
+    /// say for each call whether there was a new one. Returns how many calls it
+    /// had to run twice without that rule.
+    fn same_as_watching_all(codes: &[Vec<u8>], counting: bool, inputs: impl Iterator<Item = u64> + Clone) -> u64 {
+        compare(codes, counting, true, inputs.clone());
+        compare(codes, counting, false, inputs)
+    }
+
+    fn compare(codes: &[Vec<u8>], counting: bool, judged: bool, inputs: impl Iterator<Item = u64>) -> u64 {
         let (mut all, mut fast) = (machine(codes), machine(codes));
         all.watcher().all = true;
         if counting {
             fast.count();
         }
+        if judged {
+            fast.judge(1);
+        }
+        let mut known = HashSet::default();
         let (mut truth, mut reported) = (BTreeSet::new(), BTreeSet::new());
         let mut counts = BTreeMap::<Place, u64>::new();
         let mut twice = 0;
         for input in inputs {
-            let (block, tx) = first_call(input);
-            let end = |machine: &mut Machine| machine.call(block, tx.clone(), false).map(|done| (done.stop, done.gas_left)).ok();
-            let (slow, done) = (end(&mut all), end(&mut fast));
-            assert_eq!(done, slow, "input {input}");
-            assert!(done.is_some(), "input {input}");
-            for (unit, depth, pc) in std::mem::take(&mut all.watcher().trace) {
+            let (slow, done) = (call(&mut all, input).unwrap(), call(&mut fast, input).unwrap());
+            assert_eq!((done.stop, done.gas_left), (slow.stop, slow.gas_left), "input {input}");
+            let trace = std::mem::take(&mut all.watcher().trace);
+            let before = known.len();
+            if judged {
+                known.extend(steps(&mut all, &trace));
+            }
+            assert_eq!(done.new, known.len() > before, "input {input}");
+            assert!(fast.base.history(1).same(&known), "input {input}");
+            for traced in trace {
+                let Traced::Instruction { unit, depth, pc, .. } = traced else { continue };
                 let code = all.seen().units[unit as usize].code.bytes.clone();
                 // behind the end there is a STOP that is no instruction of the code
                 if (pc as usize) < code.len() {
@@ -999,7 +1115,7 @@ mod tests {
     const LONG_LOG: [u8; 6] = [op::PUSH2, 0x40, 0, op::PUSH0, op::LOG0, op::STOP];
 
     /// Gas from nothing to more than enough, and down again in other steps.
-    fn sweep(most: u64) -> impl Iterator<Item = u64> {
+    fn sweep(most: u64) -> impl Iterator<Item = u64> + Clone {
         (0..300).chain((300..most).step_by(41)).chain((0..most).rev().step_by(17))
     }
 
@@ -1075,6 +1191,155 @@ mod tests {
         assert_eq!(same_as_watching_all(&[caller(op::CALL, 2, 1), LONG_LOG.to_vec()], true, [5_000].into_iter()), 1);
         // With little gas the frame is watched from its start.
         assert_eq!(same_as_watching_all(&[caller(op::CALL, 2, 0), LOG.to_vec()], true, [100, 100].into_iter()), 0);
+    }
+
+    /// Calls the codes with these numbers, one after another, with all the gas.
+    fn calls(to: &[u8]) -> Vec<u8> {
+        to.iter().flat_map(|to| caller(op::CALL, *to, 1)[..9].to_vec()).chain([op::STOP]).collect()
+    }
+
+    /// Machines with these codes that share one history.
+    fn judged<const N: usize>(codes: &[Vec<u8>]) -> [Machine; N] {
+        let base = base(codes);
+        std::array::from_fn(|_| {
+            let mut machine = Machine::new(base.clone());
+            machine.judge(1);
+            machine
+        })
+    }
+
+    #[test]
+    fn a_loop_that_goes_round_again_is_new_once() {
+        // runs a loop as often as the input says, at least once
+        let code = vec![op::PUSH0, op::CALLDATALOAD, op::JUMPDEST, op::PUSH1, 1, op::SWAP1, op::SUB, op::DUP1, op::PUSH1, 2, op::JUMPI, op::STOP];
+        let [mut one, mut other] = judged(&[code]);
+        // straight through; round once, by the same instructions but another jump; more often
+        let new = |machine: &mut Machine, input| call(machine, input).unwrap().new;
+        assert_eq!([1, 1, 2, 2, 3, 7].map(|input| new(&mut one, input)), [true, false, true, false, false, false]);
+        // what one machine found is not new to another
+        assert_eq!([1, 2].map(|input| new(&mut other, input)), [false, false]);
+        // and a machine without a history says nothing
+        assert!(!call(&mut Machine::new(one.base.clone()), 1).unwrap().new);
+    }
+
+    #[test]
+    fn a_step_counts_for_its_address_and_its_end() {
+        let ends = vec![op::PUSH0, op::CALLDATALOAD, op::PUSH1, 6, op::JUMPI, op::STOP, op::JUMPDEST, op::PUSH0, op::PUSH0, op::REVERT];
+        // one code at two addresses is new twice, and at each of them only once
+        for to in [&[2u8, 3][..], &[2], &[3], &[2, 2]] {
+            let [mut machine] = judged(&[calls(to), ends.clone(), ends.clone()]);
+            assert!(call(&mut machine, 0).unwrap().new);
+            assert!(!call(&mut machine, 0).unwrap().new);
+            // each frame has its start and its end
+            let addresses = HashSet::<u8>::from_iter(to.iter().copied()).len();
+            assert_eq!(machine.base.history(1).len(), 2 + 3 * addresses);
+        }
+        // The frame gets as much gas as the input says. It fails at each of its
+        // instructions, the last time at RETURN, for the memory, and then it returns there.
+        let [mut machine] = judged(&[caller(op::CALL, 2, 0), vec![op::PUSH1, 32, op::PUSH0, op::RETURN]]);
+        let new: Vec<u64> = (0..20).filter(|gas| call(&mut machine, *gas).unwrap().new).collect();
+        assert_eq!(new, [0, 3, 5, 8]);
+        // the caller 2, and of the frame its start and four ends
+        assert_eq!(machine.base.history(1).len(), 2 + 5);
+    }
+
+    #[test]
+    fn a_reverted_frame_keeps_its_steps() {
+        let reverts = vec![op::PUSH0, op::PUSH0, op::REVERT];
+        // an inner one, and the whole call
+        let [mut machine] = judged(&[calls(&[2]), reverts.clone()]);
+        assert_eq!([0, 0].map(|input| call(&mut machine, input).unwrap().new), [true, false]);
+        assert_eq!(machine.base.history(1).len(), 4);
+        let [mut machine] = judged(&[reverts]);
+        assert_eq!([0, 0].map(|input| call(&mut machine, input).unwrap().new), [true, false]);
+        assert_eq!(machine.base.history(1).len(), 2);
+    }
+
+    #[test]
+    fn a_call_that_does_not_stay_leaves_no_step() {
+        // without an input it ends, with one it asks for a cheatcode that does not exist
+        let mut code = vec![op::PUSH0, op::CALLDATALOAD, op::PUSH1, 6, op::JUMPI, op::STOP, op::JUMPDEST];
+        code.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH20]);
+        code.extend(CHEATCODE);
+        code.extend([op::GAS, op::CALL, op::STOP]);
+        let [mut machine] = judged(&[code.clone()]);
+        assert!(call(&mut machine, 1).is_err());
+        assert_eq!(machine.base.history(1).len(), 0);
+        // so all of it is new to the first call that stays: start, jump, end
+        assert!(call(&mut machine, 0).unwrap().new);
+        assert_eq!(machine.base.history(1).len(), 3);
+        // one that only asks for an answer leaves none either
+        let [mut machine] = judged(&[code]);
+        let tx = Tx { sender: Address::ZERO, target: Address::with_last_byte(FIRST + 1), input: Bytes::new(), value: U256::ZERO, gas: 100_000, gas_price: U256::ZERO };
+        assert!(!machine.call(Block::default(), tx, true).unwrap().new);
+        assert!(call(&mut machine, 0).unwrap().new);
+        // Two frames stop where nobody watched, so the call runs twice. Only
+        // the second run counts: the steps are those of one run.
+        let [mut machine] = judged(&[caller(op::CALL, 2, 0), LONG_LOG.to_vec()]);
+        assert!(call(&mut machine, 5_000).unwrap().new);
+        assert_eq!(machine.seen().twice, 1);
+        assert_eq!(machine.base.history(1).len(), 4);
+        assert!(!call(&mut machine, 5_000).unwrap().new);
+    }
+
+    #[test]
+    fn steps_survive_new_numbers_for_the_codes() {
+        let [mut machine] = judged(&[calls(&[2]), LOG.to_vec()]);
+        assert!(call(&mut machine, 0).unwrap().new);
+        // as after too many codes: the machine starts from nothing
+        *machine.seen() = Seen::default();
+        assert!(!call(&mut machine, 0).unwrap().new);
+    }
+
+    #[test]
+    fn contracts_made_later_are_at_one_place() {
+        // Makes a contract that logs, or another one, by the first byte of the
+        // input, and calls it. Each gets an address of its own.
+        let runtime = [op::PUSH1, 32, op::PUSH0, op::LOG0, op::STOP];
+        let mut init = vec![op::PUSH5];
+        init.extend(runtime);
+        init.extend([op::PUSH0, op::MSTORE, op::PUSH1, 5, op::PUSH1, 27, op::RETURN]);
+        let mut maker = vec![op::PUSH1, init.len() as u8, op::PUSH1, 31, op::PUSH0, op::CODECOPY];
+        maker.extend([op::PUSH1, init.len() as u8, op::PUSH0, op::PUSH0, op::CREATE]);
+        maker.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::DUP6, op::GAS, op::CALL, op::POP]);
+        maker.push(op::STOP);
+        maker.resize(31, op::STOP);
+        maker.extend(init);
+        let [mut machine] = judged(&[maker]);
+        assert!(call(&mut machine, 0).unwrap().new);
+        let steps = machine.base.history(1).len();
+        // the maker, the creation and the new contract: a start and an end each
+        assert_eq!(steps, 6);
+        for _ in 0..5 {
+            assert!(!call(&mut machine, 0).unwrap().new);
+        }
+        assert_eq!(machine.base.history(1).len(), steps);
+    }
+
+    #[test]
+    fn a_clone_has_its_address_and_the_code_of_all() {
+        // clones of the last code, each with other data behind its program
+        let count = 5;
+        let clone = |data: u8| {
+            let mut code = hex::decode("3d3d3d3d363d3d37610003603736393661000301").unwrap();
+            code.extend([0x3d, 0x73]);
+            code.extend(Address::with_last_byte(FIRST + count + 2));
+            code.extend(hex::decode("5af43d3d93803e603557fd5bf3").unwrap());
+            code.extend([data, 0, 3]);
+            code
+        };
+        let to: Vec<u8> = (2..count + 2).collect();
+        let mut codes = vec![calls(&to)];
+        codes.extend((0..count).map(clone));
+        codes.push(vec![op::PUSH0, op::PUSH0, op::RETURN]);
+        let [mut machine] = judged(&codes);
+        assert!(call(&mut machine, 0).unwrap().new);
+        // one unit for the program, not one for each clone
+        assert_eq!(machine.seen().units.len(), 3);
+        // The caller has a start and an end. A clone has these and a jump, and
+        // the implementation, which runs at the address of the clone, too.
+        assert_eq!(machine.base.history(1).len(), 2 + count as usize * (3 + 2));
+        assert!(!call(&mut machine, 0).unwrap().new);
     }
 
     #[test]

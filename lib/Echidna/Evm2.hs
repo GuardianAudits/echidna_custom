@@ -208,9 +208,9 @@ coverageByKind env = Map.fromList <$> forM kinds (\kind -> do
     kinds = [kind | length (kindsIn conf.cores) > 1, kind <- kindsIn conf.cores, (rulesFor conf kind).newRule == EchidnaNew]
 
 -- | The machine, made at the first call. With a slot it also counts how often
--- each instruction runs, and with a kind a call is new when it is new to that.
-workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> Maybe CoreKind -> IO Worker
-workerFor shared ref counts kind = readIORef ref >>= \case
+-- each instruction runs, and with a kind it says what is new to that.
+workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> Maybe (CoreKind, NewRule) -> IO Worker
+workerFor shared ref counts rule = readIORef ref >>= \case
   Just worker -> pure worker
   Nothing -> do
     machine <- c_machineNew shared.base
@@ -219,8 +219,10 @@ workerFor shared ref counts kind = readIORef ref >>= \case
     codes <- newIORef IntMap.empty
     alone <- newIORef False
     forM_ counts $ const $ c_machineCount machine
-    let judge = ByCoverage . (shared.coverageOf Map.!) <$> kind
-        worker = Worker { machine, holds, units, codes, alone, counts, judge }
+    judge <- forM rule $ \case
+      (kind, MedusaNew) -> BySteps <$ c_machineJudge machine (fromIntegral (fromEnum kind))
+      (kind, EchidnaNew) -> pure $ ByCoverage $ shared.coverageOf Map.! kind
+    let worker = Worker { machine, holds, units, codes, alone, counts, judge }
     writeIORef ref (Just worker)
     pure worker
 
@@ -275,18 +277,19 @@ askEvm2 env evm2 slot vm tx =
 countsIn :: Env -> CovSlot -> Maybe CovSlot
 countsIn env slot = if env.hitCountBudget > 0 && env.cfg.campaignConf.engine == FastEvm then Just slot else Nothing
 
--- | The kind of the fuzz worker with this slot, when a call is new if it is new
--- to the workers of that kind. It is so when there are other kinds: a worker
--- would else keep nothing that another kind found first. Without this a call is
--- new if it is new to all.
-judgeIn :: Env -> Evm2 -> CovSlot -> Maybe CoreKind
+-- | The kind of the fuzz worker with this slot and its rule, when a call is new
+-- if it is new to the workers of that kind. By Medusa's rule it always is so,
+-- by Echidna's only when there are other kinds: a worker would else keep nothing
+-- that another kind found first. Without this a call is new if it is new to all.
+judgeIn :: Env -> Evm2 -> CovSlot -> Maybe (CoreKind, NewRule)
 judgeIn env evm2 slot
   | evm2.reports == AllCoverage || slot.slotIx >= getNFuzzWorkers conf = Nothing
-  | length (kindsIn conf.cores) > 1 && (rulesFor conf kind).newRule == EchidnaNew = Just kind
-  | otherwise = Nothing
+  | rule == EchidnaNew && length (kindsIn conf.cores) == 1 = Nothing
+  | otherwise = Just (kind, rule)
   where
     conf = env.cfg.campaignConf
     kind = coreOf conf.cores slot.slotIx
+    rule = (rulesFor conf kind).newRule
 
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
@@ -299,7 +302,7 @@ withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
 -- whether the call is new to that. With a slot, its hit counts grow too, some
 -- calls later.
 callEvm2
-  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe CoreKind -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
+  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe (CoreKind, NewRule) -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
 callEvm2 env evm2 machineOf counts judge entryOf tx vm0
   | Just ref <- machineOf, supported = do
@@ -452,13 +455,16 @@ getCoverage env evm2 worker entryOf result = do
   grew <- lift $ inEach lastEntry $ \_ entry -> if lastPc >= entry.len then pure False else do
     old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
     pure $ not (old `testBit` result)
+  newToKind <- (== 1) <$> word64
   todo <- word64
   lift $ do
     when (testBit todo 1) $ takeCounts evm2 worker
     when (testBit todo 0) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
-  pure $ or blocks || or edges || grew
+  pure $ case worker.judge of
+    Just BySteps -> newToKind
+    _ -> or blocks || or edges || grew
   where
-    kindCoverage = (\(ByCoverage own) -> own) <$> worker.judge
+    kindCoverage = case worker.judge of { Just (ByCoverage own) -> Just own; _ -> Nothing }
     entriesOf contract = entryOf contract >>= traverse (\entry -> (entry,) <$> traverse (`entryLike` entry) kindCoverage)
     -- Mark something in the coverage of all workers and, if the kind of this
     -- one has its own, there too. The own one then says whether it was new.
