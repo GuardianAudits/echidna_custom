@@ -76,9 +76,8 @@ genTx world deployedContracts = do
   (addr, sigs) <- rElem' $ Set.fromList allContracts
   solCall <- genInteractionsM genDict sigs
 
-  value <- genValue txConf.maxValue genDict.dictValues world.payableSigs solCall
-  ts <- (,) <$> genDelay txConf.maxTimeDelay genDict.dictValues
-            <*> genDelay txConf.maxBlockDelay genDict.dictValues
+  value <- genValueFor genDict txConf.maxValue world solCall
+  ts <- genDelays genDict txConf
   pure $ Tx { call = SolCall solCall
             , src = sender
             , dst = addr
@@ -125,9 +124,8 @@ genTxFromPrototype world deployedContracts (pName, pArgs) = do
        vals <- zipWithM genArg pArgs types
        pure (addr, (name, vals))
 
-  value <- genValue txConf.maxValue genDict.dictValues world.payableSigs solCall
-  ts <- (,) <$> genDelay txConf.maxTimeDelay genDict.dictValues
-            <*> genDelay txConf.maxBlockDelay genDict.dictValues
+  value <- genValueFor genDict txConf.maxValue world solCall
+  ts <- genDelays genDict txConf
   pure $ Tx { call = SolCall solCall
             , src = sender
             , dst = dstAddr
@@ -151,6 +149,34 @@ callableContracts env sigMap deployedContracts = do
     toContractA (addr, c) =
       fmap (forceAddr addr,) . snd <$> lookupUsingCodehash env.codehashMap c env.dapp sigMap
 
+-- | The time and the blocks to wait before a call, by the rule of the worker.
+genDelays :: MonadRandom m => GenDict -> TxConf -> m (W256, W256)
+genDelays dict txConf = case dict.valueRule of
+  EchidnaValues -> (,) <$> genDelay txConf.maxTimeDelay dict.dictValues
+                       <*> genDelay txConf.maxBlockDelay dict.dictValues
+  MedusaValues -> do
+    -- fuzzing/fuzzer_worker_sequence_generator.go:349-367. Each block has a time
+    -- of its own, so there are never more blocks than seconds.
+    blocks <- medusaUpTo txConf.maxBlockDelay dict
+    time <- medusaUpTo txConf.maxTimeDelay dict
+    pure (time, if blocks <= time then blocks else if time == 0 then 0 else blocks `mod` time)
+
+-- | The ether of a call, by the rule of the worker.
+genValueFor :: MonadRandom m => GenDict -> W256 -> World -> SolCall -> m W256
+genValueFor dict maxValue world call = case dict.valueRule of
+  EchidnaValues -> genValue maxValue dict.dictValues world.payableSigs call
+  -- fuzzing/fuzzer_worker_sequence_generator.go:311-315
+  MedusaValues | selectorOf call `Set.member` world.payableInAbi -> medusaUpTo maxValue dict
+               | otherwise -> pure 0
+
+-- | An integer of 64 bits by Medusa's rule, up to a limit. What is above it is
+-- wrapped around.
+medusaUpTo :: MonadRandom m => W256 -> GenDict -> m W256
+medusaUpTo limit dict = fromInteger . (`mod` (toInteger limit + 1)) <$> medusaInt dict Nothing False 64
+
+selectorOf :: SolCall -> FunctionSelector
+selectorOf = hashSig . encodeSig . signatureCall
+
 genDelay :: MonadRandom m => W256 -> Set W256 -> m W256
 genDelay mv ds =
   join $ oftenUsually fromDict randValue
@@ -165,14 +191,13 @@ genValue
   -> SolCall
   -> m W256
 genValue mv ds ps sc =
-  if sig `elem` ps then
+  if selectorOf sc `elem` ps then
     join $ oftenUsually fromDict randValue
   else
     -- once in a while, this will generate value in a non-payable function
     join $ usuallyVeryRarely (pure 0) randValue
   where
     randValue = fromIntegral <$> getRandomR (0 :: Integer, fromIntegral mv)
-    sig = (hashSig . encodeSig . signatureCall) sc
     fromDict = (`mod` (mv + 1)) <$> rElem' ds
 
 -- | Check if a 'Transaction' is as \"small\" (simple) as possible (using ad-hoc heuristics).

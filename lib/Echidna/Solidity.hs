@@ -469,6 +469,8 @@ mkWorld SolConf{sender, testMode} sigMap maybeContract slitherInfo contracts =
   let
     eventMap = Map.unions $ map (.eventMap) contracts
     payableSigs = filterResults maybeContract slitherInfo.payableFunctions
+    payableInAbi = Set.fromList
+      [ selector | contract <- contracts, (selector, method) <- Map.toList contract.abiMap, method.mutability == Payable ]
     assertSigs = filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts)
     as = if isAssertionMode testMode then filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts) else []
     cs = if isFoundryMode testMode then [] else filterResults maybeContract slitherInfo.constantFunctions \\ as
@@ -478,6 +480,7 @@ mkWorld SolConf{sender, testMode} sigMap maybeContract slitherInfo contracts =
            , highSignatureMap
            , lowSignatureMap
            , payableSigs
+           , payableInAbi
            , assertSigs
            , eventMap
            }

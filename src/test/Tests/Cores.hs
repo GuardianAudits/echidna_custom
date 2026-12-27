@@ -48,7 +48,7 @@ import Echidna.Solidity (compileContracts)
 import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Transaction (changeTx)
+import Echidna.Transaction (changeTx, genTx)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
@@ -260,6 +260,28 @@ coreTests = testGroup "Kinds of workers"
       -- a learned number keeps its sign
       let learned = learnValues (Map.singleton (AbiIntType 64) $ Set.singleton $ AbiInt 64 (-5)) (dictFor (rulesOf Medusish) emptyDict)
       learned.integers @?= Set.fromList [0, 1, 2, -1, -5]
+  , testCase "waits and ether by the rule of Medusa" $ do
+      (env, vm, dict) <- prepareFile "cores/Pays.sol" 7 "Pays" Hevm id
+      let learned = 777
+          -- the known integers are this one and the highest of 64 bits
+          values = dict { valueRule = MedusaValues, integers = Set.singleton (toInteger learned) }
+      txs <- asWorker (rulesOf Medusish) (env, vm, values) $ replicateM 20000 $ genTx env.world vm.env.contracts
+      let share p xs = genericLength (filter p xs) / genericLength xs :: Double
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.02
+          etherOf name = [ tx.value | tx@Tx { call = SolCall (name', _) } <- txs, name == name' ]
+          (times, blocks) = unzip $ (.delay) <$> txs
+      -- half are random, the others one of the two
+      near 0.25 $ share (== learned) (etherOf "pays")
+      near 0.25 $ share (== 2 ^ (64 :: Int) - 1) (etherOf "pays")
+      near 0.5 $ share (`notElem` [learned, 2 ^ (64 :: Int) - 1]) (etherOf "pays")
+      Set.fromList (etherOf "free") @?= Set.singleton 0
+      near 0.25 $ share (== learned) times
+      let ofRandom = [ time | time <- times, time `notElem` [0, learned, (2 ^ (64 :: Int) - 1) `mod` (env.cfg.txConf.maxTimeDelay + 1)] ]
+      near 0.5 $ genericLength ofRandom / genericLength times
+      -- evenly over the range
+      near 0.5 $ share (< env.cfg.txConf.maxTimeDelay `div` 2) ofRandom
+      assertBool "more blocks than seconds" $ and $ zipWith (<=) blocks times
+      assertBool "over the limit" $ all (<= env.cfg.txConf.maxTimeDelay) times && all (<= env.cfg.txConf.maxBlockDelay) blocks
   , testCase "what the dictionary has at the start" $ do
       -- the constants of the source: a number, itself and negated, and no neighbours
       let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"
