@@ -8,7 +8,7 @@ import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR, weighted
 import Echidna.Mutator.Array (interleaveLL)
 import Echidna.Mutator.Corpus (selectFromCorpus)
 import Echidna.Types.Corpus (Corpus)
-import Echidna.Types.Tx (Tx)
+import Echidna.Types.Tx (Tx(..), TxConf(..))
 
 -- | The place of one call in a sequence.
 data Slot
@@ -53,6 +53,14 @@ medusishBase freshShare seqLen corpus = do
   case picked of
     Nothing -> pure (replicate seqLen Fresh, False)
     Just (strategy, changed) -> (, changed) <$> arrange strategy seqLen (selectFromCorpus corpus)
+
+-- | The first call of a sequence, never in the block of the deployment: at least
+-- one second and one block later (fuzzing/calls/call_sequence_execution.go:90-110).
+-- Only where the configuration lets no time pass, or no block, it stays there.
+inNewBlock :: TxConf -> Tx -> Tx
+inNewBlock conf tx
+  | conf.maxTimeDelay == 0 || conf.maxBlockDelay == 0 = tx
+  | otherwise = let (time, blocks) = tx.delay in tx { delay = (max 1 time, max 1 blocks) }
 
 -- | Lay out a sequence by a strategy. The action picks an entry of the corpus,
 -- which has at least one call. An entry longer than the sequence is cut.

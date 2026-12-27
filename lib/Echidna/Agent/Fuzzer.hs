@@ -44,7 +44,7 @@ import Echidna.Exec (execTx)
 import Echidna.Execution (replayCorpus, callseqDeciding, updateTests)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
-import Echidna.Mutator.Medusish (Slot(..), medusishBase)
+import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase)
 import Echidna.Shrink (shrinkTest)
 import Echidna.Transaction (changeTx, genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
@@ -466,7 +466,7 @@ genMedusishSeq deployedContracts = do
   rules <- gets (.rules)
   corpus <- ownCorpus
   (slots, changed) <- medusishBase rules.freshShare env.cfg.campaignConf.seqLen corpus
-  decideBy rules.decide $ slots <&> \case
+  decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx
 

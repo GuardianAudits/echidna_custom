@@ -38,7 +38,7 @@ import EVM.Types qualified as EVM (Env(..))
 import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
 import Echidna (prepareContract, withoutSourceHash)
 import Echidna.ABI (GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt, medusaLiterals)
-import Echidna.Agent.Fuzzer (FuzzerAgent(..))
+import Echidna.Agent.Fuzzer (FuzzerAgent(..), genMedusishSeq)
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Exec (execTxWithCov)
@@ -292,6 +292,18 @@ coreTests = testGroup "Kinds of workers"
       near 0.5 $ share (< env.cfg.txConf.maxTimeDelay `div` 2) ofRandom
       assertBool "more blocks than seconds" $ and $ zipWith (<=) blocks times
       assertBool "over the limit" $ all (<= env.cfg.txConf.maxTimeDelay) times && all (<= env.cfg.txConf.maxBlockDelay) blocks
+  , testCase "a sequence starts in a block of its own" $ do
+      (env, vm, dict) <- prepareFile "cores/Pays.sol" 7 "Pays" Hevm id
+      let delays limits = do
+            let withLimits = env { cfg = env.cfg { txConf = limits env.cfg.txConf } }
+            txs <- asWorker (rulesOf Medusish) (withLimits, vm, dictFor (rulesOf Medusish) dict) $ replicateM 300 $ genMedusishSeq vm.env.contracts >>= sequence . take 2
+            pure ((.delay) . head <$> txs, (.delay) . last <$> txs)
+      (firsts, seconds) <- delays id
+      assertBool "no wait before the first call" $ all (\(time, blocks) -> blocks >= 1 && time >= blocks) firsts
+      assertBool "a wait before every other call" $ (0, 0) `elem` seconds
+      -- a suite that lets no time pass keeps it so
+      (still, _) <- delays $ \conf -> conf { maxTimeDelay = 0 }
+      Set.fromList still @?= Set.singleton (0, 0)
   , testCase "functions are chosen as Medusa does" $ do
       campaign@(env, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" Hevm id
       let chosenBy rules = asWorker rules campaign $
