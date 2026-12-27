@@ -351,16 +351,21 @@ impl Worker {
     /// Foundry replays a sequence of a corpus folder only when each of its calls could come from
     /// the generator: corpus.rs:893-945 and 1989-1998.
     pub fn import(&mut self, sequence: Vec<Call>) {
-        if self.can_make(&sequence) {
+        if self.takes(&sequence) {
             self.imports.push_back(sequence.iter().map(call::to_foundry).collect());
         }
     }
 
-    pub fn can_make(&self, sequence: &[Call]) -> bool {
+    /// A call that the core could not have made is replayed as it is. No mutation changes its
+    /// arguments, because they look for its function first (fuzz/src/sequence.rs, `start_invariant`).
+    pub fn takes(&self, sequence: &[Call]) -> bool {
         let targets = self.setup.targets.targets();
         let possible =
             |tx: BasicTxDetails| targets.can_replay(&tx) && self.setup.senders.allows(tx.sender);
-        self.settings.corpus && !sequence.is_empty() && sequence.iter().map(call::to_foundry).all(possible)
+        let mut calls = sequence.iter().map(call::to_foundry);
+        self.settings.corpus
+            && !sequence.is_empty()
+            && if self.settings.foreign_calls { calls.any(possible) } else { calls.all(possible) }
     }
 
     /// corpus.rs:954-1030. Unlike a run it teaches the dictionary nothing.

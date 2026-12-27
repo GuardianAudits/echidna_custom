@@ -48,6 +48,7 @@ pub struct Settings {
     pub compared_values: bool, pub saved_states: bool, pub inner_calls: bool,
     pub max_time_delay: Option<u32>, pub max_block_delay: Option<u32>, pub max_gas_price: Option<u64>,
     pub optimization: bool,
+    pub foreign_calls: bool,               // take sequences with calls that the core could not make; Foundry: false
 }
 impl Settings { pub fn foundry(worker: u32, workers: u32) -> Settings { crate::settings::foundry(worker, workers) } }
 
@@ -130,8 +131,9 @@ impl Core {
 
     // Foundry reads its corpus folder before the first run: each file is replayed once, for all workers.
     // Between two runs: `replay_call` for each call of a file, `end_replay`, then `add` in every worker.
-    /// Whether the core could have made every call. Foundry leaves out other files.
-    pub fn can_make(&self, sequence: &[Call]) -> bool { self.worker.can_make(sequence) }
+    /// Whether the core could have made every call, or with `Settings::foreign_calls` at least one of them.
+    /// Foundry leaves out other files.
+    pub fn takes(&self, sequence: &[Call]) -> bool { self.worker.takes(sequence) }
     /// Tells what a call of a file did. Gives back whether no file before reached that. The worker itself
     /// learns it with `add`.
     pub fn replay_call(&mut self, call: &Call, record: &CallRecord, again: &mut dyn Rerun) -> bool { self.worker.replay_call(call, record, again) }

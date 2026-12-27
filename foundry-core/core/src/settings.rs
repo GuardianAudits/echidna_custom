@@ -54,6 +54,7 @@ pub fn foundry(worker: u32, workers: u32) -> Settings {
         max_block_delay: config.max_block_delay,
         max_gas_price: config.max_gas_price,
         optimization: false,
+        foreign_calls: false,
     }
 }
 

@@ -523,7 +523,7 @@ fn a_sequence_that_was_given_is_the_next_run() {
     assert_eq!(worker.import(&[]), [0, 0]);
     assert_eq!(worker.import(&vec![call.clone(); DEPTH as usize + 1]), [0, 0]);
     let nobody = Call { sender: Address::ZERO, ..call.clone() };
-    assert_eq!(worker.import(&[call.clone(), nobody]), [0, 0]);
+    assert_eq!(worker.import(&[nobody]), [0, 0]);
     assert_eq!(worker.import(&[call.clone()]), [0, 1]);
     assert_eq!(worker.files_left(), [1, 1]);
     assert_eq!(worker.whole_run(), [call], "the run ends with the sequence");
@@ -792,6 +792,52 @@ fn a_file_goes_to_another_worker_when_one_is_gone_but_not_for_ever() {
     late.begin();
     assert_eq!(late.files_left(), [0, 2]);
     assert!(late.corpus() >= 2);
+}
+
+/// A contract in which `set` writes 1 into slot 1 once `open` wrote 1 into slot 0. The list of the
+/// core has only `set`.
+fn opened_first() -> Vec<u8> {
+    // PUSH0, CALLDATALOAD, PUSH1 224, SHR, PUSH4 open(uint256), EQ, PUSH1 20, JUMPI,
+    // PUSH0, SLOAD, PUSH1 26, JUMPI, STOP,
+    // JUMPDEST, PUSH1 1, PUSH0, SSTORE, STOP, JUMPDEST, PUSH1 1, DUP1, SSTORE, STOP
+    let end = hex!("146014575f54601a57005b60015f55005b600180550000");
+    [&hex!("5f3560e01c63")[..], &keccak256("open(uint256)")[..4], &end].concat()
+}
+
+fn open() -> Call {
+    let calldata = [&keccak256("open(uint256)")[..4], &[7; 32]].concat();
+    Call { calldata: calldata.into(), ..solution() }
+}
+
+#[test]
+fn a_foreign_call_in_a_file_makes_the_state_for_later_runs() {
+    let base = Arc::new(base(&opened_first()));
+    let mut workers: [_; 2] = campaign(&base, Given { exchange: Some(0), ..USUAL });
+    let file = [solution(), open(), solution()];
+    for worker in &mut workers {
+        assert_eq!(worker.import(&[open()]), [0, 0], "no call of its own");
+        assert_eq!(worker.import(&file), [0, 1]);
+    }
+    assert_eq!(workers[0].run_all(), U256::ONE);
+    // The other one has only been told of the file.
+    for worker in &mut workers {
+        let again = (0..200).filter(|_| worker.run_all() == U256::ONE).count();
+        assert!(again > 10, "{again} of 200 runs");
+    }
+}
+
+/// 10,000 calls each, with and without a file that has a foreign call.
+#[test]
+fn the_core_makes_a_foreign_call_only_as_part_of_a_file() {
+    let foreign_calls = |file: &[Call]| {
+        let mut worker = Worker::new(base(&opened_first()), USUAL);
+        worker.import(file);
+        let made: Vec<_> = (0..1000).flat_map(|_| worker.whole_run()).collect();
+        made.into_iter().filter(|call| call.calldata[..4] != solution().calldata[..4]).collect::<Vec<_>>()
+    };
+    assert_eq!(foreign_calls(&[solution()]), []);
+    let made = foreign_calls(&[solution(), open(), solution()]);
+    assert!(made.len() > 10 && made.iter().all(|call| *call == open()), "{} calls", made.len());
 }
 
 #[test]

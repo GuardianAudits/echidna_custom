@@ -177,9 +177,11 @@ pub unsafe extern "C" fn evm2_core_new(base: *const Base, input: *const u64, len
 /// worker. A worker that stops leaves its sequence to another one.
 ///
 /// Input: list of call. The first one starts from the state after setUp. A sequence is left out if it
-/// is empty, longer than a run, or has a call that this core could not have made (another target,
-/// function or sender). The caller has to leave out sequences that create a contract, and to add a
-/// wait without a call to the wait of the next call.
+/// is empty, longer than a run, or has no call that this core could have made itself. Its other calls
+/// (another target, function or sender) run as they are, because the state that they lead to may be
+/// what the sequence is about. They also turn up in runs that are made from the sequence, always
+/// with the same arguments. The caller has to leave out sequences that create a contract, and to add
+/// a wait without a call to the wait of the next call.
 ///
 /// Answer: 0, then 0 if the sequence was left out, otherwise 1 (word).
 #[unsafe(no_mangle)]
@@ -481,7 +483,7 @@ impl Working {
     }
 
     fn import(&mut self, sequence: Vec<Call>) -> bool {
-        let fits = sequence.len() <= self.depth as usize && self.core.can_make(&sequence);
+        let fits = sequence.len() <= self.depth as usize && self.core.takes(&sequence);
         if fits {
             let mut words = Writer::default();
             sequence.iter().for_each(|call| write_core_call(&mut words, call));
@@ -680,6 +682,7 @@ fn settings(input: &mut Reader<'_>) -> Result<(Settings, U256, U256, bool), Stri
     let seed = input.word();
     settings.depth = input.u64().try_into().map_err(|_| "too many calls in a run")?;
     settings.random_depth = false;
+    settings.foreign_calls = true;
     let maybe = |input: &mut Reader<'_>| (input.u64() != 0).then(|| input.u64());
     // The core takes 32 bits. A longest wait of nothing is no wait.
     let wait = |longest: Option<u64>| longest.filter(|n| *n > 0).map(|n| n.try_into().unwrap_or(u32::MAX));
