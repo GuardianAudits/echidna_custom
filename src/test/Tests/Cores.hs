@@ -34,6 +34,7 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Execution (updateTests)
+import Echidna.LogicalCoverage (CallStats(..), LogicalCoverage(..), logicalCoverageByCore)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
@@ -101,6 +102,14 @@ coreTests = testGroup "Kinds of workers"
       kept <- length <$> readIORef env'.corpusRef
       assertBool "the echidna worker kept nothing" $ kept > 0
       length <$> readIORef env'.medusishCorpusRef >>= (@?= 0)
+  , testCase "the calls of each function for each kind" $ do
+      let calls n = LogicalCoverage $ Map.singleton "f()" CallStats
+            { totalCalls = n, successCalls = n, failedCalls = 0, calldataLenMin = Nothing, calldataLenMax = Nothing
+            , revertReasons = mempty, argStatsSuccess = [], argStatsFailure = [] }
+          -- the last one is no fuzz worker
+          states = [ initialWorkerState { workerId, logicalCoverage = calls n } | (workerId, n) <- zip [0 ..] [1, 2, 4, 8, 16] ]
+          conf = defaultConfig.campaignConf { cores = [Echidna, Foundry], workers = Just 4 }
+      logicalCoverageByCore conf states @?= Map.fromList [("echidna", calls 5), ("foundry", calls 10)]
   , testCase "the end report has a line for each kind when there are several" $ do
       let report cores = do
             (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)

@@ -1,0 +1,80 @@
+# Kinds of fuzz workers
+
+A fuzz worker of Echidna changes sequences of the corpus and runs the result. The
+key `cores` gives some workers another way to choose their calls:
+
+```yaml
+engine: evm2
+cores: [echidna, foundry]
+workers: 8
+```
+
+Worker number w is of kind w modulo the length of the list, so here four are of
+each kind, and `[echidna, echidna, foundry]` makes every third one a foundry
+worker. Without the key all are echidna workers, as before. Every shard of a
+cluster follows its own config.
+
+## Foundry workers
+
+The code of Foundry's invariant fuzzer chooses their calls, one by one, with a
+corpus and a dictionary of its own (`foundry-core/`). Echidna does the rest as
+for any worker: it runs the calls, checks the tests, confirms failures in hevm,
+shrinks and saves. They need `engine: evm2` and `coverage: true`.
+
+The two kinds find different things. Foundry's fuzzer learns values from storage,
+return values, events and the sources, and begins part of its sequences at states
+that earlier ones left. Echidna mutates whole sequences.
+
+What they share:
+
+- The corpus on disk. All kinds load it at the start and write to the same folder.
+  The foundry workers replay the start corpus together, each file once.
+- New coverage. A sequence of a foundry worker is written to a file if it covers
+  what no worker covered before.
+- Tests. A failure belongs to the first worker that finds it. The log names the
+  kind: `(foundry worker, new sequence)`.
+
+Foundry workers also give each other what gets into their own corpus.
+
+## What they call
+
+The entry points of the suite, like echidna workers: the public functions of the
+tested contract, or of all contracts with `allContracts`. A list with
+`filterBlacklist: false` is taken as it is. Without one they leave out `setUp`, the
+getters of forge-std, and functions `test*` and `table*`. Functions `invariant_*`
+without arguments are not called but asked after each call. The first lines of the
+log name what is left out and what is asked.
+
+## Settings
+
+| Key | Default | |
+|---|---|---|
+| `callTestFunctions` | `false` | `true` for a suite that has its handlers under names like `testDeposit` |
+| `foundryCallsViews` | `null` | views are called only when there are no echidna workers. `false`: never, as in `forge` |
+| `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
+| `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
+| `foundryLiteralsFrom` | `[]` | more folders whose numbers, strings and constants become arguments |
+| `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then |
+| `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
+
+To compare a foundry worker with `forge` itself, give both the same length of a
+sequence and the same limits for waits, and use `cores: [foundry]`,
+`foundryCallsViews: false`, `foundryInvariantReverts: true` and
+`callTestFunctions: true`.
+
+## What each kind did
+
+At the end there is a line for each kind, with its calls and the tests that it
+failed first. With `cores` in the config the corpus folder also gets
+`logical_coverage_by_core.json`: under the name of each kind what
+`logical_coverage.json` has for all workers together, so calls, successes, reasons
+of reverts and arguments of every function.
+
+The status line has the numbers of the cores while the run goes on:
+
+```
+foundry cores: 4/4 work, runs 1050 (970 from 260 saved states), calls 108243, sequences 1429 (1 favored)
+```
+
+`4/4 work` counts the workers whose core still chooses calls. `sequences` is the
+corpus of the cores, which is not the number of files.

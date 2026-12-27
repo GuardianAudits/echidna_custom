@@ -51,7 +51,7 @@ import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
 import Echidna.Evm2 (noteTotals)
 import Echidna.Evm2.Foreign qualified as Evm2
-import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageToJSON)
+import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageByCore, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Foundry
@@ -183,6 +183,9 @@ fuzz opts@Options{..} = do
     liftIO $ createDirectoryIfMissing True outputDir
     measureIO cfg.solConf.quiet "Saving logical coverage" $
       LBS.writeFile (outputDir </> "logical_coverage.json") (logicalCoverageToJSON merged)
+    -- the same for each kind of worker, in a file of its own: others read the first
+    unless (null cfg.campaignConf.cores) $
+      LBS.writeFile (outputDir </> "logical_coverage_by_core.json") (encode $ logicalCoverageByCore cfg.campaignConf campaignStates)
 
   -- save coverage reports
   let coverageDir = cfg.campaignConf.coverageDir <|> cfg.campaignConf.corpusDir

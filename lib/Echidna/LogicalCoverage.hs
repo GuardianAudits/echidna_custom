@@ -10,6 +10,7 @@ module Echidna.LogicalCoverage
   , emptyLogicalCoverage
   , mergeLogicalCoverage
   , logicalCoverageToJSON
+  , logicalCoverageByCore
   , updateLogicalCoverage
   , formatLogicalStatus
   , formatLogicalCoverageReport
@@ -46,9 +47,19 @@ import Echidna.LogicalCoverage.Types
   , forceCallStats
   , forceList
   )
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), getNFuzzWorkers)
 import Echidna.Types.Config (Env(..))
+import Echidna.Types.Core (coreOf, kindsIn, nameOf)
 import Echidna.Types.Signature (SolCall)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
+
+-- | For each kind of fuzz worker what its workers did together, under the name
+-- that the kind has in the config.
+logicalCoverageByCore :: CampaignConf -> [WorkerState] -> Map String LogicalCoverage
+logicalCoverageByCore conf states = Map.fromList [ (nameOf kind, together kind) | kind <- kindsIn conf.cores ]
+  where
+  together kind = mergeLogicalCoverage conf.logicalCoverageMaxReasons
+    [ state.logicalCoverage | state <- states, state.workerId < getNFuzzWorkers conf, coreOf conf.cores state.workerId == kind ]
 
 updateLogicalCoverage
   :: (MonadReader Env m, MonadIO m)
