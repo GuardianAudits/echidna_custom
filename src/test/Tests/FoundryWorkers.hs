@@ -124,6 +124,19 @@ foundryWorkerTests = testGroup "Foundry workers"
       kinds @?= Set.fromList [0, 1, 2]
       Set.fromList [ size | Tx { call = SolCall ("set", [_, AbiUInt 8 size, _]) } <- calls ] @?= Set.fromList [0, 1]
       assertBool "the others are numbers" $ Set.size (Set.fromList [ n | Tx { call = SolCall (_, args) } <- calls, AbiUInt 8 n <- [last args] ]) > 50
+  , withCores "constants of the source are arguments of their own type" $ do
+      (env, vm, _) <- prepare "cores/Literals.sol" "Literals" FastEvm $ alone Foundry
+      calls <- withCore env 0 vm 7 $ \core -> do
+        beginRun core >>= assertBool "the core failed" . isJust
+        evm2 <- maybe (assertFailure "no evm2") pure env.evm2
+        replicateM env.cfg.campaignConf.seqLen $ do
+          call <- nextCall core >>= \case { Just chosen -> pure chosen; _ -> assertFailure "no call" }
+          call <$ tellResult evm2 (env.coverageSlots V.! 0) (VMSuccess $ ConcreteBuf "")
+      let arguments = [ args | Tx { call = SolCall ("takes", args) } <- calls ]
+          share value = length (filter (value `elem`) arguments) * 100 `div` length arguments
+      -- by chance not one of a million
+      assertBool "the greatest uint24" $ share (AbiUInt 24 $ 2 ^ (24 :: Int) - 1) > 10
+      assertBool "the address" $ share (AbiAddress 0xdeadbeef) > 5
   , withCores "finds a failure behind a constant, a stored value and a kept sequence" $
       forM_ [1 .. 5] $ \seed -> finds "assertion" "Planted" seed failures ["tell"]
   , withCores "a seed gives the same campaign twice" $ do

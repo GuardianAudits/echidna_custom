@@ -163,7 +163,7 @@ newCore env number vm seed = do
         . list address (toList env.world.senders)
         . list target targets.chosen
         . literals env.projectCode.literals
-        . enums env.projectCode
+        . typesOf env.projectCode
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
@@ -317,18 +317,19 @@ declarations code source signatures = (function <$> signatures) <> foldMap (map 
 target :: (ContractA, [Text]) -> Words
 target ((addr, _), declared) = address addr . text (T.pack $ show addr) . list text declared
 
--- | The numbers and strings of the source. The core finds the types they fit.
--- The reader leaves out the third kind, @hex"..."@.
+-- | The numbers, strings and bytes of the source. The core finds the types they fit.
 literals :: Literals -> Words
 literals found =
-  list (num . fromInteger) (filter (< 2 ^ (256 :: Int)) $ Set.toList found.numbers)
+  list (num . fromInteger) (Set.toList found.numbers)
   . list bytes (Set.toList found.strings)
-  . word 0
+  . list bytes (Set.toList found.byteStrings)
 
--- | What follows the literals: they pass on their finds, constants with a type
--- are not read yet, and the enums.
-enums :: ProjectCode -> Words
-enums code = word 1 . word 0 . list (\(name, size) -> bytes name . word size) (Set.toList code.enums)
+-- | What follows the literals: they pass on their finds, the constants with a
+-- type, and the enums.
+typesOf :: ProjectCode -> Words
+typesOf code = word 1
+  . list (\(kind, value) -> text kind . num (fromInteger value)) (Set.toList code.literals.constants)
+  . list (\(name, size) -> bytes name . word size) (Set.toList code.enums)
 
 functionsOf :: [ContractA] -> Functions
 functionsOf contracts = Map.fromList

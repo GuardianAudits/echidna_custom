@@ -16,6 +16,9 @@ contract Literals {
     string constant TWO = "one " 'and "two"';
     string constant URL = "http://example.org/*no comment*/";
     uint256[13] public fixedSize;
+    uint24 constant MOST = type(uint24).max;
+
+    function takes(uint24 most, address owner) external {}
 
     /** @dev 105 */
     function f(uint256 x1) external pure returns (uint256 y2) {
