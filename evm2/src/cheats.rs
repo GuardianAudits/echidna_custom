@@ -14,7 +14,7 @@ pub const CONSOLE: Address = address!("000000000000000000636F6e736F6c652e6c6f67"
 
 #[derive(Clone, Copy, Debug)]
 pub enum Cheat {
-    Warp, Roll, Deal, Prank, StartPrank, StopPrank, Load, Store, Sign, Addr, Label,
+    Warp, Roll, Timestamp, Number, Deal, Prank, StartPrank, StopPrank, Load, Store, Sign, Addr, Label,
     ToStringUint, ToStringInt, ToStringAddress, ToStringBool, ToStringBytes32, ToStringBytes, Record, Accesses,
     /// A check that does nothing if it holds. If not, hevm runs the call.
     Holds(fn(&[u8]) -> Option<bool>),
@@ -49,6 +49,7 @@ static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
     use Cheat::*;
     [
         ("warp(uint256)", Warp), ("roll(uint256)", Roll), ("deal(address,uint256)", Deal),
+        ("getBlockTimestamp()", Timestamp), ("getBlockNumber()", Number),
         ("prank(address)", Prank), ("startPrank(address)", StartPrank), ("stopPrank()", StopPrank),
         ("load(address,bytes32)", Load), ("store(address,bytes32,bytes32)", Store),
         ("sign(uint256,bytes32)", Sign), ("addr(uint256)", Addr), ("label(address,string)", Label),

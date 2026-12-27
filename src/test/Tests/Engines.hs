@@ -69,6 +69,14 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
       ]
+  , run "the clock by cheatcode, both engines" "basic/engines-clock.sol" "Clock" "basic/engines-clock.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      , ("a wrong time", passed "time")
+      , ("a wrong block", passed "number")
+      , ("the time was never read", solved "readTime")
+      , ("the block was never read", solved "readNumber")
+      ]
   , run "property tests, both engines" "basic/engines-properties.sol" "Props" "basic/engines-properties.yaml"
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")

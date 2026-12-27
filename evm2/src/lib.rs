@@ -335,6 +335,8 @@ impl Watcher {
                 evm.set_block(block);
                 return Ok(Bytes::new());
             }
+            Cheat::Timestamp => return Ok(evm.block().timestamp.to_be_bytes_vec().into()),
+            Cheat::Number => return Ok(evm.block().number.to_be_bytes_vec().into()),
             Cheat::Deal => {
                 evm.state_mut().account(&addr(0)?).map_err(|_| bad())?.set_balance(word(1)?);
                 return Ok(Bytes::new());
