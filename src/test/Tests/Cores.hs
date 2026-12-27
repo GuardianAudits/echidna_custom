@@ -1,11 +1,17 @@
+{-# LANGUAGE DerivingStrategies #-}
+
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
 module Tests.Cores (coreTests) where
 
-import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (when)
+import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
+import Control.Monad (void, when)
+import Control.Monad.Catch (MonadThrow(..))
+import Control.Monad.Random.Strict (MonadRandom, RandT, StdGen, evalRandT, mkStdGen)
+import Control.Monad.Reader (ReaderT, runReaderT)
+import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
-import Data.IORef (newIORef, readIORef)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Primitive.PrimVar (readPrimVar)
@@ -13,9 +19,12 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Yaml qualified as Y
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
+import EVM.ABI (AbiValue(..))
 import EVM.Types (VM, VMType(Concrete), W256, keccak')
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
@@ -24,14 +33,18 @@ import Echidna.ABI (GenDict)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Execution (callseqFrom)
+import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
+import Echidna.Types.Cluster (SequenceOrigin(Generated))
+import Echidna.Types.Core (CoreKind(..), Keep(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..))
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (WorkerType(..))
 
 coreTests :: TestTree
@@ -97,6 +110,38 @@ coreTests = testGroup "Kinds of workers"
       (beside, more) <- corpusOf [Echidna, Medusish] [1]
       beside @?= corpus
       assertBool "the coverage of all lost something" $ more >= points
+  , testCase "a sequence is kept up to each call that found something" $
+      withSystemTempDirectory "corpus" $ \dir -> do
+        campaign@(env, vm, _) <- prepare "Finds" Hevm $ \conf -> conf { corpusDir = Just dir }
+        events <- atomically $ dupTChan env.eventQueue
+        let calls = [call "plain" 1, call "plain" 2, call "branch" 7, call "plain" 3, call "plain" 4]
+            run = void . callseqFrom Generated (pure ()) vm
+        asWorker (rulesOf Echidna) { keep = UpToFinding } campaign $ do
+          -- everything but the two branches is known after this
+          run $ [call name x | name <- ["plain", "branch"], x <- [0, 1, 1]] <> [call "plain" 1]
+          liftIO $ writeIORef env.medusishCorpusRef mempty
+          void $ liftIO $ atomically $ flushTChan events
+          run calls
+          run calls -- nothing is new any more
+        -- it was the second sequence, which is its weight
+        readIORef env.medusishCorpusRef >>= (@?= [(2, take 3 calls)]) . toList
+        length <$> readIORef env.corpusRef >>= (@?= 0)
+        atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
+        map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 3 calls])
+  , testCase "two finds of one sequence are two entries and one file" $
+      withSystemTempDirectory "corpus" $ \dir -> do
+        campaign@(env, vm, _) <- prepare "Finds" Hevm $ \conf -> conf { corpusDir = Just dir }
+        events <- atomically $ dupTChan env.eventQueue
+        let calls = [call "plain" 1, call "branch" 7, call "plain" 2, call "branch" 9, call "plain" 3]
+            run = void . callseqFrom Generated (pure ()) vm
+        asWorker (rulesOf Echidna) { keep = UpToFinding } campaign $ do
+          run $ [call name x | name <- ["plain", "branch"], x <- [0, 1, 1]] <> [call "plain" 1]
+          liftIO $ writeIORef env.medusishCorpusRef mempty
+          void $ liftIO $ atomically $ flushTChan events
+          run calls
+        readIORef env.medusishCorpusRef >>= (@?= [(2, take 2 calls), (2, take 4 calls)]) . toList
+        atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
+        map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 4 calls])
   ]
   where
   parse yaml = (\(EConfigWithUsage conf _ _) -> conf) <$> Y.decodeEither' (BS8.pack yaml)
@@ -125,6 +170,32 @@ fuzzAs number (env, vm, dict) = do
   bus <- newBroadcastTChanIO
   stateRef <- newIORef initialWorkerState
   runAgent (FuzzerAgent number number vm dict [] env.cfg.campaignConf.testLimit stateRef True) bus env
+
+-- | Do something as a medusish worker with these rules.
+asWorker :: Rules -> Campaign -> Worker a -> IO a
+asWorker rules (env, _, dict) action = evalRandT unwrapped (mkStdGen 1)
+  where
+  state = initialWorkerState { genDict = dict, core = Medusish, rules } :: WorkerState
+  Random unwrapped = runReaderT (evalStateT action state) env
+
+type Worker = StateT WorkerState (ReaderT Env Random)
+
+-- | Two modules of Echidna define the MonadThrow instance of RandT, and both
+-- are visible here, so this one has its own.
+newtype Random a = Random (RandT StdGen IO a)
+  deriving newtype (Functor, Applicative, Monad, MonadIO, MonadRandom)
+
+instance MonadThrow Random where
+  throwM = Random . liftIO . throwM
+
+-- | A call of the contract under test with one number.
+call :: Text -> Integer -> Tx
+call name x = Tx
+  { call = SolCall (name, [AbiUInt 256 (fromInteger x)]), src = 0x10000, dst = defaultConfig.solConf.contractAddr
+  , gas = defaultConfig.txConf.txGas, gasprice = 0, value = 0, delay = (0, 0) }
+
+flushTChan :: TChan a -> STM [a]
+flushTChan channel = tryReadTChan channel >>= maybe (pure []) (\first -> (first :) <$> flushTChan channel)
 
 -- | A hash of everything that some 300 sequences leave behind: the corpus, the
 -- failed tests with their calls, and how much was covered. The numbers in the

@@ -12,3 +12,10 @@ contract Steps {
     function third(int64 x, address who) external returns (uint256) { require(step >= 2 && who != address(0)); if (x < 0) step = 3; return total; }
     function fourth(uint16[] calldata xs) external { require(step >= 3); for (uint256 i; i < xs.length; i++) total += xs[i]; assert(total < 1000); }
 }
+
+// Two branches of one function, each new once.
+contract Finds {
+    uint256 seen;
+    function plain(uint256 x) external { unchecked { seen += x; } }
+    function branch(uint256 x) external { if (x == 7) seen = 5; if (x == 9) seen = 6; }
+}

@@ -45,6 +45,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.Core (Keep(..), Rules(..))
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -150,15 +151,14 @@ callseqDeciding origin publishState vm choices = do
   foundRef <- liftIO $ newIORef (0 :: Int, [])
   -- the calls so far, the last one first
   ranRef <- liftIO $ newIORef []
+  -- with 'UpToFinding' the calls up to the last one that found something
+  keptRef <- liftIO $ newIORef []
+  rules <- gets (.rules)
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
   let
     watched vmi tx = do
-      earlier <- gets (.newCoverage)
-      modify' $ \ws -> ws { newCoverage = False }
-      r <- execFunc vmi tx
-      new <- gets (.newCoverage)
-      modify' $ \ws -> ws { newCoverage = earlier || new }
+      (r, new) <- foundNew $ execFunc vmi tx
       (ix, _) <- liftIO $ readIORef foundRef
       let !before = if new && keepsStates then Just $! compactVM vmi else Nothing
       liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, before) : found else found)
@@ -178,7 +178,12 @@ callseqDeciding origin publishState vm choices = do
   let
     run vmi tx = do
       liftIO $ modifyIORef' ranRef (tx :)
-      maybe execFunc (const watched) env.breakCollector vmi tx
+      (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
+      when (rules.keep == UpToFinding && new) $ do
+        calls <- liftIO $ reverse <$> readIORef ranRef
+        keepSequence calls
+        liftIO $ writeIORef keptRef calls
+      pure r
     -- keeps how each call ended, for the comparison
     kept vmi tx = do
       r <- run vmi tx
@@ -226,7 +231,9 @@ callseqDeciding origin publishState vm choices = do
       (_, found) <- readIORef foundRef
       finishSequence cluster origin [ (ix, before) | (ix, Just before) <- found ] ran
   when intoCorpus $ do
-    keepSequence ran
+    saved <- case rules.keep of
+      AllCalls -> ran <$ keepSequence ran
+      UpToFinding -> liftIO $ readIORef keptRef
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -234,12 +241,12 @@ callseqDeciding origin publishState vm choices = do
                                 , numCodehashes
                                 , edges
                                 , corpusSize = newSize
-                                , transactions = ran
+                                , transactions = saved
                                 }
 
     -- Broadcast new coverage to other agents (e.g. Symbolic)
     workerId <- gets (.workerId)
-    liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points ran isReplaying)))
+    liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points saved isReplaying)))
 
   modify' $ \workerState ->
 
@@ -300,6 +307,17 @@ callseqDeciding origin publishState vm choices = do
       isTuple _ = False
       getTupleVector (AbiTuple ts) = ts
       getTupleVector _ = error "Not a tuple!"
+
+-- | Run something and say whether it found new coverage. Afterwards the
+-- worker's flag also stands for what was found before.
+foundNew :: MonadState WorkerState m => m a -> m (a, Bool)
+foundNew action = do
+  earlier <- gets (.newCoverage)
+  modify' $ \ws -> ws { newCoverage = False }
+  result <- action
+  new <- gets (.newCoverage)
+  modify' $ \ws -> ws { newCoverage = earlier || new }
+  pure (result, new)
 
 -- | Add calls to the corpus of this worker's kind. Their weight there is the
 -- number of the sequence that this worker runs.
