@@ -449,6 +449,14 @@ fn a_sequence_that_was_given_is_the_next_run() {
     assert_eq!(worker.first_slot(), U256::ONE);
 }
 
+#[test]
+fn forge_has_the_same_addresses_that_are_never_a_sender() {
+    let addresses = no_senders();
+    // 18 precompiles, the cheatcodes, the console and the deployer
+    assert_eq!(addresses.len(), 21);
+    assert!(addresses.contains(&Address::from_word(U256::from(0x100).into())));
+}
+
 /// A function or an event as Echidna writes it.
 fn as_text(function: &Function) -> String {
     let outputs: Vec<_> = function.outputs.iter().map(|output| output.selector_type().into_owned()).collect();

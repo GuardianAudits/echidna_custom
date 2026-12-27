@@ -49,11 +49,13 @@
 //! A core may be used by one operating-system thread now and by another one later.
 use crate::{
     Base, Block, Machine,
+    cheats::{CHEATCODE, CONSOLE},
     ffi::{Reader, Writer, give, not_done, read_call, reader, replace, write_coverage, write_end, write_result},
+    is_precompile,
     observed::{self, Collector, collected, collector},
 };
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256, map::HashMap};
+use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256, map::HashMap};
 use foundry_core::{
     Account, Build, Call, CallRecord, Compared, Core, Literals, Rerun, RunStart, Settings, Start, State, Target, Told,
 };
@@ -424,10 +426,11 @@ impl Working {
     fn new(base: &Base, mut input: Reader<'_>) -> Result<Self, String> {
         let input = &mut input;
         let (settings, seed, max_value, rejects) = settings(input)?;
-        let senders = (0..input.u64()).map(|_| input.address()).collect();
+        let senders: Vec<_> = (0..input.u64()).map(|_| input.address()).collect();
         let targets = (0..input.u64()).map(|_| target(input)).collect::<Result<Vec<_>, _>>()?;
         let literals = literals(input);
-        let build = Build { targets, senders, literals, excluded_senders: vec![], libraries: vec![], fixtures: vec![] };
+        let excluded_senders = if senders.is_empty() { no_senders() } else { vec![] };
+        let build = Build { targets, senders, literals, excluded_senders, libraries: vec![], fixtures: vec![] };
         let depth = settings.depth;
         let core = Core::new(Start { state: state(base), build, settings, seed })?;
         let collector = collector(&core.wants());
@@ -561,6 +564,14 @@ impl Rerun for NotAgain {
     fn run_not_kept(&mut self, _: &Call) -> Option<Vec<Compared>> {
         None
     }
+}
+
+/// The addresses that are never a sender when any other may be one:
+/// crates/evm/evm/src/executors/invariant/mod.rs:2097-2104.
+fn no_senders() -> Vec<Address> {
+    const CREATE2_DEPLOYER: Address = address!("0x4e59b44847b379578588920ca78fbf26c0b4956c");
+    let precompiles = (0..=0x100).map(|number| Address::from_word(U256::from(number).into())).filter(is_precompile);
+    precompiles.chain([CHEATCODE, CONSOLE, CREATE2_DEPLOYER]).collect()
 }
 
 /// The settings of the core, the seed, the most ether of a call, and whether calls are rejected.
