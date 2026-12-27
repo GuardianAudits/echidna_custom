@@ -53,6 +53,11 @@ pub struct EnumBounds {
 }
 
 impl EnumBounds {
+    /// Takes the variant counts by key, for a host that reads the sources itself.
+    pub fn new(bounds: HashMap<String, usize>) -> Self {
+        Self { inner: Arc::new(bounds) }
+    }
+
     /// Returns the number of variants for an enum identified by an optional contract qualifier and
     /// name, or `None` if it is unknown.
     pub fn variant_count(&self, contract: Option<&str>, name: &str) -> Option<usize> {

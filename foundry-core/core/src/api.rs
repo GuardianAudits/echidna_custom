@@ -18,6 +18,7 @@ pub struct Build {
     pub libraries: Vec<Address>,           // kept out of the dictionary
     pub literals: Literals,                // constants of the source; may be empty
     pub fixtures: Vec<Fixture>,            // may be empty
+    pub enums: Vec<(String, usize)>,       // "Contract.Enum" or "Enum", and how many values it has; may be empty
 }
 #[derive(Clone, Debug)]
 pub struct Target {

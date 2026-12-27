@@ -12,7 +12,7 @@ use foundry_evm_fuzz::{
     FuzzFixtures, LiteralMaps, fixture_name,
     invariant::{FuzzRunIdentifiedContracts, SenderFilters, TargetedContract, TargetedContracts},
     sequence::SequenceGenerator,
-    strategies::{EvmFuzzState, FuzzState, LiteralsDictionary, TxGenerator},
+    strategies::{EnumBounds, EvmFuzzState, FuzzState, LiteralsDictionary, TxGenerator},
 };
 use foundry_shim::InvariantConfig;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -44,7 +44,7 @@ pub fn prepare(state: &State, build: &Build, settings: &Settings, seed: U256) ->
     if senders.targeted.is_empty() && !build.senders.is_empty() {
         return Err("every sender is excluded".into());
     }
-    let fixtures = fixtures(&build.fixtures)?;
+    let fixtures = fixtures(&build.fixtures)?.with_enum_bounds(enum_bounds(&build.enums));
 
     let db = database(state);
     let codes = db.cache.contracts.iter().map(|(hash, code)| (*hash, code.clone())).collect();
@@ -142,6 +142,15 @@ fn fixtures(fixtures: &[Fixture]) -> Result<FuzzFixtures, String> {
         values.insert(fixture_name(format!("fixture_{}", fixture.name)), value);
     }
     Ok(FuzzFixtures::new(values))
+}
+
+/// Leaves out a name that stands for enums of different sizes, as Foundry does
+/// (crates/evm/fuzz/src/strategies/literals.rs:104-122 and 153-169).
+fn enum_bounds(enums: &[(String, usize)]) -> EnumBounds {
+    let clear = |(name, count): &&(String, usize)| {
+        enums.iter().all(|(other, other_count)| other != name || other_count == count)
+    };
+    EnumBounds::new(enums.iter().filter(clear).cloned().collect())
 }
 
 /// Takes values until there are `max` of them, as Foundry does while it reads the source

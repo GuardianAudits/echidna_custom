@@ -55,10 +55,11 @@ use crate::{
     is_precompile,
     observed::{self, Collector, collected, collector},
 };
-use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256, map::HashMap};
+use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_json_abi::{AbiItem, JsonAbi, StateMutability};
+use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256, map::HashMap};
 use foundry_core::{
-    Account, Build, Call, CallRecord, Compared, Core, Found, Literals, Rerun, RunStart, Settings, Start, State, Target, Told, Wants,
+    Account, Build, Call, CallRecord, Compared, Core, Fixture, Found, Literals, Rerun, RunStart, Settings, Start, State, Target, Told, Wants,
 };
 use std::{
     any::Any,
@@ -143,14 +144,60 @@ enum Next {
 ///      `event Moved(address indexed,uint256)`, `event Raw(bytes32) anonymous`. The functions are
 ///      all that may be called, also if one only reads; so `view` and `pure` are not written.
 ///      From what they return and from the events the core learns which type a value has.
+///      Names of parameters are allowed, `function set(uint256 amount)`. Instead of such a text a
+///      function or event may be the entry of the compiler's ABI, as JSON: a text that begins with
+///      `{`. Then `view` and `pure` in it do not count. Fixtures need the names, enums the JSON.
 /// - Literals: the constants of the source, as they stand there. The core finds the types.
 ///   1. numbers (list of number)
 ///   2. strings (list of bytes), without the quotes, escapes resolved
 ///   3. byte strings, `hex"..."` (list of bytes)
-/// - Exchange (flag, may be missing, then it is 1): the foundry workers whose cores were made with
+/// - What follows may be missing from any point on. A missing or empty list changes nothing.
+/// - Exchange (flag, missing: 1): the foundry workers whose cores were made with
 ///   the same `base` pass on what they find, see `exchange.rs`. Nothing else is needed for it. 0
 ///   keeps their finds apart, as in forge. The start corpus they share in any case. With either of
 ///   them the calls of a worker depend on how fast the others are.
+/// - Typed constants (list of: type as text, value as number): what an expression of the source is
+///   worth and which type it has. The value is the word that the ABI writes for it: `-5` as int256 is
+///   2^256 - 5, and a `bytes4` stands in the four highest bytes. Give one entry for each
+///   1. address that is written as such in the source, or as `address(<constant>)`: `address`
+///   2. cast of a constant, `uint8(7)`, `int128(-1)`, `bytes4(0x12345678)`: the type of the cast
+///   3. `type(T).max` and `type(T).min`: T
+///   4. constant arithmetic, `2 ** 10 - 1` or `-5`: `uint256`, or `int256` if the result is negative
+///   5. `keccak256("...")`: `bytes32`
+///   What stands inside such an expression belongs to the numbers above as well, but an address does
+///   not. If this list has an entry, no number is taken for an address by its size any more.
+/// - Enums (list of: name as text, how many values it has as word): `Contract.Kind`, or `Kind` if it
+///   stands outside of contracts. All of them may be given; a name with two different counts is left
+///   out. An enum is only seen in a function that is given as the compiler's ABI writes it, because
+///   the name of the enum is in `internalType`.
+/// - Libraries (list of address): the ones that were deployed for linking. They do not become
+///   arguments.
+/// - Fixtures (list of fixture): the functions of the test contract whose name begins with
+///   `fixture`, also the getters of public arrays. Call them after setUp, keep nothing of the call,
+///   and leave out what reverts. They are values for the parameters of all targets that have their
+///   name: `fixture_amount` and `fixtureAmount` for `amount`. So the functions of the targets need the
+///   names of their parameters. A fixture is
+///   1. the name of the function (text)
+///   2. the type that it returns (text): `uint256[]`, or for a getter `uint256`. Leave out a function
+///      that returns none or several.
+///   3. whether it is a getter with an index (flag)
+///   4. what it returned (list of bytes): one answer, or for a getter those for 0, 1, 2 and so on until
+///      the first one that reverts. Forge has no limit there; the caller should have one.
+///
+/// Where this stands in the output of solc, all of it in the AST but the ABI (seen with 0.8.38). Forge
+/// takes the constants from the project's own sources only, the enums from all.
+/// - a number: `Literal` of the kind `number`, whose `typeDescriptions.typeString` is `int_const N`.
+///   `N` has units like `days` in it. If the type is `address`, it is a typed constant and `value` has it.
+/// - a string: `Literal` of the kind `string` or `hexString`, `hexValue` has the bytes
+/// - 2.: `FunctionCall` of the kind `typeConversion`; its `typeString` is the type, `arguments[0]` the
+///   constant
+/// - 3.: `MemberAccess` with the `memberName` `max` or `min` and `type(T)` as `typeString` of its
+///   `expression`
+/// - 4.: `UnaryOperation` or `BinaryOperation` with the `typeString` `int_const N`. Of a long `N` solc
+///   omits digits in the middle: work it out or leave it out.
+/// - 5.: `FunctionCall` whose `expression.name` is `keccak256`, with a `Literal` as argument
+/// - an enum: `EnumDefinition`, `canonicalName` and the length of `members`
+/// - a function: its entry in the `abi` of the contract, as it is
 ///
 /// Answer: 0, then the core as one word, which is a pointer for the functions below.
 #[unsafe(no_mangle)]
@@ -457,13 +504,20 @@ impl Working {
         let (settings, seed, max_value, rejects) = settings(input)?;
         let senders: Vec<_> = (0..input.u64()).map(|_| input.address()).collect();
         let targets = (0..input.u64()).map(|_| target(input)).collect::<Result<Vec<_>, _>>()?;
-        let literals = literals(input);
+        let numbers = many(input, Reader::word);
+        let (strings, byte_strings) = (many(input, Reader::bytes), many(input, Reader::bytes));
+        let passes_on = input.is_empty() || input.u64() != 0;
+        let typed = many(input, |input| (string(input), input.word()));
+        let enums = many(input, |input| (string(input), input.u64() as usize));
+        let libraries = many(input, Reader::address);
+        let fixtures = many(input, fixture).into_iter().collect::<Result<Vec<_>, _>>()?;
+        let literals = literals(&numbers, &strings, byte_strings, &typed)?;
         let excluded_senders = if senders.is_empty() { no_senders() } else { vec![] };
-        let build = Build { targets, senders, literals, excluded_senders, libraries: vec![], fixtures: vec![] };
+        let build = Build { targets, senders, literals, excluded_senders, libraries, fixtures, enums };
         let (depth, worker, workers) = (settings.depth, settings.worker as usize, settings.workers as usize);
         let core = Core::new(Start { state: state(base), build, settings, seed })?;
         let wants = core.wants();
-        let finds = workers > 1 && (input.is_empty() || input.u64() != 0);
+        let finds = workers > 1 && passes_on;
         Ok(Self {
             core,
             collector: collector(&wants),
@@ -728,41 +782,80 @@ fn state(base: &Base) -> State {
 fn target(input: &mut Reader<'_>) -> Result<Target, String> {
     let (address, name) = (input.address(), string(input));
     let items: Vec<String> = (0..input.u64()).map(|_| string(input)).collect();
-    let abi = JsonAbi::parse(items.iter().map(String::as_str))
+    let abi = items.iter().map(|item| abi_item(item)).collect::<Result<JsonAbi, _>>()
         .map_err(|why| format!("a function or event of {name}: {why}"))?;
     let abi_json = serde_json::to_string(&abi).map_err(|why| why.to_string())?;
     Ok(Target { address, name, abi_json, only: vec![], never: vec![], storage_layout_json: None })
+}
+
+/// A function or event as Solidity writes it, or as the compiler's ABI does.
+fn abi_item(text: &str) -> Result<AbiItem<'static>, String> {
+    if !text.starts_with('{') {
+        return AbiItem::parse(text).map_err(|why| why.to_string());
+    }
+    let mut item: AbiItem<'static> = serde_json::from_str(text).map_err(|why| why.to_string())?;
+    // Echidna decides what is called, so a function that only reads is one like the others.
+    if let AbiItem::Function(function) = &mut item
+        && function.state_mutability != StateMutability::Payable
+    {
+        function.to_mut().state_mutability = StateMutability::NonPayable;
+    }
+    Ok(item)
+}
+
+/// crates/forge/src/runner.rs:840-877, where forge calls the functions itself.
+fn fixture(input: &mut Reader<'_>) -> Result<Fixture, String> {
+    let (function, type_name, by_index) = (string(input), string(input), input.u64() != 0);
+    let answers = many(input, Reader::bytes);
+    let wrong = |why: &str| format!("{function}: {why}");
+    let name = function.strip_prefix("fixture").ok_or_else(|| wrong("not the name of a fixture"))?.to_string();
+    if !by_index {
+        let [encoded] = answers.try_into().map_err(|_| wrong("a function without an index has one answer"))?;
+        return Ok(Fixture { name, type_name, encoded });
+    }
+    let kind = DynSolType::parse(&type_name).map_err(|why| wrong(&why.to_string()))?;
+    let values = answers.iter().map(|answer| kind.abi_decode(answer)).collect::<Result<_, _>>();
+    let values = DynSolValue::Array(values.map_err(|why| wrong(&why.to_string()))?);
+    Ok(Fixture { name, type_name: format!("{type_name}[]"), encoded: values.abi_encode().into() })
+}
+
+/// A list, or nothing if the input ends before it.
+fn many<'a, T>(input: &mut Reader<'a>, mut one: impl FnMut(&mut Reader<'a>) -> T) -> Vec<T> {
+    let count = if input.is_empty() { 0 } else { input.u64() };
+    (0..count).map(|_| one(input)).collect()
 }
 
 fn string(input: &mut Reader<'_>) -> String {
     String::from_utf8_lossy(&input.bytes()).into_owned()
 }
 
-/// The types that Foundry gives the literals of a source:
-/// crates/evm/fuzz/src/strategies/literals.rs:236-244 and 407-436.
-fn literals(input: &mut Reader<'_>) -> Literals {
+/// The types that Foundry gives the constants of a source:
+/// crates/evm/fuzz/src/strategies/literals.rs:236-311 and 407-436.
+fn literals(numbers: &[U256], strings: &[Bytes], bytes: Vec<Bytes>, typed: &[(String, U256)]) -> Result<Literals, String> {
     let mut out = Literals { words: vec![], strings: vec![], bytes: vec![] };
     let mut word = |kind: &str, word: B256| match out.words.iter_mut().find(|(known, _)| known == kind) {
         Some((_, words)) => words.push(word),
         None => out.words.push((kind.into(), vec![word])),
     };
-    for _ in 0..input.u64() {
-        let number = input.word();
-        for bits in [8, 16, 32, 64, 128, 256].into_iter().filter(|bits| number.bit_len() <= *bits) {
+    let sizes = [8, 16, 32, 64, 128, 256];
+    let unsigned = |number: U256, word: &mut dyn FnMut(&str, B256)| {
+        for bits in sizes.into_iter().filter(|bits| number.bit_len() <= *bits) {
             word(&format!("uint{bits}"), number.into());
         }
         word("bytes32", number.into());
-        // Foundry sees in the source which numbers are addresses. Here a number is one if it could
-        // hardly be anything else.
-        if (97..=160).contains(&number.bit_len()) {
-            word("address", number.into());
+    };
+    for number in numbers {
+        unsigned(*number, &mut word);
+        // Foundry sees in the source which numbers are addresses. Without typed constants a number is
+        // one if it could hardly be anything else.
+        if typed.is_empty() && (97..=160).contains(&number.bit_len()) {
+            word("address", (*number).into());
         }
     }
-    for _ in 0..input.u64() {
-        let raw = input.bytes();
-        let string = String::from_utf8_lossy(&raw).into_owned();
+    for raw in strings {
+        let string = String::from_utf8_lossy(raw).into_owned();
         if string.as_bytes() != &raw[..] {
-            out.bytes.push(raw);
+            out.bytes.push(raw.clone());
         }
         word("bytes32", keccak256(&string));
         if string.len() <= 32 {
@@ -770,8 +863,22 @@ fn literals(input: &mut Reader<'_>) -> Literals {
         }
         out.strings.push(string);
     }
-    out.bytes.extend((0..input.u64()).map(|_| input.bytes()));
-    out
+    for (kind, value) in typed {
+        word(kind, (*value).into());
+        match DynSolType::parse(kind) {
+            Ok(DynSolType::Uint(_)) => unsigned(*value, &mut word),
+            Ok(DynSolType::Int(_)) => {
+                // It fits if all bits from the sign on are the same.
+                let signed = I256::from_raw(*value);
+                let fits = |bits: &usize| [I256::ZERO, I256::MINUS_ONE].contains(&signed.asr(bits - 1));
+                sizes.iter().filter(|bits| fits(bits)).for_each(|bits| word(&format!("int{bits}"), (*value).into()));
+            }
+            Ok(DynSolType::Address | DynSolType::FixedBytes(_)) => {}
+            _ => return Err(format!("a constant cannot have the type {kind}")),
+        }
+    }
+    out.bytes.extend(bytes);
+    Ok(out)
 }
 
 #[cfg(test)]

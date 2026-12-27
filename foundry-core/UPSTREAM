@@ -16,6 +16,8 @@ Known differences from Foundry:
   It only serves contracts created during a run, and the module does not make those targets.
 - no storage layout, so stored values enter the dictionary without a type (default forge does the same).
 - no literals read from the source; the host gives them in Build.literals, or leaves them empty.
+- likewise no enums read from the source: EnumBounds::new in patches/strategies-literals.rs.patch takes the
+  place of EnumBounds::collect, and the host gives them in Build.enums.
 - more than 65,536 calls of a run rejected by vm.assume: Foundry stops the whole test with an error. The
   interface has no error, so the module ends the run and keeps nothing of it: next_call gives None right
   after a rejected call, which happens in no other case. Session::gave_up of the driver says it.
@@ -33,10 +35,12 @@ Further differences when Echidna drives the core (evm2/src/cores.rs):
 - a failed test does not end a run, and the core hears nothing of it, nor of the value of an optimization test.
 - a call that evm2 cannot do runs in hevm. The core only learns whether it reverted and what it returned.
 - the machine gives the sender the amount of a call, which is cut to the highest one that Echidna allows.
-- the ABI comes without the names of parameters and types: no fixtures, and an enum is any uint8.
-- literals: constant expressions (casts, negative numbers, type(T).max) are missing. A number of 97 to
-  160 bits also counts as an address, where Foundry sees in the source which one is. Those of libraries
-  are there, in Foundry only those of its own project.
+- fixtures, the values of enums, typed constants and the addresses of libraries are used as in Foundry, but
+  the host has to give them (end of the input of evm2_core_new). Without them: no fixtures, an enum is any
+  uint8, constant expressions (casts, negative numbers, type(T).max) are missing, libraries become
+  arguments, and a number of 97 to 160 bits also counts as an address.
+- constants of the source: first all plain ones, then the typed ones; Foundry has them in the order of the
+  source, which matters for its limit and for which one a random number picks.
 - the start corpus (evm2/src/exchange.rs): as in forge each file is replayed once for all workers, teaches
   the dictionary nothing and is kept also without new coverage. But the workers replay the files together
   and fuzz on when none is left, every worker gets all files (forge deals them out, corpus.rs:409-432),

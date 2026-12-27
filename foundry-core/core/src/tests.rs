@@ -42,6 +42,7 @@ fn start(settings: Settings, seed: u64) -> Start {
             libraries: vec![],
             literals: Literals { words: vec![], strings: vec![], bytes: vec![] },
             fixtures: vec![],
+            enums: vec![],
         },
         settings,
         seed: U256::from(seed),

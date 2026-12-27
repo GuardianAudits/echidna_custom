@@ -30,6 +30,8 @@ struct Given<'a> {
     max_value: Option<u64>,
     rejects: bool,
     items: &'a [&'a str],
+    /// What comes behind the exchange.
+    more: &'a [u64],
 }
 
 const USUAL: Given = Given {
@@ -41,6 +43,7 @@ const USUAL: Given = Given {
     max_value: None,
     rejects: false,
     items: &[SET],
+    more: &[],
 };
 
 impl Given<'_> {
@@ -66,7 +69,8 @@ impl Given<'_> {
         self.items.iter().for_each(|item| out.bytes(item.as_bytes()));
         // no literals
         out.0.extend([0; 3]);
-        out.0.extend(self.exchange);
+        out.0.extend(self.exchange.or((!self.more.is_empty()).then_some(1)));
+        out.0.extend(self.more);
         out
     }
 }
@@ -904,19 +908,175 @@ fn functions_and_events_are_read_as_echidna_writes_them() {
     assert!(moved.inputs[0].indexed && !moved.inputs[1].indexed && events.events["Raw"][0].anonymous);
 }
 
+/// The lists behind the exchange.
+#[derive(Default)]
+struct More<'a> {
+    typed: &'a [(&'a str, U256)],
+    enums: &'a [(&'a str, u64)],
+    libraries: &'a [Address],
+    /// name, type, whether it is a getter with an index, answers
+    fixtures: &'a [(&'a str, &'a str, bool, Vec<Vec<u8>>)],
+}
+
+impl More<'_> {
+    fn words(&self) -> Vec<u64> {
+        let mut out = Writer::default();
+        out.u64(self.typed.len() as u64);
+        for (kind, value) in self.typed {
+            out.bytes(kind.as_bytes());
+            out.word(value);
+        }
+        out.u64(self.enums.len() as u64);
+        for (name, count) in self.enums {
+            out.bytes(name.as_bytes());
+            out.u64(*count);
+        }
+        out.u64(self.libraries.len() as u64);
+        self.libraries.iter().for_each(|library| out.address(library));
+        out.u64(self.fixtures.len() as u64);
+        for (name, kind, by_index, answers) in self.fixtures {
+            out.bytes(name.as_bytes());
+            out.bytes(kind.as_bytes());
+            out.u64(*by_index as u64);
+            out.u64(answers.len() as u64);
+            answers.iter().for_each(|answer| out.bytes(answer));
+        }
+        out.0
+    }
+}
+
+/// The library, and an address that is written in the source of the tests.
+const LIBRARY: Address = Address::repeat_byte(0x1b);
+const WRITTEN: Address = Address::with_last_byte(0x77);
+
+/// 2,000 calls to a contract that does nothing. The library is in the state after setUp.
+fn calls_with(items: &[&str], more: &[u64]) -> Vec<Call> {
+    let mut start = base(&[0]);
+    let library = AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0])));
+    start.accounts.insert(LIBRARY, Account { info: Some(library), complete: true, ..Default::default() });
+    let mut worker = Worker::new(start, Given { items, more, ..USUAL });
+    (0..200).flat_map(|_| worker.whole_run()).collect()
+}
+
+/// How often the first argument is this word.
+fn count(calls: &[Call], word: U256) -> usize {
+    calls.iter().filter(|call| U256::from_be_slice(&call.calldata[4..36]) == word).count()
+}
+
+/// An entry of the compiler's ABI: a function that only reads, with one parameter.
+fn entry(name: &str, kind: &str, internal: &str) -> String {
+    format!(
+        r#"{{"type":"function","name":"{name}","stateMutability":"view","outputs":[],
+            "inputs":[{{"name":"{name}Value","type":"{kind}","internalType":"{internal}"}}]}}"#
+    )
+}
+
+#[test]
+fn a_list_that_is_empty_changes_nothing() {
+    let missing = calls_with(&[SET], &[]);
+    for length in 1..=4 {
+        assert!(calls_with(&[SET], &vec![0; length]) == missing, "{length} empty lists");
+    }
+    assert!(calls_with(&["function set(uint256 amount, address to)"], &[]) == missing);
+    let json = r#"{"type":"function","name":"set","stateMutability":"pure","outputs":[],"inputs":[
+        {"name":"amount","type":"uint256","internalType":"uint256"},
+        {"name":"to","type":"address","internalType":"address"}]}"#;
+    assert!(calls_with(&[json], &[]) == missing);
+}
+
+#[test]
+fn typed_constants_become_arguments_of_their_type() {
+    let minus = U256::ZERO - U256::from(123_456_789);
+    let four_bytes = U256::from(0xdeadbeefu32) << 224;
+    let written = U256::from_be_slice(WRITTEN.as_slice());
+    let typed = [("int40", minus), ("bytes4", four_bytes), ("address", written)];
+    let more = More { typed: &typed, ..Default::default() }.words();
+    for (item, word) in [("a(int40)", minus), ("a(int64)", minus), ("a(bytes4)", four_bytes), ("a(address)", written)] {
+        let item = format!("function {item}");
+        assert_eq!(count(&calls_with(&[&item], &[]), word), 0, "{item}");
+        assert!(count(&calls_with(&[&item], &more), word) > 10, "{item}");
+    }
+    // It is no int16, and nothing says that an address or some bytes are a number.
+    for item in ["function a(int16)", "function a(bytes3)"] {
+        let calls = calls_with(&[item], &more);
+        assert_eq!(count(&calls, minus) + count(&calls, four_bytes), 0, "{item}");
+    }
+}
+
+#[test]
+fn an_enum_has_only_the_values_that_it_has() {
+    let largest = |item: &str, enums: &[(&str, u64)]| {
+        let calls = calls_with(&[item], &More { enums, ..Default::default() }.words());
+        calls.iter().map(|call| U256::from_be_slice(&call.calldata[4..36])).max().unwrap()
+    };
+    let inside = entry("pick", "uint8", "enum Target.Kind");
+    let outside = entry("pick", "uint8", "enum Kind");
+    let enums = [("Target.Kind", 3), ("Kind", 5), ("Target.Kind", 3)];
+    assert_eq!(largest(&inside, &enums), U256::from(2));
+    assert_eq!(largest(&outside, &enums), U256::from(4));
+    // Unknown, or with two different counts: any uint8, as before.
+    let unclear = [("Target.Kind", 3), ("Target.Kind", 4)];
+    for enums in [&[][..], &[("Other.Kind", 3)], &unclear] {
+        assert!(largest(&inside, enums) > U256::from(100), "{enums:?}");
+    }
+    assert!(largest("function pick(uint8 pickValue)", &enums) > U256::from(100));
+}
+
+#[test]
+fn a_library_is_no_argument() {
+    let library = U256::from_be_slice(LIBRARY.as_slice());
+    let item = "function a(address)";
+    assert!(count(&calls_with(&[item], &[]), library) > 10);
+    let more = More { libraries: &[LIBRARY], ..Default::default() }.words();
+    assert_eq!(count(&calls_with(&[item], &more), library), 0);
+}
+
+#[test]
+fn fixtures_are_values_for_the_parameters_with_their_name() {
+    let values = [777_777_777u64, 888_888_888].map(|value| DynSolValue::Uint(U256::from(value), 256));
+    let list = DynSolValue::Array(values.to_vec()).abi_encode();
+    let both = |calls: &[Call]| [777_777_777u64, 888_888_888].map(|value| count(calls, U256::from(value)));
+    let named = ["function set(uint256 amount,address to)"];
+    let with = |items: &[&str], fixture| {
+        let more = More { fixtures: &[fixture], ..Default::default() }.words();
+        calls_with(items, &more)
+    };
+    let function = with(&named, ("fixture_amount", "uint256[]", false, vec![list.clone()]));
+    assert!(both(&function).iter().all(|count| *count > 10), "{:?}", both(&function));
+    // A public array is the same, read one by one, and the name may be written in another way.
+    let getter = with(&named, ("fixtureAmount", "uint256", true, values.iter().map(DynSolValue::abi_encode).collect()));
+    assert!(getter == function);
+    let json = [&*entry("amount", "uint256", "uint256").replace("amountValue", "_amount")];
+    assert!(both(&with(&json, ("fixture_amount", "uint256[]", false, vec![list.clone()]))).iter().all(|count| *count > 10));
+    // Another name, another type, or no names.
+    let without = calls_with(&named, &[]);
+    assert_eq!(both(&without), [0; 2]);
+    assert!(with(&named, ("fixture_other", "uint256[]", false, vec![list.clone()])) == without);
+    assert!(with(&[SET], ("fixture_amount", "uint256[]", false, vec![list.clone()])) == without);
+    let flags = DynSolValue::Array(vec![DynSolValue::Bool(true)]).abi_encode();
+    assert!(with(&named, ("fixture_amount", "bool[]", false, vec![flags])) == without);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_an_error() {
+    let why = |more: More| {
+        let (input, base) = (Given { more: &more.words(), ..USUAL }.words().0, base(&sum()));
+        error(&take(|len| unsafe { evm2_core_new(&base, input.as_ptr(), input.len(), len) }))
+    };
+    assert!(why(More { typed: &[("string", U256::ZERO)], ..Default::default() }).contains("type string"));
+    let fixture = |name, kind, answers| why(More { fixtures: &[(name, kind, false, answers)], ..Default::default() });
+    assert!(fixture("amounts", "uint256[]", vec![vec![0; 64]]).contains("amounts: not the name"));
+    assert!(fixture("fixture_a", "uint256[]", vec![]).contains("one answer"));
+    assert!(fixture("fixture_a", "uint256[]", vec![vec![1; 3]]).contains("fixture _a"));
+}
+
 #[test]
 fn literals_have_the_types_that_foundry_gives_them() {
-    let mut out = Writer::default();
     let address = U256::from_be_slice(TARGET.as_slice()) | U256::ONE << 159;
-    out.u64(2);
-    out.word(&U256::from(300));
-    out.word(&address);
-    out.u64(2);
-    out.bytes(b"hello");
-    out.bytes(b"\xff");
-    out.u64(1);
-    out.bytes(&[1, 2]);
-    let literals = literals(&mut reader_of(&out.0));
+    let numbers = [U256::from(300), address];
+    let strings = [&b"hello"[..], b"\xff"].map(Bytes::from_static);
+    let given = |typed: &[(String, U256)]| literals(&numbers, &strings, vec![Bytes::from_static(&[1, 2])], typed).unwrap();
+    let literals = given(&[]);
     let words = |kind: &str| literals.words.iter().find(|(known, _)| known == kind).map(|(_, words)| words.clone());
     let (number, place) = (B256::from(U256::from(300)), B256::from(address));
     assert_eq!(words("uint8"), None);
@@ -927,4 +1087,22 @@ fn literals_have_the_types_that_foundry_gives_them() {
     assert!([number, keccak256("hello"), B256::right_padding_from(b"hello")].iter().all(|word| bytes32.contains(word)));
     assert_eq!(literals.strings, ["hello", "\u{fffd}"]);
     assert_eq!(literals.bytes, [Bytes::from(vec![0xff]), Bytes::from(vec![1, 2])]);
+
+    // As seed_num does it: the type itself, and every size that is large enough.
+    let minus = |value: u64| U256::ZERO - U256::from(value);
+    let typed = [("uint24", U256::from(9)), ("int24", minus(128)), ("int256", minus(129)), ("bytes2", address), ("address", U256::from(5))];
+    let literals = given(&typed.map(|(kind, value)| (kind.to_string(), value)));
+    let words = |kind: &str| {
+        let known = literals.words.iter().find(|(known, _)| known == kind);
+        known.map_or(vec![], |(_, words)| words.iter().map(|word| U256::from_be_bytes(word.0)).collect())
+    };
+    assert_eq!(words("uint24"), [U256::from(9)]);
+    assert_eq!(words("uint8"), [U256::from(9)]);
+    assert_eq!(words("uint16"), [U256::from(300), U256::from(9)]);
+    assert_eq!(words("bytes32").last(), Some(&U256::from(9)));
+    assert_eq!((words("int24"), words("int8")), (vec![minus(128)], vec![minus(128)]));
+    assert_eq!(words("int16"), [minus(128), minus(129)]);
+    assert_eq!(words("int256"), [minus(128), minus(129), minus(129)]);
+    assert_eq!(words("bytes2"), [address]);
+    assert_eq!(words("address"), [U256::from(5)], "no longer guessed by size");
 }

@@ -92,6 +92,7 @@ fn build(v: &Value) -> Build {
             bytes: list(&v["bytes"], |s| hex::decode(text(s)).unwrap().into()),
         },
         fixtures: vec![],
+        enums: vec![],
     }
 }
 
