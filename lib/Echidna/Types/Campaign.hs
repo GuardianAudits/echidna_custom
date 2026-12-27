@@ -200,6 +200,8 @@ data CampaignConf = CampaignConf
     -- ^ Whether 'Foundry' workers call views. Nothing: when there are no 'Echidna' workers
   , callTestFunctions :: Bool
     -- ^ Whether the other kinds of workers call functions named like a test, see 'isEntryPoint'
+  , foundryLiteralsFrom :: [FilePath]
+    -- ^ More folders whose numbers and strings 'Foundry' workers use, see 'projectCode'
   , foundrySavedStates :: Bool
     -- ^ Whether a 'Foundry' worker begins runs at states that earlier runs left
   }

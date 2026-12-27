@@ -1,7 +1,7 @@
 module Echidna where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (forM, when)
+import Control.Monad (forM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef)
@@ -16,6 +16,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Vector qualified as V
 import System.Console.ANSI (hNowSupportsANSI)
+import System.Directory (doesDirectoryExist)
 import System.FilePath (takeFileName, (</>))
 import System.IO (stderr, stdout, hPutStrLn)
 
@@ -36,13 +37,14 @@ import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
-import Echidna.SourceAnalysis.Literals (literalsIn)
+import Echidna.SourceAnalysis.Literals (readProjectCode)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
+import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
@@ -95,13 +97,17 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
   let world = mkWorld cfg.solConf mainContract signatureMap selectedContract slitherInfo contracts
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
+  isProject <- doesDirectoryExist (NE.head solFiles)
+  projectCode <- if Foundry `elem` campaignConf.cores
+    then readProjectCode campaignConf.foundryLiteralsFrom (if isProject then NE.head solFiles else ".") buildOutput.sources
+    else pure env0.projectCode
 
   -- deploy contracts
   vm <- loadSpecified env0 mainContract contracts
   breakCollector <- forM cfg.clusterConf $ \conf -> allTests >>= \ts -> newCollector vm ts conf
   cluster <- sequence $ if isShard then mkClusterEnv env0 vm <$> cfg.clusterConf <*> breakCollector else Nothing
   let
-    env = env0 { cluster, breakCollector }
+    env = env0 { cluster, breakCollector, projectCode }
     deployedAddresses = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
     constants = enhanceConstants slitherInfo
                 <> timeConstants
@@ -181,8 +187,8 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   let dapp = dappInfo "/" buildOutput
       sourceCache = buildOutput.sources
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
-      literals = literalsIn sourceCache
-  pure $ Env { cfg, dapp, sourceCache, runnableLines, literals, codehashMap, fetchSession, forkContracts, contractNameCache
+      projectCode = mempty -- see 'prepareContract'
+  pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
              , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot

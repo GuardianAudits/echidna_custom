@@ -189,6 +189,10 @@ foundryCallsViews: null
 #whether workers other than echidna call functions test* and table*, for a suite that
 #has its handlers under such names. With filterBlacklist: false they call the listed ones
 callTestFunctions: false
+#foundry workers use the numbers and strings of the source as arguments, as in Foundry
+#those of the folders src and test in foundry.toml. These folders are taken as well,
+#for example ["contracts", "node_modules/@protocol/core"]
+foundryLiteralsFrom: []
 #whether foundry workers begin sequences at states that earlier ones left
 foundrySavedStates: true
 # share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null

@@ -44,7 +44,7 @@ import Data.List (partition, sort)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -67,7 +67,7 @@ import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Exec (execTxOrThrow)
 import Echidna.Minimize.Replay (compactVM)
-import Echidna.SourceAnalysis.Literals (Literals(..))
+import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), describeCode)
 import Echidna.Solidity (isFoundryTest)
 import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.Transaction (callableContracts)
@@ -138,7 +138,7 @@ newCore env number vm seed = do
   let start = settings env number seed
         . list address (toList env.world.senders)
         . list target targets.chosen
-        . literals env.literals
+        . literals env.projectCode.literals
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
@@ -153,6 +153,7 @@ newCore env number vm seed = do
       often = case env.cfg.campaignConf.foundryCheckInterval of { 0 -> "every sequence"; 1 -> "every call"; n -> "every " <> show n <> " calls" }
   -- who misses a failure looks here first
   when (fst place == 0) $ do
+    report $ "Foundry workers use " <> describeCode env.projectCode
     unless (null targets.leftOut) $ report $ "Foundry workers do not call, as in forge: " <> names targets.leftOut
     report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
   pure FoundryCore

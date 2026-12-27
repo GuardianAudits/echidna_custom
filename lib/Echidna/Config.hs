@@ -155,6 +155,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "foundryInvariantReverts" ..!= False
         <*> v ..:? "foundryCallsViews"
         <*> v ..:? "callTestFunctions" ..!= False
+        <*> v ..:? "foundryLiteralsFrom" ..!= []
         <*> v ..:? "foundrySavedStates" ..!= True
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->

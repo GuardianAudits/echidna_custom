@@ -10,7 +10,9 @@ module Echidna.Solidity.Foundry
   ( Compiler(..)
   , FoundryBuild(..)
   , compilerFromVersion
+  , ProjectFolders(..)
   , forgeOut
+  , projectFolders
   , readFoundryBuilds
   , restoreImmutableReferences
   , foundryOutArg
@@ -31,7 +33,7 @@ import Data.Functor ((<&>))
 import Data.List (nub, sort)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -128,19 +130,40 @@ foundryOutArg args = listToMaybe $ mapMaybe outDir (zip args (drop 1 args <> [""
   outDir ("--foundry-out-directory", dir) | not (null dir) = Just dir
   outDir (arg, _) = T.unpack <$> T.stripPrefix "--foundry-out-directory=" (T.pack arg)
 
-newtype ForgeOut = ForgeOut FilePath
+-- | The folders of the active profile, as they are written in foundry.toml.
+data ProjectFolders = ProjectFolders
+  { out :: FilePath
+  , src, test :: FilePath
+  } deriving (Eq, Show)
 
-instance FromJSON ForgeOut where
-  parseJSON = withObject "forge config" $ \o -> ForgeOut <$> o .:? "out" .!= "out"
+instance FromJSON ProjectFolders where
+  parseJSON = withObject "forge config" $ \o -> ProjectFolders
+    <$> o .:? "out" .!= standard.out
+    <*> o .:? "src" .!= standard.src
+    <*> o .:? "test" .!= standard.test
+    where standard = standardFolders
+
+-- | Those of Foundry when foundry.toml does not name others.
+standardFolders :: ProjectFolders
+standardFolders = ProjectFolders { out = "out", src = "src", test = "test" }
 
 -- | The active profile's out directory, as @forge config@ resolves it, or
 -- Foundry's default when forge can't tell.
 forgeOut :: FilePath -> IO FilePath
-forgeOut root = do
+forgeOut root = (.out) . fromMaybe standardFolders <$> askForge root
+
+-- | The folders of a project, if it has a foundry.toml and forge can read it.
+projectFolders :: FilePath -> IO (Maybe ProjectFolders)
+projectFolders root = do
+  isFoundry <- doesFileExist (root </> "foundry.toml")
+  if isFoundry then askForge root else pure Nothing
+
+askForge :: FilePath -> IO (Maybe ProjectFolders)
+askForge root = do
   result <- try (readCreateProcessWithExitCode (proc "forge" ["config", "--json"]) { cwd = Just root } "")
   pure $ case result :: Either IOException (ExitCode, String, String) of
-    Right (ExitSuccess, out, _) | Right (ForgeOut dir) <- eitherDecode (BSL.pack out) -> dir
-    _ -> "out"
+    Right (ExitSuccess, answer, _) | Right folders <- eitherDecode (BSL.pack answer) -> Just folders
+    _ -> Nothing
 
 -- | Every readable build-info file in a directory.
 readBuildInfoDir :: FilePath -> FilePath -> IO [FoundryBuild]

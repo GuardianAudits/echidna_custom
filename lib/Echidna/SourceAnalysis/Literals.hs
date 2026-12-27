@@ -2,20 +2,31 @@
 -- from the text, because not every compiler puts a syntax tree into its output.
 -- They are the literals of the expressions, as in the tree of solc: what is in
 -- comments, pragmas, imports and inline assembly does not count.
-module Echidna.SourceAnalysis.Literals (Literals(..), literalsIn, literalsOf) where
+module Echidna.SourceAnalysis.Literals
+  ( Literals(..), literalsIn, literalsOf
+  , ProjectCode(..), projectCode, readProjectCode, describeCode
+  ) where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.UTF8 qualified as UTF8
 import Data.Char (chr, isAlpha, isAscii, isDigit, isHexDigit, isSpace)
-import Data.List (isSuffixOf)
+import Data.List (intercalate, isPrefixOf, isSuffixOf, partition, sortOn)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
+import Data.Ord (Down(..))
 import Data.Ratio ((%))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Numeric (readHex)
+import System.Directory (makeAbsolute)
+import System.Environment (lookupEnv)
+import System.FilePath (joinPath, normalise, splitDirectories, (</>))
 
 import EVM.Solidity (SourceCache(..))
+
+import Echidna.Solidity.Foundry (ProjectFolders(..), foundryPath, projectFolders)
 
 data Literals = Literals
   { numbers :: Set Integer
@@ -33,7 +44,70 @@ instance Monoid Literals where
 
 -- | The literals of all Solidity files of a build.
 literalsIn :: SourceCache -> Literals
-literalsIn cache = foldMap literalsOf [ text | (path, text) <- foldr (:) [] cache.files, ".sol" `isSuffixOf` path ]
+literalsIn = foldMap (literalsOf . snd) . solidityFiles
+
+solidityFiles :: SourceCache -> [(FilePath, ByteString)]
+solidityFiles cache = [ file | file@(path, _) <- foldr (:) [] cache.files, ".sol" `isSuffixOf` path ]
+
+-- | The literals of the project itself. Those of libraries like forge-std are
+-- many, and hardly one of them means something to the contracts under test.
+data ProjectCode = ProjectCode
+  { literals :: Literals
+  , from :: String
+    -- ^ which rule chose the files, for the log
+  , files :: Int
+  , leftOut :: [FilePath]
+    -- ^ relative to the project
+  } deriving (Eq, Show)
+
+instance Semigroup ProjectCode where
+  a <> b = ProjectCode (a.literals <> b.literals) (a.from <> b.from) (a.files + b.files) (a.leftOut <> b.leftOut)
+
+instance Monoid ProjectCode where
+  mempty = ProjectCode mempty mempty 0 mempty
+
+-- | The code of the project at this path. More folders are those of
+-- foundryLiteralsFrom in the config.
+readProjectCode :: [FilePath] -> FilePath -> SourceCache -> IO ProjectCode
+readProjectCode more root cache = do
+  absRoot <- makeAbsolute root
+  folders <- projectFolders root
+  profile <- fromMaybe "default" <$> lookupEnv "FOUNDRY_PROFILE"
+  let code = projectCode more absRoot folders cache
+  pure code { from = maybe "" (const $ "profile " <> profile <> ", ") folders <> code.from }
+
+-- | Like Foundry it takes what lies in the folders for sources and tests. See
+-- LiteralsCollector::process in crates/evm/fuzz/src/strategies/literals.rs;
+-- what the comment there says is not quite what it does. Constants of other
+-- contracts are not lost, the core finds them in the bytecode.
+projectCode :: [FilePath] -> FilePath -> Maybe ProjectFolders -> SourceCache -> ProjectCode
+projectCode more absRoot known cache = ProjectCode
+  { literals = foldMap (literalsOf . snd) own
+  , from = rule <> concatMap (" and " <>) more
+  , files = length own
+  , leftOut = relative . fst <$> others }
+  where
+  (own, others) = partition (\(path, _) -> path `isIn` more || isOwn path) (solidityFiles cache)
+  (rule, isOwn) = case known of
+    Just folders -> ("folders " <> folders.src <> " and " <> folders.test, (`isIn` [folders.src, folders.test]))
+    Nothing -> ("no foundry.toml that forge can read, all but " <> intercalate ", " libraries, not . (`isIn` libraries))
+  libraries = ["lib", "node_modules", "script"]
+  isIn path = any $ \folder -> parts folder `isPrefixOf` parts path
+  root = parts "."
+  parts = splitDirectories . normalise . (absRoot </>) . foundryPath absRoot
+  relative path = if root `isPrefixOf` parts path then joinPath $ drop (length root) (parts path) else path
+
+-- | For the log: whoever reads it sees whether the protocol is missing.
+describeCode :: ProjectCode -> String
+describeCode code = show (Set.size code.literals.numbers) <> " numbers and " <> show (Set.size code.literals.strings)
+  <> " strings from " <> show code.files <> " files (" <> code.from <> "), left out " <> show (length code.leftOut) <> " files"
+  <> concatMap (\(folder, n) -> ", " <> folder <> " " <> show n) (take 3 $ sortOn (Down . snd) $ Map.toList byFolder)
+  where
+  byFolder = Map.fromListWith (+) [ (folderOf path, 1 :: Int) | path <- code.leftOut ]
+  -- lib/forge-std, node_modules/@openzeppelin/contracts
+  folderOf path = case init $ splitDirectories path of
+    lib : scope@('@' : _) : package : _ -> joinPath [lib, scope, package]
+    dirs -> joinPath (take 2 dirs)
 
 -- | The literals of a source file.
 literalsOf :: ByteString -> Literals
