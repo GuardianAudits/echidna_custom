@@ -1,5 +1,8 @@
 //! replay STATE.json INFO.txt SEQUENCES-DIR EXPECTED.txt: kept sequences on evm2, one thread.
 //! With COUNTS in the environment it also counts how often each instruction runs.
+//! Built with `--features referee`, and CHECK in the environment, it compares these counts after
+//! every call with a collector that is called at every instruction, prints the first differences,
+//! and ends with exit code 1 if there is one.
 use alloy_primitives::{Address, Bytes, U256, hex, map::HashSet};
 use echidna_evm2::*;
 use evm2::{bytecode::Bytecode, evm::AccountInfo};
@@ -43,6 +46,11 @@ fn main() {
     if counting {
         machine.count();
     }
+    #[cfg(feature = "referee")]
+    let mut referee = std::env::var("CHECK").is_ok().then(|| {
+        machine.count();
+        referee::Referee::new(base.clone())
+    });
     // words, calls that ran twice
     let mut counts = (0, 0);
 
@@ -56,6 +64,10 @@ fn main() {
     for _ in 0..rounds {
         for sequence in &sequences {
             machine.reset(Patch::default());
+            #[cfg(feature = "referee")]
+            if let Some(referee) = &mut referee {
+                referee.reset(Patch::default());
+            }
             let mut block = Block { number, timestamp: time, gas_limit: U256::MAX, ..Default::default() };
             for c in sequence {
                 block.number += num(&c["roll"]);
@@ -76,6 +88,10 @@ fn main() {
                     result = machine.call(block, tx.clone(), false);
                 }
                 blocks += machine.new_blocks();
+                #[cfg(feature = "referee")]
+                if let (Some(referee), Ok(done)) = (&mut referee, &result) {
+                    referee.check(&mut machine, done, block, tx);
+                }
                 if counting && calls % 4096 == 0 {
                     let taken = machine.take_counts();
                     counts = (counts.0 + taken.len(), counts.1 + taken[0]);
@@ -114,5 +130,12 @@ fn main() {
     if counting {
         let taken = machine.take_counts();
         println!("counts: {} words, {} calls ran twice", counts.0 + taken.len(), counts.1 + taken[0]);
+    }
+    #[cfg(feature = "referee")]
+    if let Some(referee) = referee {
+        println!("referee: {} calls, {} instructions, {} counts compared, {} differ", referee.calls, referee.instructions, referee.places, referee.differ);
+        if referee.differ > 0 {
+            std::process::exit(1);
+        }
     }
 }

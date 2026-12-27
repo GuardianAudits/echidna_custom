@@ -2,6 +2,8 @@
 pub mod cheats;
 pub mod coverage;
 mod ffi;
+#[cfg(feature = "referee")]
+pub mod referee;
 mod stack;
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U256, keccak256, map::{HashMap, HashSet}};
@@ -180,11 +182,14 @@ struct Watcher {
     /// was not watched, so that nobody knows which one it was.
     lost: Vec<u32>,
     /// Frames to watch at every instruction: those lost in the run before
-    /// this one of the same call. `all`: every frame, for tests.
+    /// this one of the same call. `all`: every frame, for tests and the referee.
     find: Vec<u32>,
     all: bool,
     /// Whether the frame that runs now is one of them.
     stepping: bool,
+    /// Counts every instruction on its own, see `referee.rs`.
+    #[cfg(feature = "referee")]
+    lines: Option<referee::LineCollector>,
     /// Every instruction that started while `all` was set: (unit, depth, pc).
     #[cfg(test)]
     trace: Vec<(u32, u16, u32)>,
@@ -427,6 +432,10 @@ impl Inspector<T> for Watcher {
 
     #[inline]
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        #[cfg(feature = "referee")]
+        if let Some(lines) = &mut self.lines {
+            lines.step(interp);
+        }
         #[cfg(test)]
         if self.all {
             let depth = interp.message().depth;
@@ -680,6 +689,8 @@ impl Machine {
             find: Vec::new(),
             all: false,
             stepping: false,
+            #[cfg(feature = "referee")]
+            lines: None,
             #[cfg(test)]
             trace: Vec::new(),
         };
@@ -898,6 +909,19 @@ mod tests {
         out
     }
 
+    /// A call of the first code.
+    fn first_call(input: u64) -> (Block, Tx) {
+        let tx = Tx {
+            sender: Address::with_last_byte(0xee),
+            target: Address::with_last_byte(FIRST + 1),
+            input: U256::from(input).to_be_bytes_vec().into(),
+            value: U256::ZERO,
+            gas: 10_000_000,
+            gas_price: U256::ZERO,
+        };
+        (Block { gas_limit: U256::MAX, ..Block::default() }, tx)
+    }
+
     /// Calls the first code with each of the inputs in two machines. One watches
     /// every instruction: what starts there is what hevm marks and counts,
     /// the instruction that fails included. The other works as in a campaign
@@ -913,15 +937,7 @@ mod tests {
         let mut counts = BTreeMap::<Place, u64>::new();
         let mut twice = 0;
         for input in inputs {
-            let tx = Tx {
-                sender: Address::with_last_byte(0xee),
-                target: Address::with_last_byte(FIRST + 1),
-                input: U256::from(input).to_be_bytes_vec().into(),
-                value: U256::ZERO,
-                gas: 10_000_000,
-                gas_price: U256::ZERO,
-            };
-            let block = Block { gas_limit: U256::MAX, ..Block::default() };
+            let (block, tx) = first_call(input);
             let end = |machine: &mut Machine| machine.call(block, tx.clone(), false).map(|done| (done.stop, done.gas_left)).ok();
             let (slow, done) = (end(&mut all), end(&mut fast));
             assert_eq!(done, slow, "input {input}");
@@ -994,6 +1010,8 @@ mod tests {
             let codes = [caller(op::CALL, 2, 0), victim.clone()];
             assert!(same_as_watching_all(&codes, counting, sweep(30_000)) > 0);
         }
+        #[cfg(feature = "referee")]
+        same_as_the_referee(&[caller(op::CALL, 2, 1), victim], sweep(30_000));
     }
 
     #[test]
@@ -1068,6 +1086,22 @@ mod tests {
         assert_eq!(maker.len(), 13);
         maker.extend(init);
         let gas = (0..200).chain((200..32_000).step_by(997)).chain(32_000..33_000).chain((33_000..41_000).step_by(11));
-        assert!(same_as_watching_all(&[caller(op::CALL, 2, 0), maker], true, gas) > 0);
+        assert!(same_as_watching_all(&[caller(op::CALL, 2, 0), maker.clone()], true, gas) > 0);
+        #[cfg(feature = "referee")]
+        same_as_the_referee(&[caller(op::CALL, 2, 0), maker], sweep(41_000));
+    }
+
+    /// Like `same_as_watching_all`, with counts that owe nothing to our watcher.
+    #[cfg(feature = "referee")]
+    fn same_as_the_referee(codes: &[Vec<u8>], inputs: impl Iterator<Item = u64>) {
+        let mut fast = machine(codes);
+        fast.count();
+        let mut referee = referee::Referee::new(fast.base.clone());
+        for input in inputs {
+            let (block, tx) = first_call(input);
+            let done = fast.call(block, tx.clone(), false).expect("it runs in evm2");
+            referee.check(&mut fast, &done, block, tx);
+        }
+        assert_eq!(referee.differ, 0);
     }
 }
