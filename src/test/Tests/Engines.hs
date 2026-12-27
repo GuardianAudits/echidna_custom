@@ -1,31 +1,44 @@
 -- | The evm2 engine next to hevm. Empty in a build without the engine.
 module Tests.Engines (engineTests) where
 
+import Control.Concurrent.STM (readTVarIO)
 import Control.Monad (forM, forM_, unless)
+import Control.Monad.Catch (SomeException, try)
+import Data.Aeson (eitherDecodeFileStrict)
+import Data.Either (isLeft)
 import Data.Foldable (toList)
 import Data.IORef (readIORef)
 import Data.List (isInfixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Text (Text)
 import Data.Vector.Unboxed qualified as VU
+import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
+import System.FilePath (dropExtension, takeDirectory, takeExtension, (</>), (<.>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
+import EVM.ABI (AbiValue(..))
 import EVM.Dapp (DappInfo(..))
 import EVM.Solidity (CodeType)
 import EVM.Types (W256)
 
-import Common (overrideQuiet, passed, runContract, runContractOn, solcV, solved, testContractNamed, withSolcVersion)
+import Common (overrideQuiet, passed, runContract, runContractOn, solcV, solved, testConfig, testContractNamed, withSolcVersion)
+import Echidna (loadInitialCorpus)
 import Echidna.Config (parseConfig)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
+import Echidna.Types.Cluster (BreakCollector(..), BreakReport(..), KnownBreak(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Coverage (CovEntry(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Tx (Tx, basicTx)
 import Echidna.Types.Worker (WorkerType(..))
 
 engineTests :: TestTree
@@ -78,6 +91,56 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       , ("hevm was not asked", noted "hevm does not confirm the failure")
       , ("the difference did not show in a checked sequence", noted "checked in hevm, DIFFERENT")
       ]
+  , testGroup "what hevm does not confirm is kept"
+      [ unconfirmed "assertion test" "assertion" id [[call "real" 1, call0 "evm2Only", call "real" 2], [call "real" 1, call0 "evm2Only"], [call "real" 3], [call0 "keep"]] $ \env folder -> do
+          -- One file for each test that looks for assertions, also when the
+          -- sequence comes twice. The real failure is not there.
+          kept <- keptIn folder
+          (fst <$> kept) @?= replicate 2 [call "real" 1, call0 "evm2Only"]
+          let note = concat [ text | (_, text) <- kept, "failure of (\"evm2Only\",[])" `isInfixOf` text ]
+          has note [ "evm2: value False, reason: only evm2 sees this", "hevm: value True"
+                   , "differently: call 2, evm2Only", "events: 1 / 0", "after the last call, when the test failed", "engine: evm2", "rpcBlock: none"]
+          assertBool "the test failed" =<< passed "evm2Only" (env, error "not used")
+          assertBool "the real failure is missing" =<< solved "real" (env, error "not used")
+          -- not loaded at the next start, only from the folder coverage
+          length <$> loadInitialCorpus env >>= (@?= 0)
+          copyFolder folder (takeDirectory folder </> "coverage")
+          again <- loadInitialCorpus env
+          (compared, _) <- replay env.cfg { campaignConf = env.cfg.campaignConf { engine = CompareEngines, corpusDir = Nothing } } . catMaybes =<< mapM snd again
+          assertBool "compare does not show it" =<< noted "DIFFERENT: evm2Only" (compared, error "not used")
+      , unconfirmed "state of a property test" "property" id [[call "real" 1, call0 "keep"]] $ \env folder -> do
+          [(txs, note)] <- keptIn folder
+          txs @?= [call "real" 1, call0 "keep"]
+          has note ["failure of \"echidna_left\"", "evm2: value False", "hevm: value True", "differently: call 2, keep", "slots [0x1] of 1"]
+          assertBool "the test failed" =<< passed "echidna_left" (env, error "not used")
+      , unconfirmed "only the answer of a property test" "property" id [[call "real" 6]] $ \_ folder -> do
+          [(txs, note)] <- keptIn folder
+          txs @?= [call "real" 6]
+          has note ["failure of \"echidna_asks\"", "no call ends differently", "only the check of the test differs"]
+      , unconfirmed "check of whole sequences" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly", call "real" 2], [call "real" 1]] $ \_ folder -> do
+          [(txs, note)] <- keptIn folder
+          txs @?= [call "real" 1, call0 "hevmOnly", call "real" 2]
+          has note ["a sequence of evm2 ends differently in hevm", "3 calls", "differently: call 2, hevmOnly", "events: 0 / 1"]
+      , unconfirmed "break of a shard" "shard" id [[call "real" 1, call0 "evm2Only"], [call "real" 3]] $ \env folder -> do
+          -- the shard's collector and the two tests
+          kept <- keptIn folder
+          (fst <$> kept) @?= replicate 3 [call "real" 1, call0 "evm2Only"]
+          assertBool "no note about the break" $ any (("does not confirm the break in evm2Only()" `isInfixOf`) . snd) kept
+          reported <- traverse (readTVarIO . (.known)) env.breakCollector
+          (map (.report.handler) . Map.elems <$> reported) @?= Just ["real(uint256)"]
+      , unconfirmed "nothing with hevm" "assertion" (\c -> c { engine = Hevm }) [[call "real" 1, call0 "evm2Only"], [call0 "hevmOnly"]] $ \_ folder ->
+          doesDirectoryExist folder >>= (@?= False)
+      , testCase "hevm stops in the sequence" $ withSolcVersion (Just (>= solcV (0,8,25))) $ withSystemTempDirectory "unconfirmed" $ \dir -> do
+          conf <- failuresConf "assertion"
+          stopped <- try @_ @SomeException $ replayOn "Stops" (conf { campaignConf = conf.campaignConf { corpusDir = Just dir } } :: EConfig) [[call0 "keep", call0 "boom"]]
+          assertBool "the worker did not stop" $ isLeft stopped
+          (_, note) : _ <- keptIn (dir </> "unconfirmed")
+          has note ["hevm: stopped: ", "differently: call 1, keep"]
+      , testCase "without a corpus folder it is printed" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+          conf <- failuresConf "assertion"
+          result <- replay conf [[call "real" 1, call0 "evm2Only"]]
+          assertBool "not printed" =<< noted "printed above" result
+      ]
   , sameInBoth "hit counts, hevm and evm2 the same" "basic/engines-counts.sol" "Counts" $ \_ counts ->
       assertBool "nothing was in a failed call" $ any (VU.any (> 0) . snd) counts
   , sameInBoth "hit counts of calls that run out of gas" "basic/engines-counts-gas.sol" "CountsGas" $ \_ _ -> pure ()
@@ -99,6 +162,47 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
   where
   run name file contract config =
     testContractNamed name file (Just contract) (Just (>= solcV (0,8,25))) (Just config) False FuzzWorker
+  call0 name = basicTx name [] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
+  call name n = basicTx name [AbiUInt 256 n] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
+
+-- | The contract with failures that only one engine sees, for one mode of tests.
+failuresConf :: String -> IO EConfig
+failuresConf mode = do
+  conf <- overrideQuiet . (.econfig) <$> parseConfig ("basic/engines-unconfirmed-" <> mode <> ".yaml")
+  pure (conf { campaignConf = conf.campaignConf { testLimit = 0, engineCheck = 0 } } :: EConfig)
+
+-- | Run only these sequences.
+replay :: EConfig -> [[Tx]] -> IO (Env, WorkerState)
+replay = replayOn "Failures"
+
+replayOn :: Text -> EConfig -> [[Tx]] -> IO (Env, WorkerState)
+replayOn contract conf txs = runContractOn (map ("",) txs) "basic/engines-failures.sol" (Just contract) conf FuzzWorker
+
+-- | Run these sequences with an empty corpus folder, and look at the folder unconfirmed.
+unconfirmed :: String -> String -> (CampaignConf -> CampaignConf) -> [[Tx]] -> (Env -> FilePath -> IO ()) -> TestTree
+unconfirmed name mode change txs check = testCase name $ withSolcVersion (Just (>= solcV (0,8,25))) $
+  withSystemTempDirectory "unconfirmed" $ \dir -> do
+    conf <- failuresConf mode
+    (env, _) <- replay (conf { campaignConf = (change conf.campaignConf) { corpusDir = Just dir } } :: EConfig) txs
+    check env (dir </> "unconfirmed")
+
+-- | Each sequence in the folder, with its note.
+keptIn :: FilePath -> IO [([Tx], String)]
+keptIn folder = do
+  files <- listDirectory folder
+  let names = [ dropExtension f | f <- files, takeExtension f == ".txt" ]
+  length files @?= 2 * length names
+  forM names $ \name -> do
+    txs <- either assertFailure pure =<< eitherDecodeFileStrict (folder </> name <.> "txt")
+    (txs,) <$> readFile (folder </> name <.> "md")
+
+has :: String -> [String] -> IO ()
+has note = mapM_ $ \text -> assertBool (show text <> " is not in the note:\n" <> note) $ text `isInfixOf` note
+
+copyFolder :: FilePath -> FilePath -> IO ()
+copyFolder from to = do
+  createDirectoryIfMissing True to
+  listDirectory from >>= mapM_ (\f -> copyFile (from </> f) (to </> f))
 
 -- | For each unit how often every pc ran, and how often in failed calls.
 type Counts = Map (CodeType, W256) (VU.Vector Int, VU.Vector Int)
@@ -118,14 +222,14 @@ sameInBoth name file contract check = testCase name $ withSolcVersion (Just (>= 
   (found, _) <- runContract file (Just contract) (using Hevm conf.campaignConf.testLimit) FuzzWorker
   corpus <- map (\(_, txs) -> ("", txs)) . toList <$> readIORef found.corpusRef
   assertBool "no sequence was kept" $ not (null corpus)
-  let replay engine = do
+  let replayIn engine = do
         (env, _) <- runContractOn corpus file (Just contract) (using engine 0) FuzzWorker
         counts <- snapshotHitCounts env.coverageSlots
         marks <- marksOf env
         notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
         pure (fmap (\snap -> (snap.execs, snap.failedExecs)) counts :: Counts, marks, notes)
-  (hevm, hevmMarks, _) <- replay Hevm
-  (evm2, evm2Marks, notes) <- replay FastEvm
+  (hevm, hevmMarks, _) <- replayIn Hevm
+  (evm2, evm2Marks, notes) <- replayIn FastEvm
   let times text = sum $ Map.filterWithKey (\what _ -> text `isInfixOf` what) notes
       differ :: (Ord k, Eq a) => Map k a -> Map k a -> [k]
       differ a b = Map.keys $ Map.filter (\case [x, y] -> x /= y; _ -> True) $ Map.unionWith (++) (pure <$> a) (pure <$> b)

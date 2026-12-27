@@ -73,7 +73,7 @@ shards with different engines can work together. In hevm run:
   target of the full sequence it is compared with, run in evm2
 - the last call of an import on arrival, to see that it reaches its points
 - every new break, from the start of its sequence. One that hevm does not see is
-  not recorded, but counted in the log: `hevm does not confirm the break in ...`
+  not recorded, but its sequence is kept, see below
 - known breaks after `--cluster-sync`
 - the deployment, and calls that evm2 refuses, for example those with `ffi`
 
@@ -86,6 +86,36 @@ Every `engineCheck`-th sequence of a worker (default 1000) runs in hevm as well.
 the 2nd, 10th and 100th of the first worker, so that a mistake shows early. A
 line `sequences checked in hevm, DIFFERENT` in a shard's log is a mistake in one of
 the engines and worth a report.
+
+### Failures that hevm does not confirm
+
+They are not reported, but none is thrown away: each points at a mistake in one
+of the engines. The folder `unconfirmed` in the corpus folder of the shard gets
+every sequence whose failure hevm does not confirm, and every one that a check in hevm
+found `DIFFERENT`. The log has a line with the path of each new file, and the
+totals at its end say how many there are and where. `--cluster-stop` brings the
+folder along with the corpus.
+
+- `unconfirmed/N.txt`: the sequence, in the corpus format
+- `unconfirmed/N.md`: which test or handler, what each engine says, the first
+  call that ends differently and what differs there, the settings
+
+The same sequence with the same cause is one file; a sequence that fails two
+tests is there twice. There is no limit: a handler that often fails in evm2 only
+can fill tens of megabytes in a minute.
+
+Echidna never loads this folder. To see a difference again, give the sequence a
+corpus folder of its own and run both engines on it:
+
+```sh
+mkdir -p again/coverage && cp corpus/unconfirmed/N.txt again/coverage/
+echidna test/Fuzz.sol --contract Fuzz --config compare.yaml --corpus-dir again
+```
+
+`compare.yaml` is the config file of the campaign with `engine: compare`,
+`workers: 1` and `testLimit: 1`. The log then has `evm2: DIFFERENT:` with the
+name of the call. Without a corpus folder the note and the sequence are printed
+in the log instead.
 
 evm2 keeps its state outside of the Haskell heap, so `-M` does not limit it. Leave
 room for that between `rts=-M...` and `mem=...` in the pool file.

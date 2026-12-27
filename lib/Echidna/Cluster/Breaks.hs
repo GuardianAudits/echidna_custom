@@ -10,6 +10,8 @@ module Echidna.Cluster.Breaks
   ( newCollector
   , collectBreak
   , failedAssertion
+  , failedCall
+  , describeFailure
   , lastOutcome
   , collectFalsified
   , acknowledgeBreak
@@ -25,12 +27,13 @@ module Echidna.Cluster.Breaks
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.DeepSeq (force)
-import Control.Monad (foldM, when)
+import Control.Monad (foldM, forM_, when)
 import Control.Monad.Catch (MonadThrow)
-import Control.Monad.Reader (MonadIO, MonadReader, asks, liftIO, runReaderT)
+import Control.Monad.Reader (MonadIO, MonadReader, ask, asks, liftIO, runReaderT)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.Functor ((<&>))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Sequence ((|>))
@@ -49,7 +52,6 @@ import Echidna.ABI (encodeSig, hashSig, signatureCall)
 import Echidna.Cluster.BreakKey
 import Echidna.Cluster.Minimizer
 import Echidna.Events (decodeRevertMsg)
-import Echidna.Evm2 (noteUnconfirmed)
 import Echidna.Exec (execTx)
 import Echidna.SymExec.Symbolic (forceBuf, forceWord)
 import Echidna.Test (checkETest)
@@ -57,6 +59,7 @@ import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..))
+import Echidna.Unconfirmed (askHevm)
 
 -- | The tests are those of all handlers, also of the ones that this shard does
 -- not generate: they can come with a sequence of another shard, or a corpus.
@@ -103,17 +106,22 @@ collectBreak
   -> m ()
 collectBreak collector vm0 callLogs txs tx vm =
   failedAssertion collector callLogs tx vm >>= mapM_ (\(handler, failure) -> do
-    known <- liftIO $ Map.member (breakKey handler failure.reason failure.outcome) <$> readTVarIO collector.known
+    known <- liftIO $ Map.member (keyOf handler failure) <$> readTVarIO collector.known
     asks (.evm2) >>= \case
       -- A break that evm2 found is one only if hevm finds it too. A known
       -- one was checked when it was new, so it is only counted.
       Just evm2 | not known -> do
-        before <- foldM (\v t -> snd <$> execTx v t) vm0 (init txs)
-        (_, after) <- execTx before tx
-        failedAssertion collector after.logs tx after >>= \case
-          Just (handler', failure') -> recordBreak collector failure' handler' txs
-          Nothing -> liftIO $ noteUnconfirmed evm2 $ "break in " <> T.unpack handler
+        env <- ask
+        confirmed <- liftIO $ askHevm env evm2 vm0 txs vm ("break in " <> T.unpack handler) (describeFailure failure) $ \after ->
+          failedAssertion collector after.logs tx after <&> \case
+            Nothing -> (Nothing, Just $ "no failed assertion, " <> T.unpack (lastOutcome after))
+            Just (handler', failure')
+              | keyOf handler' failure' == keyOf handler failure -> (Just (handler', failure'), Nothing)
+              -- a break, but not the one that evm2 found
+              | otherwise -> (Just (handler', failure'), Just $ describeFailure failure')
+        forM_ confirmed $ \(handler', failure') -> recordBreak collector failure' handler' txs
       _ -> recordBreak collector failure handler txs)
+  where keyOf handler failure = breakKey handler failure.reason failure.outcome
 
 -- | Whether a call failed an assertion: the handler, and what says why.
 failedAssertion
@@ -208,6 +216,9 @@ failedCall dapp callLogs vm = FailedCall
   value = \case
     AbiString s -> T.pack (show (decodeUtf8Lenient s))
     v -> T.pack (show v)
+
+describeFailure :: FailedCall -> String
+describeFailure f = T.unpack $ "reason: " <> fromMaybe "none" f.reason <> ", end of the call: " <> f.outcome
 
 lastOutcome :: VM Concrete -> Text
 lastOutcome vm = case vm.result of

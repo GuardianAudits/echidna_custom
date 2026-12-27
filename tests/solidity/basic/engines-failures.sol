@@ -21,5 +21,15 @@ contract Failures {
 
     // property mode: false in the state evm2 makes, true in hevm's
     function echidna_left() external view returns (bool) { return left != 0; }
+    // the state is the same in both, only the answer is not
+    function echidna_asks() external view returns (bool) { return n != 6 || stale() != 0; }
     function echidna_real() external view returns (bool) { return n % 7 != 5; }
+}
+
+contract Stops is Failures {
+    // hevm stops here after keep(), and with it the worker
+    function boom() external {
+        if (left != 0) assembly { returndatacopy(0, 1000, 1) }
+        emit AssertionFailed("only evm2 gets here");
+    }
 }

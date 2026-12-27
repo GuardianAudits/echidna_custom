@@ -6,10 +6,9 @@ module Echidna.Execution where
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
 import Control.Monad (when, unless, forM_, foldM)
-import Control.Exception (evaluate)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
-import Control.Monad.Reader (MonadReader, asks, liftIO, ask, runReaderT)
+import Control.Monad.Reader (MonadReader, asks, liftIO, ask)
 import Control.Monad.State.Strict
   (MonadState(..), StateT(..), gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
@@ -26,7 +25,6 @@ import Data.Set qualified as Set
 import Data.Vector qualified as V
 
 import Data.Text (Text)
-import UnliftIO.Exception (tryAny)
 
 import EVM (cheatCode)
 import EVM.ABI (getAbi, AbiType(AbiAddressType, AbiTupleType), AbiValue(..), abiValueType)
@@ -34,19 +32,17 @@ import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..))
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
-import Echidna.Cluster.Breaks (collectBreak, collectFalsified)
+import Echidna.Cluster.Breaks (collectBreak, collectFalsified, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
-import Echidna.Evm2 (noteChecked, noteUnconfirmed, sameOutcome)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
-import Echidna.Minimize.Replay (compactVM, privateEnv)
+import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Engine (Engine(..))
-import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -56,6 +52,7 @@ import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFr
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
+import Echidna.Unconfirmed (askHevm, checkInHevm)
 import Echidna.Worker (pushWorkerEvent)
 
 -- | Run all the transaction sequences from the corpus and accumulate campaign
@@ -172,8 +169,7 @@ callseqFrom origin publishState vm txSeq = do
   (results, vm', eventDiffs) <- evalSeq publishState vm0 (if isJust checked then kept else run) txSeq
   forM_ checked $ \evm2 -> liftIO $ do
     ends <- reverse <$> readIORef endsRef
-    private <- privateEnv env
-    checkInHevm evm2 private vm0 (zip txSeq ends)
+    checkInHevm env evm2 vm0 (zip txSeq ends)
   forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length txSeq)
 
   -- Update sample stats for any tracked functions. Off the hot path when
@@ -291,23 +287,6 @@ callseqFrom origin publishState vm txSeq = do
   addToCorpus n res corpus =
     if null rtxs then corpus else Set.insert (n, rtxs) corpus
     where rtxs = fst <$> res
-
--- | Run in hevm what evm2 ran, from the same state, and report the first call
--- that ends differently. The environment is a private one, so nothing of this
--- run is kept: no coverage, no tests.
-checkInHevm :: Evm2 -> Env -> VM Concrete -> [(Tx, (VMResult Concrete, VM Concrete))] -> IO ()
-checkInHevm evm2 private = go (1 :: Int)
-  where
-  go _ _ [] = noteChecked evm2 Nothing
-  go n vm ((tx, fast) : rest) = do
-    answer <- tryAny $ do
-      slow <- runReaderT (execTx vm tx) private
-      differences <- evaluate $ force $ sameOutcome fast slow
-      pure (differences, snd slow)
-    case answer of
-      Right ([], vm') -> go (n + 1) vm' rest
-      Right (differences, _) -> noteChecked evm2 (Just (n, tx, differences))
-      Left e -> noteChecked evm2 (Just (n, tx, ["hevm stopped: " <> show e]))
 
 -- | Apply a sequence of tx results to the sampling map, updating call
 -- counts, revert summaries, and return-value min/max for each tracked
@@ -492,10 +471,11 @@ updateOpenTest vm0 fastVm reproducer test = do
           _ -> False
     case engine of
       Just evm2 | found && not (null reproducer) && better value -> do
-        vm <- foldM (\v tx -> snd <$> execTx v tx) vm0 reproducer
-        (value', vm'') <- checkETest test vm
-        unless (value' == value) $ liftIO $ noteUnconfirmed evm2 $ "failure of " <> show test.testType
-        pure (vm, value', vm'')
+        env <- ask
+        let says v end = "value " <> show v <> ", " <> describeFailure (failedCall env.dapp end.logs end)
+        liftIO $ askHevm env evm2 vm0 reproducer fastVm ("failure of " <> show test.testType) (says value vm') $ \vm -> do
+          (value', vm'') <- checkETest test vm
+          pure ((vm, value', vm''), if value' == value then Nothing else Just (says value' vm''))
       _ -> pure (fastVm, value, vm')
   better value = case (value, test.value) of
     (IntValue new, IntValue old) -> new > old

@@ -21,6 +21,8 @@ module Echidna.Evm2
   , noteUnconfirmed
   , noteChecked
   , noteTotals
+  , countNote
+  , callName
   ) where
 
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
@@ -526,10 +528,14 @@ noteUnconfirmed evm2 what = note evm2 ("evm2: hevm does not confirm the " <> wha
 
 note :: Evm2 -> String -> [String] -> IO ()
 note evm2 what details = do
-  n <- atomicModifyIORef' evm2.notes $ \m ->
-    let !n = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what n m, n)
+  n <- countNote evm2 what
   when (n `elem` takeWhile (<= n) (iterate (* 10) (1 :: Int))) $
     hPutStrLn stderr $ unlines $ (what <> " (" <> show n <> ")") : map ("  " <>) details
+
+-- | Only count it, for the totals at the end.
+countNote :: Evm2 -> String -> IO Int
+countNote evm2 what = atomicModifyIORef' evm2.notes $ \m ->
+  let !n = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what n m, n)
 
 -- | A sequence of evm2 was run in hevm as well. With the first call that
 -- ended differently, its place in the sequence and what differs; this is
@@ -539,8 +545,7 @@ noteChecked evm2 = \case
   Nothing -> note evm2 "evm2: sequences checked in hevm, same" []
   Just (n, tx, differences) -> do
     let what = "evm2: sequences checked in hevm, DIFFERENT"
-    total <- atomicModifyIORef' evm2.notes $ \m ->
-      let !count = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what count m, count)
+    total <- countNote evm2 what
     hPutStrLn stderr $ unlines $ (what <> " (" <> show total <> "): call " <> show n <> ", " <> callName tx)
       : map ("  " <>) (take 6 $ map (take 300) differences)
 

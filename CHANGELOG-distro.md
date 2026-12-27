@@ -7,6 +7,10 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ## Unreleased
 
+### Added
+
+* A sequence whose failure hevm does not confirm is no longer thrown away. It is kept in the folder `unconfirmed` of the corpus folder, with a note that names the test, what each engine says and the first call that ends differently. So is every sequence that `engineCheck` finds `DIFFERENT`, and a break that fails for another reason in hevm. The folder is never loaded, and nothing in it is reported as a failure. See "Failures that hevm does not confirm" in [docs/cluster.md](docs/cluster.md)
+
 ### Fixed
 
 * With evm2, an inner call that stops in the middle of a block of code, for example because it runs out of gas, is marked and counted up to the instruction that fails, as with hevm. Before, the whole block was left out: lines that are only reached that way were missing from the coverage, `coverageHitCounts` was too low there, and a block that had run to its end earlier in the same call was lost with it. On a suite where a mock burns the gas of its caller, 11 of 100 calls had such a call inside

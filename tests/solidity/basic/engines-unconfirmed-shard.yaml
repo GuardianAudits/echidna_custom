@@ -1,0 +1,8 @@
+testMode: assertion
+engine: evm2
+seqLen: 10
+shrinkLimit: 1
+seed: 1
+cluster:
+  isolated: true
+  shard: a
