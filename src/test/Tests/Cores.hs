@@ -35,7 +35,7 @@ import EVM.Types qualified as EVM (Env(..))
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
 import Echidna (prepareContract)
-import Echidna.ABI (GenDict(..), dictFor, emptyDict, genAbiValueM, medusaInt)
+import Echidna.ABI (GenDict(..), dictFor, emptyDict, genAbiValueM, medusaInt, medusaLiterals)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
@@ -44,6 +44,7 @@ import Echidna.Execution (callseqDeciding, callseqFrom)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
+import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Transaction (changeTx)
@@ -249,17 +250,22 @@ coreTests = testGroup "Kinds of workers"
             [AbiUInt 32 86400, AbiInt 16 (-5), AbiUInt 256 (2 ^ (255 :: Int) + 9), AbiAddress 0xabc, AbiBool True] }
       medusaConstants source @?= Set.fromList
         (AbiAddress 0xabc : AbiBool True : [ AbiUInt 256 x | n <- [86400, 5, 2 ^ (255 :: Int) + 9], x <- [n, negate n] ])
-      -- a contract, without Slither: no times, no limits of the types
-      campaign@(env, vm, dict) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 200 }
+      -- literals: the address of a number too
+      medusaLiterals (Literals (Set.fromList [2 ^ (160 :: Int) + 3]) (Set.fromList ["s"])) @?= Set.fromList
+        [AbiAddress 3, AbiString "s", AbiUInt 256 (2 ^ (160 :: Int) + 3), AbiUInt 256 (negate $ 2 ^ (160 :: Int) + 3)]
+      -- a contract, without Slither: the literals, no times, no limits of the types
+      campaign@(env, vm, dict) <- prepareFile "cores/Planted.sol" 7 "Planted" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 200 }
       let medusish = dictFor (rulesOf Medusish) dict
           solConf = env.cfg.solConf
+          planted = [0x3b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe, 163960667679950000000000000000000000000077]
+          integers = Set.fromList $ [0, 1, 2, maxBound] <> planted <> map negate planted
           addresses = Set.fromList $ filter (/= forceAddr cheatCode) $
-            solConf.deployer : Set.toList solConf.sender <> (forceAddr <$> Map.keys vm.env.contracts)
-      medusish.dictValues @?= Set.fromList [0, 1, 2, maxBound]
+            solConf.deployer : Set.toList solConf.sender <> (forceAddr <$> Map.keys vm.env.contracts) <> map (fromInteger . toInteger) planted
+      medusish.dictValues @?= integers
       Map.lookup AbiAddressType medusish.constants @?= Just (Set.map AbiAddress addresses)
       -- a value that was put there otherwise stays
       let more = dict { dictValues = Set.insert 12345678 dict.dictValues }
-      (dictFor (rulesOf Medusish) more).dictValues @?= Set.fromList [0, 1, 2, maxBound, 12345678]
+      (dictFor (rulesOf Medusish) more).dictValues @?= Set.insert 12345678 integers
       -- in one run each worker has its own, and an echidna worker what it always had
       let sameAs expected got = do
             got.sourceConstants @?= expected.sourceConstants
@@ -328,6 +334,13 @@ coreTests = testGroup "Kinds of workers"
         tests <- traverse readIORef env.testRefs
         let failed = [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]
         assertEqual ("seed " <> show seed) ["guess", "narrow", "top"] $ sort failed
+  , testCase "without Slither the sum of two numbers of the source is found" $ when Evm2.available $
+      forM_ [1, 2, 3] $ \seed -> do
+        campaign@(env, _, _) <- prepareFile "cores/Planted.sol" seed "Planted" FastEvm $ \conf ->
+          conf { cores = [Medusish], seqLen = 100, testLimit = 200000 }
+        fuzzAs 0 campaign
+        tests <- traverse readIORef env.testRefs
+        assertBool ("seed " <> show seed) $ any didFail tests
   , testCase "a medusish worker fuzzes with its corpus" $ do
       campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
       fuzzAs 0 campaign
@@ -348,8 +361,11 @@ prepare :: Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
 prepare = prepareSeed 7
 
 prepareSeed :: Int -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepareSeed seed contract engine change = do
-  let file = "cores/Cores.sol" :| []
+prepareSeed = prepareFile "cores/Cores.sol"
+
+prepareFile :: FilePath -> Int -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
+prepareFile path seed contract engine change = do
+  let file = path :| []
       conf = overrideQuiet defaultConfig
         { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
         , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }

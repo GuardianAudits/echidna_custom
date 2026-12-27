@@ -33,6 +33,7 @@ import EVM.ABI hiding (genAbiValue)
 import EVM.Types (Addr, abiKeccak, W256, FunctionSelector(..))
 
 import Echidna.Mutator.Array (mutateLL, replaceAt)
+import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.Types.Core (ValueRule(..))
 import Echidna.Types.Core qualified as Core
 import Echidna.Types.Random
@@ -135,9 +136,9 @@ data GenDict = GenDict
     -- ^ How values are made: with 'MedusaValues' see 'medusaValue'
   , arithmetic :: !Bool
     -- ^ Whether 'MedusaValues' may change an integer by a step of arithmetic
-  , medusaStart :: !(Set AbiValue)
+  , medusaStart :: Set AbiValue
     -- ^ What is in the dictionary at the start with 'MedusaValues', in place of
-    -- 'sourceConstants'
+    -- 'sourceConstants'. Only read when a worker needs it: it can take all sources
   }
 
 hashMapBy
@@ -549,6 +550,16 @@ dictFor rules dict = case rules.values of
   without values others = Just $ values `Set.difference` others
   -- numbers that a step of arithmetic needs, generator_mutational.go:97-100
   start = hashMapBy abiValueType $ dict.medusaStart <> Set.fromList (AbiUInt 256 <$> [0, 1, 2, -1])
+
+-- | The literals of the source as Medusa takes them when it has no result of
+-- Slither, value_set_from_ast.go:12-55: a number itself, its negation, and the
+-- address with its last 160 bits. Two mistakes are not repeated: Medusa's year
+-- has 7 * 365 days, and it loses numbers with an underscore.
+medusaLiterals :: Literals -> Set AbiValue
+medusaLiterals literals =
+  foldMap values literals.numbers <> Set.map AbiString literals.strings
+  where
+  values n = Set.fromList [AbiUInt 256 (fromInteger n), AbiUInt 256 (fromInteger (-n)), AbiAddress (fromInteger n)]
 
 -- | A value of a type for which Medusa has a rule of its own. Bytes, strings,
 -- and how long an array is stay as Echidna makes them.

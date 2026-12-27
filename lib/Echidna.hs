@@ -36,6 +36,7 @@ import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
+import Echidna.SourceAnalysis.Literals (literalsIn)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -115,9 +116,10 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
         Payable -> Just (name, map snd inputs)
         NonPayable -> Just (name, map snd inputs))
       . Map.elems . (\ (SolcContract {abiMap}) -> abiMap)) deployedSolcContracts
-    -- fuzzing/fuzzer.go:233-238 and fuzzing/fuzzer_worker.go:170-180
+    -- fuzzing/fuzzer.go:233-238 and :480-515, fuzzing/fuzzer_worker.go:170-180
     medusaStart = Set.delete (AbiAddress $ forceAddr cheatCode) $
-      medusaConstants slitherInfo
+      (if isEmptySlitherInfo (Just slitherInfo) then medusaLiterals (literalsIn buildOutput.sources)
+                                                else medusaConstants slitherInfo)
       <> Set.map AbiAddress (Set.insert solConf.deployer solConf.sender)
       <> deployedAddresses
     dict = (mkGenDict env.cfg.campaignConf.dictFreq
