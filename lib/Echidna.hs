@@ -163,6 +163,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
   medusishCorpusRef <- newIORef mempty
+  foundryCorpusRef <- newIORef mempty
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   -- One coverage slot per agent (fuzz workers and the optional symbolic
   -- worker) plus a trailing one for deployment-time coverage.
@@ -179,7 +180,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
       sourceCache = buildOutput.sources
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
   pure $ Env { cfg, dapp, sourceCache, runnableLines, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, initialCorpusReplayRef, testRefs, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot
              , slitherInfo, useColor

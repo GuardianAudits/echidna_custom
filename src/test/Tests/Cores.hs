@@ -45,6 +45,7 @@ coreTests = testGroup "Kinds of workers"
       map (coreOf defaultConfig.campaignConf.cores) [0 .. 3] @?= [Echidna, Echidna, Echidna, Echidna]
       both <- right "cores: [echidna, medusish]"
       map (coreOf both.campaignConf.cores) [0 .. 3] @?= [Echidna, Medusish, Echidna, Medusish]
+      map (coreOf [Echidna, Echidna, Foundry]) [0 .. 5] @?= [Echidna, Echidna, Foundry, Echidna, Echidna, Foundry]
       both.campaignConf.medusishRules @?= rulesOf Medusish
       less <- right "cores: [medusish]\nswitchesOff: [arithmetic, freshShare]"
       less.campaignConf.medusishRules @?= (rulesOf Medusish) { arithmetic = False, freshShare = 0 }
@@ -52,13 +53,17 @@ coreTests = testGroup "Kinds of workers"
       switchesOff (fst <$> switches) (rulesOf Medusish) @?= Right (rulesOf Echidna)
       wrong "cores: [medusa]" "unknown kind of worker"
       wrong "switchesOff: [arithmetics]" "unknown rule"
-  , testCase "what medusish workers cannot have is refused" $ do
+  , testCase "what other kinds of workers cannot have is refused" $ do
       let refused yaml = either id (const "nothing") . checkCores <$> right yaml
-      refused "cores: [medusish]\nengine: hevm" >>= (@?= "medusish workers need engine: evm2")
+      refused "cores: [echidna, medusish]" >>= (@?= "medusish workers are not finished yet")
+      refused "cores: [foundry]\nengine: hevm" >>= (@?= "foundry workers need engine: evm2")
       refused "cores: [echidna]\nengine: hevm" >>= (@?= "nothing")
       when Evm2.available $ do
-        refused "cores: [echidna, medusish]\nengine: evm2" >>= (@?= "nothing")
-        refused "cores: [medusish]\nengine: evm2\ncluster:\n  isolated: true" >>= (@?= "medusish workers do not work in a cluster yet")
+        let foundry more = refused $ "cores: [echidna, foundry]\nengine: evm2" <> more
+        foundry "" >>= (@?= "nothing")
+        foundry "\ncoverage: false" >>= (@?= "foundry workers need coverage: true")
+        foundry "\nallEvents: true" >>= (@?= "foundry workers need allEvents: false, with it every call runs in hevm")
+        foundry "\ncluster:\n  isolated: true" >>= (@?= "foundry workers do not work in a cluster yet")
   , testCase "every kind replays all sequences" $ do
       splitAmong (replicate 3 Echidna) ['a' .. 'g'] @?= ["abc", "de", "fg"]
       splitAmong [Echidna, Medusish, Echidna, Medusish] ['a' .. 'e'] @?= ["abc", "abc", "de", "de"]

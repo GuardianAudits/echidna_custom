@@ -35,12 +35,12 @@ coverageHitCounts: "auto"
 #coverageEdges also treats each taken jump (source, target) as coverage, so a
 #new path through already covered code is kept in the corpus
 coverageEdges: true
-#cores are the kinds of the fuzz workers, for example [echidna, medusish]: worker
+#cores are the kinds of the fuzz workers, for example [echidna, foundry]: worker
 #number w is of kind w modulo the length of the list. An echidna worker mutates
-#sequences of the corpus as Echidna does. A medusish worker goes by the rules of
-#Medusa: it chooses each call right before it runs, keeps a sequence up to the
-#call that found something, and has its own corpus. It needs engine: evm2 and does
-#not work in a cluster yet. mutConsts is for echidna workers only
+#sequences of the corpus as Echidna does. For a foundry worker the invariant
+#fuzzer of Foundry chooses each call, with a corpus and a dictionary of its own.
+#It needs engine: evm2 and does not work in a cluster yet. A medusish worker goes
+#by the rules of Medusa; it is not finished. mutConsts is for echidna workers only
 cores: []
 #switchesOff names rules of the medusish workers that go back to those of an
 #echidna worker, to measure what each is worth: callByCall, upToFinding, medusaNew,

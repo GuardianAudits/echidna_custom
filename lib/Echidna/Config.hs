@@ -235,12 +235,16 @@ instance FromJSON EConfigWithUsage where
         Nothing -> pure Nothing
         _ -> fail "Unrecognized format type (should be text, json, or none)")
 
--- | What a campaign with 'Medusish' workers cannot have yet, if it has it.
+-- | What the kinds of workers of a campaign do not work with, if it has it.
 checkCores :: EConfig -> Either String ()
 checkCores cfg
-  | Medusish `notElem` conf.cores = Right ()
-  | conf.engine == Hevm = Left "medusish workers need engine: evm2"
-  | isJust cfg.clusterConf = Left "medusish workers do not work in a cluster yet"
+  | Medusish `elem` conf.cores = Left "medusish workers are not finished yet"
+  | Foundry `notElem` conf.cores = Right ()
+  -- the core learns from what evm2 sees, and only calls with coverage are watched
+  | conf.engine == Hevm = Left "foundry workers need engine: evm2"
+  | not conf.coverageEnabled = Left "foundry workers need coverage: true"
+  | cfg.allEvents = Left "foundry workers need allEvents: false, with it every call runs in hevm"
+  | isJust cfg.clusterConf = Left "foundry workers do not work in a cluster yet"
   | otherwise = Right ()
   where conf = cfg.campaignConf
 

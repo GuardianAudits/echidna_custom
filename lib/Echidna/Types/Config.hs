@@ -203,6 +203,9 @@ data Env = Env
   , corpusRef :: IORef Corpus
     -- ^ of the 'Echidna' workers and of everything that is not a fuzz worker
   , medusishCorpusRef :: IORef Corpus
+  , foundryCorpusRef :: IORef Corpus
+    -- ^ What 'Foundry' workers found that is new to all. They fuzz with another
+    -- corpus, which only the core has.
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
 
   -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated
@@ -234,6 +237,7 @@ corpusFor :: Env -> CoreKind -> IORef Corpus
 corpusFor env = \case
   Echidna -> env.corpusRef
   Medusish -> env.medusishCorpusRef
+  Foundry -> env.foundryCorpusRef
 
 -- | How many sequences the corpora of all kinds have together.
 totalCorpusSize :: Env -> IO Int

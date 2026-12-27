@@ -287,6 +287,7 @@ rulesFor :: CampaignConf -> CoreKind -> Rules
 rulesFor conf = \case
   Echidna -> rulesOf Echidna
   Medusish -> conf.medusishRules
+  Foundry -> rulesOf Foundry
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,
