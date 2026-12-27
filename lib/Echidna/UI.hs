@@ -42,6 +42,7 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Agent.Symbolic (SymbolicAgent(..))
 import Echidna.MCP (runStreamableMCPServer)
 import Echidna.Onchain (showError)
+import Echidna.Prune (startPruning)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
@@ -109,6 +110,8 @@ ui vm dict initialCorpus cliSelectedContract = do
   let spawnWorkers =
         forM (zip corpusChunks [0..(nworkers-1)]) $
           liftIO . uncurry (spawnWorker env perWorkerTestLimit)
+
+  pruners <- liftIO $ startPruning env vm dict.defSeed
 
   case effectiveMode of
     Interactive -> do
@@ -185,7 +188,7 @@ ui vm dict initialCorpus cliSelectedContract = do
       -- wait for all events to be processed
       forM_ [uiEventsForwarderStopVar, corpusSaverStopVar] takeMVar
 
-      liftIO $ killThread ticker
+      liftIO $ mapM_ killThread (ticker : pruners)
 
       states <- workerStates workers
       liftIO . putStrLn =<< ppCampaign states
@@ -233,7 +236,7 @@ ui vm dict initialCorpus cliSelectedContract = do
       -- wait for all events to be processed
       forM_ [uiEventsForwarderStopVar, corpusSaverStopVar] takeMVar
 
-      liftIO $ killThread ticker
+      liftIO $ mapM_ killThread (ticker : pruners)
 
       -- print final status regardless of the last scheduled update
       liftIO printStatus

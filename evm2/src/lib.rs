@@ -775,6 +775,12 @@ impl Machine {
         self.history = Some(self.base.history(kind));
     }
 
+    /// The same, compared with nothing but the calls of this machine from now on.
+    pub fn judge_alone(&mut self) {
+        self.history = Some(Arc::default());
+        self.seen().steps = Default::default();
+    }
+
     /// The counts since the last time, see `Seen::take_counts`.
     pub fn take_counts(&mut self) -> Vec<u64> {
         let mut out = Vec::new();
@@ -1234,6 +1240,21 @@ mod tests {
         assert_eq!([1, 2].map(|input| new(&mut other, input)), [false, false]);
         // and a machine without a history says nothing
         assert!(!call(&mut Machine::new(one.base.clone()), 1).unwrap().new);
+    }
+
+    #[test]
+    fn a_machine_alone_starts_from_nothing() {
+        // jumps with the input 1 and not with 0
+        let code = vec![op::PUSH0, op::CALLDATALOAD, op::PUSH1, 5, op::JUMPI, op::JUMPDEST, op::STOP];
+        let [mut one, mut other] = judged(&[code]);
+        let new = |machine: &mut Machine| call(machine, 1).unwrap().new;
+        assert_eq!([new(&mut one), new(&mut one), new(&mut other)], [true, false, false]);
+        other.judge_alone();
+        assert_eq!([new(&mut other), new(&mut other)], [true, false]);
+        other.judge_alone();
+        assert_eq!([new(&mut other), new(&mut other)], [true, false]);
+        // the others do not hear of it
+        assert_eq!(one.base.history(1).len(), 3);
     }
 
     #[test]

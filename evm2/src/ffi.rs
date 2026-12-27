@@ -175,6 +175,13 @@ pub unsafe extern "C" fn evm2_machine_judge(machine: *mut Machine, kind: u64) {
     unsafe { &mut *machine }.judge(kind);
 }
 
+/// From now on the machine says for each call whether it is new to the calls
+/// after this one, by Medusa's rule. Nothing else is compared with them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_judge_alone(machine: *mut Machine) {
+    unsafe { &mut *machine }.judge_alone();
+}
+
 /// The counts since the last time, see `Seen::take_counts`. The answer belongs to the caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_counts(machine: *mut Machine, out_len: *mut usize) -> *mut u64 {

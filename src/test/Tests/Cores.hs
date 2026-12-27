@@ -43,8 +43,10 @@ import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Exec (execTxWithCov)
 import Echidna.Execution (callseqDeciding, callseqFrom, keepSequence)
+import Echidna.Evm2 (newJudging)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
+import Echidna.Prune (pruneCorpus)
 import Echidna.Solidity (compileContracts)
 import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
@@ -342,6 +344,25 @@ coreTests = testGroup "Kinds of workers"
       callsOf medusish { endAtFailure = False } Generated >>= (@?= [8, 8, 8, 8])
       -- the corpus is there to reach again what it reached before
       callsOf medusish StartupCorpus >>= (@?= [8, 8, 8, 8])
+  , testCase "sequences that add nothing leave the corpus" $ when Evm2.available $ do
+      campaign@(env, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" FastEvm $ \conf -> conf { cores = [Medusish], workers = Just 1 }
+      evm2 <- maybe (assertFailure "no evm2") pure env.evm2
+      judging <- newJudging
+      let calls = map $ \name -> (call name 1) { call = SolCall (name, [AbiUInt 8 1]) }
+          -- evm2 cannot say anything about this one
+          elsewhere = [(call "add" 1) { dst = 0xdead }]
+          prune sequences seed = do
+            writeIORef env.medusishCorpusRef Set.empty
+            asWorker (rulesOf Medusish) campaign $ mapM_ keepSequence sequences
+            removed <- pruneCorpus env evm2 judging Medusish vm seed
+            (removed,) . map snd . toList <$> readIORef env.medusishCorpusRef
+      -- in whatever order they run
+      forM_ [1 .. 20] $ \seed -> do
+        -- the calls before the last one do not count: the first two stay both
+        prune [calls ["add"], calls ["add", "take"], elsewhere] seed >>= (@?= ((0, 3), [calls ["add"], calls ["add", "take"], elsewhere]))
+        (removed, left) <- prune [calls ["add"], calls ["add", "add"], calls ["take", "add"], calls ["take"]] seed
+        removed @?= (2, 4)
+        sort (map (calledIn . last) left) @?= ["add", "take"]
   , testCase "what the dictionary has at the start" $ do
       -- the constants of the source: a number, itself and negated, and no neighbours
       let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"
@@ -563,6 +584,9 @@ call :: Text -> Integer -> Tx
 call name x = Tx
   { call = SolCall (name, [AbiUInt 256 (fromInteger x)]), src = 0x10000, dst = defaultConfig.solConf.contractAddr
   , gas = defaultConfig.txConf.txGas, gasprice = 0, value = 0, delay = (0, 0) }
+
+calledIn :: Tx -> Text
+calledIn tx = case tx.call of { SolCall (name, _) -> name; _ -> "" }
 
 flushTChan :: TChan a -> STM [a]
 flushTChan channel = tryReadTChan channel >>= maybe (pure []) (\first -> (first :) <$> flushTChan channel)

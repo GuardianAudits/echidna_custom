@@ -25,6 +25,7 @@ foreign import ccall safe "evm2_machine_call" c_machineCall :: Ptr Machine -> Pt
 foreign import ccall safe "evm2_machine_count" c_machineCount :: Ptr Machine -> IO ()
 foreign import ccall safe "evm2_machine_counts" c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_machine_judge" c_machineJudge :: Ptr Machine -> Word64 -> IO ()
+foreign import ccall safe "evm2_machine_judge_alone" c_machineJudgeAlone :: Ptr Machine -> IO ()
 foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 #else
 available = False
@@ -48,6 +49,8 @@ c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 c_machineCounts = notBuilt
 c_machineJudge :: Ptr Machine -> Word64 -> IO ()
 c_machineJudge = notBuilt
+c_machineJudgeAlone :: Ptr Machine -> IO ()
+c_machineJudgeAlone = notBuilt
 c_free :: Ptr Word64 -> CSize -> IO ()
 c_free = notBuilt
 

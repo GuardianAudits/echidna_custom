@@ -101,6 +101,9 @@ data Rules = Rules
   , endAtFailure :: !Bool
     -- ^ Whether a sequence ends with the call after which a test failed that
     -- had not failed before
+  , pruneEvery  :: !(Maybe Int)
+    -- ^ After how many minutes, again and again, sequences leave the corpus that
+    -- the others make needless, see "Echidna.Prune"
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -117,6 +120,7 @@ rulesOf Echidna = Rules
   , choose = AllAlike
   , invariants = Nothing
   , endAtFailure = False
+  , pruneEvery = Nothing
   }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
@@ -131,6 +135,7 @@ rulesOf Medusish = Rules
   , choose = MedusaChoice     -- fuzzing/fuzzer_worker_sequence_generator.go:282-304
   , invariants = Just 1       -- fuzzing/test_case_property_provider.go:265-298
   , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
+  , pruneEvery = Just 5       -- fuzzing/config/config_defaults.go:48
   }
 
 -- | The names for `switchesOff`. Each sets one rule back to that of an
@@ -149,6 +154,7 @@ switches =
     -- together, for a function has to be either chosen or asked
   , ("medusaFunctions",  \rules -> rules { choose = echidna.choose, invariants = echidna.invariants })
   , ("endAtFailure",     \rules -> rules { endAtFailure = echidna.endAtFailure })
+  , ("prune",            \rules -> rules { pruneEvery = echidna.pruneEvery })
   ]
   where echidna = rulesOf Echidna
 

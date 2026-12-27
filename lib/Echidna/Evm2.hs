@@ -14,6 +14,10 @@ module Echidna.Evm2
   , askEvm2
   , countsIn
   , judgeIn
+  , Judging
+  , newJudging
+  , judgeAfresh
+  , isNewTo
   , handInCounts
   , sameOutcome
   , noteRefused
@@ -290,6 +294,29 @@ judgeIn env evm2 slot
     conf = env.cfg.campaignConf
     kind = coreOf conf.cores slot.slotIx
     rule = (rulesFor conf kind).newRule
+
+-- | A machine that says which calls are new by Medusa's rule, and compares them
+-- only with those that it was asked about before.
+newtype Judging = Judging (IORef (Maybe Worker))
+
+newJudging :: IO Judging
+newJudging = Judging <$> newIORef Nothing
+
+-- | From now on compare with nothing that it was asked about until now. The
+-- 'VM' is that after setUp.
+judgeAfresh :: Env -> Evm2 -> VM Concrete -> Judging -> IO ()
+judgeAfresh env evm2 vm (Judging ref) = do
+  shared <- sharedFor env evm2 vm
+  worker <- workerFor shared ref Nothing Nothing
+  c_machineJudgeAlone worker.machine
+  writeIORef ref $ Just worker { judge = Just BySteps }
+
+-- | Whether this call is new to the machine, or 'Nothing' when evm2 cannot run it.
+isNewTo :: Env -> Evm2 -> Judging -> VM Concrete -> Tx -> IO (Maybe Bool)
+isNewTo env evm2 (Judging ref) vm tx =
+  callEvm2 env evm2 { reports = NoCoverage } (Just ref) Nothing Nothing (const (pure Nothing)) tx vm <&> \case
+    Right (_, _, _, new) -> Just new
+    Left _ -> Nothing
 
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
