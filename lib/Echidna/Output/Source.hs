@@ -29,7 +29,7 @@ import Data.Vector.Unboxed.Mutable qualified as VUM
 import Data.Word (Word64)
 import HTMLEntities.Text qualified as HTML
 import Prelude hiding (writeFile)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, removeFile)
 import System.FilePath ((</>), splitDirectories, joinPath, takeDirectory)
 import System.FilePath.Glob qualified as Glob
 import Text.Mustache (substituteValue, toMustache)
@@ -51,6 +51,7 @@ import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Types.Coverage
   (CoverageInfo, FrozenCoverageMap, OpIx, TxResults, unpackTxResults, CoverageFileType (..), mergeCoverageMaps, snapshotUnits)
 import Echidna.Types.Tx (TxResult(..))
+import Echidna.Utility (ifItFits)
 
 -- | Embedded template with partials for coverage reports. The templates are
 -- registered as dependencies so editing them recompiles this module; the
@@ -105,7 +106,7 @@ saveCoverage fileType seed d sc runnable cs snapshot projectName excludePatterns
   let timestamp = T.pack $ formatTime defaultTimeLocale "%B %d, %Y at %H:%M:%S UTC" currentTime
       cc = ppCoveredCode fileType sc runnable cs snapshot projectName timestamp excludePatterns
   createDirectoryIfMissing True d
-  writeFile fn cc
+  ifItFits fn (writeFile fn cc) (removeFile fn)
 
 coverageFileExtension :: CoverageFileType -> String
 coverageFileExtension Lcov = ".lcov"

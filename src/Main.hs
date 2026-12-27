@@ -64,7 +64,7 @@ import Echidna.Types.Coverage (CoverageFileType)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestMode, EchidnaTest(..), TestConf(..), TestType(..), TestState(..))
 import Echidna.UI
-import Echidna.Utility (measureIO)
+import Echidna.Utility (ifItFits, measureIO)
 
 -- | Strip ANSI escape codes from any uncaught exception's display text when
 -- stderr doesn't support them (e.g., redirected to a file). Covers the
@@ -200,7 +200,7 @@ fuzz opts@Options{..} = do
       -- save source coverage reports
       let contracts = Map.elems env.dapp.solcByName
       saveCoverages env runId dir buildOutput.sources env.runnableLines contracts
-      when cfg.campaignConf.coverageLineHits $ do
+      when cfg.campaignConf.coverageLineHits $ flip (ifItFits "the coverage of lines (coverage_hits.json)") (pure ()) $ do
         snapshot <- snapshotCoverage env
         let excludes = cfg.campaignConf.coverageExcludes
             hits = coverageLineHits buildOutput.sources env.runnableLines snapshot.merged contracts excludes

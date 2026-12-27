@@ -2,6 +2,7 @@ module Echidna.Utility where
 
 import Data.Char (isSpace)
 import Data.List (find)
+import Control.Exception (AsyncException(..), catch, throwIO)
 import Control.Monad (unless)
 import Control.Monad.Catch (bracket)
 import Data.String.AnsiEscapeCodes.Strip.Text (stripAnsiEscapeCodes)
@@ -21,6 +22,16 @@ measureIO quiet message action = do
   t1 <- getCurrentTime
   unless quiet $ putStrLn $ "Done! (" <> show (diffUTCTime t1 t0) <> ")"
   pure ret
+
+-- | For a report that may take more memory than the run is allowed (@+RTS -M@).
+-- Without this the program would end here with an error. It must run in the main
+-- thread, for that is the one that is told.
+ifItFits :: String -> IO () -> IO () -> IO ()
+ifItFits what save undo = save `catch` \case
+  HeapOverflow -> do
+    undo
+    putStrLn $ "\n" <> what <> " is NOT saved: it needs more memory than this run may take (+RTS -M)"
+  other -> throwIO other
 
 getTimestamp :: IO LocalTime
 getTimestamp =
