@@ -166,6 +166,14 @@ foundryWorkerTests = testGroup "Foundry workers"
       assertBool "a failure without the calls before the saved state" $ all ((> 110) . length) long
       -- both kinds of workers replay such a sequence whole when they start
       forM_ [Foundry, Echidna] $ \kind -> replayed kind "Deep" long >>= failures . fst >>= (@?= ["deep"])
+  , withCores "invariants are asked after every call, and are the last one of the failing sequence" $
+      finds "assertion" "Reserved" 1 callsOf [("invariant_small", ["add", "invariant_small"]), ("invariant_view", ["add", "invariant_view"])]
+  , withCores "an interval of 0 asks them only after the last call" $ do
+      (env, _) <- fuzzed "Reserved" 1 1000 $ \conf -> conf { foundryCheckInterval = 0, shrinkLimit = 0 }
+      tests <- traverse readIORef env.testRefs
+      let long = [ length test.reproducer | test <- tests, didFail test ]
+      length long @?= 2
+      assertBool ("before the end of a sequence: " <> show long) $ all ((== 1) . (`mod` 100)) long
   , withCores "without saved states every run begins after setUp" $ do
       (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = False }
       (.savedStates) <$> state.coreNumbers @?= Just 0

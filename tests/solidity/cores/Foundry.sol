@@ -130,3 +130,17 @@ contract Deep {
     }
     function deep() external view { assert(stage < 110); }
 }
+
+// Names that mean something to Foundry.
+contract Reserved {
+    bool public IS_TEST = true;
+    uint256 sum;
+
+    function setUp() external { sum = 0; }
+    function add(uint8 n) external { if (n > 100) sum = 1; }
+    function look() external view returns (uint256) { return sum; }
+    function testLook(uint8) external { sum = 0; }
+    function fixtureAmount() external pure returns (uint8) { return 7; }
+    function invariant_small() external returns (bool) { assert(sum == 0); return true; }
+    function invariant_view() external view { assert(sum == 0); }
+}

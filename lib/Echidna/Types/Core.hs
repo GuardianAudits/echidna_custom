@@ -94,6 +94,9 @@ data Rules = Rules
   , freshShare  :: !Double
     -- ^ The share of sequences that take no call from the corpus
   , build       :: !Build
+  , invariants  :: !(Maybe Int)
+    -- ^ With a number the invariants, see 'isInvariant', are asked after every
+    -- so many calls of a sequence and after its last one. With 0 only then.
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -107,6 +110,7 @@ rulesOf Echidna = Rules
   , arithmetic = False
   , freshShare = 0
   , build = EchidnaMutators
+  , invariants = Nothing
   }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
@@ -118,10 +122,15 @@ rulesOf Medusish = Rules
   , arithmetic = True         -- fuzzing/valuegeneration/generator_mutational.go:116-145
   , freshShare = 0.3          -- fuzzing/fuzzer.go:916
   , build = MedusaStrategies  -- fuzzing/fuzzer_worker_sequence_generator.go:376-480
+  , invariants = Nothing
   }
 -- What the core learns from a call never gets here. A sequence that is kept here
 -- is one for the corpus folder, so it has to have something that no file has.
-rulesOf Foundry = (rulesOf Echidna) { decide = CallByCall, newRule = NewToAll }
+rulesOf Foundry = (rulesOf Echidna)
+  { decide = CallByCall
+  , newRule = NewToAll
+  , invariants = Just 1       -- crates/config/src/invariant.rs, check_interval
+  }
 
 -- | The names for `switchesOff`. Each sets one rule back to that of an
 -- 'Echidna' worker, to measure what the rule is worth.

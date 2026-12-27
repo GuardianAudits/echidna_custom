@@ -177,6 +177,9 @@ symExecSMTSolver: bitwuzla
 # with engine evm2: every how many sequences a worker runs one in hevm as well
 # and reports a call that ends differently; 0 for never
 engineCheck: 1000
+#foundry workers call the functions invariant* without arguments after every so many
+#calls and after the last one of a sequence, 0: only then
+foundryCheckInterval: 1
 #whether foundry workers begin sequences at states that earlier ones left
 foundrySavedStates: true
 # share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null

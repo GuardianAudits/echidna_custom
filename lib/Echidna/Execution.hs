@@ -48,15 +48,15 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (nameOf)
+import Echidna.Types.Core (Rules(invariants), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.Signature (FunctionName)
+import Echidna.Types.Signature (FunctionName, isInvariant)
 import Echidna.Types.Test
 import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFromVM)
 import Echidna.Types.Test qualified as Test
-import Echidna.Types.Tx (TxCall(..), Tx(..), getResult)
+import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent)
@@ -141,21 +141,28 @@ callseqDeciding
   -> VM Concrete
   -> [m (Maybe Tx)]
   -> m (VM Concrete, Bool)
-callseqDeciding origin publishState vm = callseqBetween origin publishState vm Nothing (\_ _ -> pure ())
+callseqDeciding origin publishState vm = callseqWith Nothing origin publishState vm
 
--- | 'callseqDeciding' for a sequence that can begin at a state which an earlier
--- one left. Wherever the sequence is kept, checked or reported, it is the whole
--- one from the state after setUp; the counters take only the calls made here.
-callseqBetween
+-- | What is different in the run of a core.
+data CoreRun = CoreRun
+  { from      :: Maybe SavedState
+    -- ^ Where it begins, if not at the state after setUp
+  , afterCall :: Tx -> (VMResult Concrete, VM Concrete) -> IO ()
+  }
+
+-- | 'callseqDeciding', also for the runs of a core. They can begin at a state
+-- that an earlier run left. Wherever the sequence is kept, checked or reported,
+-- it is the whole one from the state after setUp; the counters take only the
+-- calls made here.
+callseqWith
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
-  => SequenceOrigin
+  => Maybe CoreRun
+  -> SequenceOrigin
   -> m ()
   -> VM Concrete -- ^ after setUp
-  -> Maybe SavedState -- ^ where to begin, if not there
-  -> (Tx -> (VMResult Concrete, VM Concrete) -> IO ()) -- ^ what to do after each call
   -> [m (Maybe Tx)]
   -> m (VM Concrete, Bool)
-callseqBetween origin publishState vm saved afterCall choices = do
+callseqWith coreRun origin publishState vm choices = do
   env <- ask
   -- First, we figure out whether we need to execute with or without coverage
   -- optimization and gas info, and pick our execution function appropriately
@@ -180,6 +187,7 @@ callseqBetween origin publishState vm saved afterCall choices = do
   -- Run each call sequentially. This gives us the result of each call
   -- and the new state
   let vm0 = resetTxTransientState vm
+      saved = coreRun >>= (.from)
       start = maybe vm0 (resetTxTransientState . (.state)) saved
       before = foldMap (reverse . (.calls)) saved
   -- in a cluster it matters which calls found something, and each failed
@@ -218,7 +226,7 @@ callseqBetween origin publishState vm saved afterCall choices = do
     run vmi tx = do
       liftIO $ modifyIORef' ranRef (tx :)
       r <- maybe execFunc (const watched) env.breakCollector vmi tx
-      r <$ liftIO (afterCall tx r)
+      r <$ liftIO (forM_ coreRun $ \core -> core.afterCall tx r)
     -- keeps how each call ended, for the comparison
     kept vmi tx = do
       r <- run vmi tx
@@ -479,18 +487,24 @@ evalSeq
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
   -> [m (Maybe Tx)]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState vm0 (start, before) execFunc = go start (reverse before) Map.empty where
-  go vm executedSoFar eventDiffs choices = do
+evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) Map.empty where
+  go made vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
     forTests $ \testRef test ->
       unless (otherFunction lastCall test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
+    interval <- gets (.rules.invariants)
+    let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
+    -- before the next call is chosen: a core that chose one waits for its end
+    when due $ askInvariants vm0 vm executedSoFar
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     chosen <- maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
-      Nothing -> pure ([], resetTxTransientState vm, eventDiffs)
+      Nothing -> do
+        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
+        pure ([], resetTxTransientState vm, eventDiffs)
       Just tx -> do
         (result, vm') <- execFunc vm tx
         env <- ask
@@ -507,8 +521,30 @@ evalSeq publishState vm0 (start, before) execFunc = go start (reverse before) Ma
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
         -- the intermediate VMs are needed, they can be put next to the result
         -- of each transaction - `m ([(Tx, result, VM)])`
-        (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' (drop 1 choices)
+        (remaining, vm'', eventDiffs'') <- go (made + 1 :: Int) vm' (tx:executedSoFar) eventDiffs' (drop 1 choices)
         pure ((tx, result) : remaining, vm'', eventDiffs'')
+
+-- | See if one of the invariants fails in this state, for a worker with the rule
+-- 'invariants'. The call changes nothing and nobody counts it, but it is the
+-- last one of the failing sequence. Those that failed before are not asked.
+askInvariants
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => VM Concrete -- ^ after setUp
+  -> VM Concrete
+  -> [Tx] -- ^ the calls that led there, the last one first
+  -> m ()
+askInvariants vm0 vm soFar = do
+  env <- ask
+  slot <- gets (.covSlot)
+  how <- gets (.nowRunning)
+  forTests $ \testRef test -> case (test.testType, test.state) of
+    (AssertionTest False signature@(name, _) addr, Open) | isInvariant signature -> do
+      let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
+          whole = reverse $ question : soFar
+      (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
+      updateOpenTest vm0 after whole testRef test
+      forM_ env.breakCollector $ \collector -> collectBreak collector how vm0 after.logs whole question after
+    _ -> pure ()
 
 -- | The test for the assertions of one function cannot fail after a call of a
 -- function with another name. Saying so here saves every such test a hash of

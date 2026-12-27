@@ -7,6 +7,7 @@ import Data.ByteString qualified as BS
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map (Map)
 import Data.Text (Text)
+import Data.Text qualified as T
 
 import EVM.ABI (AbiType, AbiValue)
 import EVM.Types (Addr, W256)
@@ -42,3 +43,8 @@ knownBzzrPrefixes =
   -- a2 64 "ipfs" 0x58 0x22 (solc >= 0.6.0)
   , BS.pack [0xa2, 0x64, 0x69, 0x70, 0x66, 0x73, 0x58, 0x22]
   ]
+
+-- | A function that Foundry and Medusa do not choose as a call. They ask it
+-- after the calls, to see if it fails.
+isInvariant :: SolSignature -> Bool
+isInvariant (name, inputs) = null inputs && any (`T.isPrefixOf` name) ["invariant", "statefulFuzz"]

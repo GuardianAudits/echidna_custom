@@ -151,6 +151,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "engineCheck" ..!= 1000
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
+        <*> v ..:? "foundryCheckInterval" ..!= 1
         <*> v ..:? "foundrySavedStates" ..!= True
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
