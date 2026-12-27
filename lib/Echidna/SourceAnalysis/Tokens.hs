@@ -1,6 +1,6 @@
 -- | The words, numbers, strings and signs of Solidity sources.
 module Echidna.SourceAnalysis.Tokens
-  ( Token(..), tokens, codeOf, units, wholeNumber, isAddress
+  ( Token(..), tokens, codeOf, importsOf, units, wholeNumber, isAddress
   ) where
 
 import Data.ByteString (ByteString)
@@ -43,6 +43,15 @@ codeOf = pick . tokens
     Sign '{' : rest -> closing (depth + 1) rest
     Sign '}' : rest -> if depth == 1 then rest else closing (depth - 1) rest
     _ : rest -> closing depth rest
+    [] -> []
+
+-- | The paths that a source file imports, as they are written.
+importsOf :: ByteString -> [ByteString]
+importsOf = pick . tokens
+  where
+  pick = \case
+    Name "import" : rest -> let (statement, after) = break (== Sign ';') rest in take 1 [ path | Text path <- statement ] <> pick after
+    _ : rest -> pick rest
     [] -> []
 
 units :: [(ByteString, Rational)]

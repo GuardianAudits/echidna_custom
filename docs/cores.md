@@ -53,7 +53,7 @@ log name what is left out and what is asked.
 | `foundryCallsViews` | `null` | views are called only when there are no echidna workers. `false`: never, as in `forge` |
 | `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
-| `foundryLiteralsFrom` | `[]` | more folders whose numbers, strings and constants become arguments |
+| `foundryLiteralsFrom` | `[]` | more folders or files whose numbers, strings and constants become arguments, see below |
 | `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it |
 | `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
 
@@ -78,6 +78,17 @@ foundry cores: 4/4 work, runs 1050 (970 from 260 saved states), calls 108243, se
 
 `4/4 work` counts the workers whose core still chooses calls. `sequences` is the
 corpus of the cores, which is not the number of files.
+
+## Numbers and strings of the sources
+
+Foundry workers use what stands in the files that `forge test --match-contract`
+compiles for the tested contract, however the project was built: the folder `src`
+of the active profile, the tested contract, files in the folder `test` with a
+contract that has no tests (but none that ends with `.t.sol`), and what all of
+these import from the two folders. Numbers of unrelated unit tests would only
+make the useful ones rarer. The log names the count, the folders and how many
+files were left out. A protocol that lies in neither folder needs
+`foundryLiteralsFrom: ["contracts"]`.
 
 ## Memory
 

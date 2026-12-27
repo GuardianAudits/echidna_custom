@@ -131,29 +131,41 @@ literalTests = testGroup "Literals of the source"
         , "enum Kind { Open } string s = 'enum No { A }'; } function free() pure { } enum Last { A1, _b, c } interface I { enum Kind { A, B } }" ])
       @?= [("Size", 2), ("Vault.Kind", 1), ("Last", 3), ("I.Kind", 2)]
   , testCase "the code of the project" $ do
-      let folders = ProjectFolders { profile = "fuzzing", out = "out", src = "fuzzing", test = "./lib/fuzzing/" }
+      let folders = ProjectFolders { profile = "fuzzing", out = "out", src = "fuzzing", test = "./lib/fuzzing/", remappings = [] }
           cache = SourceCache { files = Map.fromList $ zip [0 ..] $ zip paths [ BS8.pack (show n) | n <- [1 :: Int ..] ], asts = mempty }
           paths = [ "/home/p/contracts/Vault.sol", "fuzzing/Fuzz.sol", "lib/fuzzing/Test.sol", "/home/p/lib/forge-std/Test.sol"
                   , "fuzzing2/Fuzz.sol", "script/Deploy.sol", "/home/shared/A.sol", "fuzzing/Old.vy" ]
           found = foundFor "fuzzing/Fuzz.sol"
-          foundFor tested more known = let code = projectCode more tested "/home/p" known cache in (Set.toList code.literals.numbers, code.files, code.leftOut)
+          foundFor tested more known = let code = projectCode more tested "/home/p" known ["lib/fuzzing/Test.sol"] cache in (Set.toList code.literals.numbers, code.files, code.leftOut)
       found [] (Just folders) @?=
         ([2, 3], 2, ["contracts/Vault.sol", "lib/forge-std/Test.sol", "fuzzing2/Fuzz.sol", "script/Deploy.sol", "/home/shared/A.sol"])
       found ["contracts", "../shared"] (Just folders) @?= ([1, 2, 3, 7], 4, ["lib/forge-std/Test.sol", "fuzzing2/Fuzz.sol", "script/Deploy.sol"])
       -- a tested contract outside of these folders brings its own, but never the whole project
       foundFor "/home/p/fuzzing2/Fuzz.sol" [] (Just folders) @?=
         ([2, 3, 5], 3, ["contracts/Vault.sol", "lib/forge-std/Test.sol", "script/Deploy.sol", "/home/shared/A.sol"])
-      projectCode [] "Fuzz.sol" "/home/p" (Just folders) cache @?=
-        (projectCode [] "fuzzing/Fuzz.sol" "/home/p" (Just folders) cache) { from = "profile fuzzing, folders fuzzing and ./lib/fuzzing/, Fuzz.sol of the tested contract" }
+      projectCode [] "Fuzz.sol" "/home/p" (Just folders) [] cache @?=
+        (projectCode [] "fuzzing/Fuzz.sol" "/home/p" (Just folders) [] cache) { from = "profile fuzzing, folders fuzzing and ./lib/fuzzing/, Fuzz.sol of the tested contract" }
       -- without a foundry.toml
       found [] Nothing @?= ([1, 2, 5, 7], 4, ["lib/fuzzing/Test.sol", "lib/forge-std/Test.sol", "script/Deploy.sol"])
       found ["lib/fuzzing"] Nothing @?= ([1, 2, 3, 5, 7], 5, ["lib/forge-std/Test.sol", "script/Deploy.sol"])
+  , testCase "tests that forge would not compile bring no numbers" $ do
+      let folders = ProjectFolders { profile = "default", out = "out", src = "src", test = "test", remappings = ["t/=lib/t/", "lib/x:t/base/=test/"] }
+          files =
+            [ ("src/Vault.sol", "1"), ("src/Old.t.sol", "2")
+            , ("test/Fuzz.sol", "import {A} from './setup/../Setup.t.sol'; import * as B from \"t/base/Base.sol\"; 3")
+            , ("test/Setup.t.sol", "import 'test/Deep.t.sol' as D; 4"), ("test/Base.sol", "5"), ("test/Deep.t.sol", "import './Fuzz.sol'; 6")
+            , ("test/Unit.t.sol", "import './OnlyHere.t.sol'; 7"), ("test/OnlyHere.t.sol", "8"), ("test/Other.sol", "9")
+            , ("test/Mock.sol", "10"), ("test/Mock.t.sol", "11"), ("lib/t/base/Base.sol", "12") ]
+          noTests = ["src/Vault.sol", "/home/p/test/Mock.sol", "test/Mock.t.sol", "test/OnlyHere.t.sol"]
+          code = projectCode [] "test/Fuzz.sol" "/home/p" (Just folders) noTests SourceCache { files = Map.fromList (zip [0 ..] files), asts = mempty }
+      Set.toList code.literals.numbers @?= [1, 2, 3, 4, 5, 6, 10]
+      code.leftOut @?= ["test/Unit.t.sol", "test/OnlyHere.t.sol", "test/Other.sol", "test/Mock.t.sol", "lib/t/base/Base.sol"]
   , testCase "a copy of a project brings the folders that forge named" $
       withSystemTempDirectory "folders" $ \dir -> do
         writeFile (dir </> ".foundry-folders.json") "{\"profile\":\"ci\",\"out\":\"build\",\"src\":\"contracts\",\"test\":\"fuzzing\"}"
         projectFolders dir >>= (@?= Nothing)
         writeFile (dir </> "foundry.toml") "[profile.default]"
-        projectFolders dir >>= (@?= Just ProjectFolders { profile = "ci", out = "build", src = "contracts", test = "fuzzing" })
+        projectFolders dir >>= (@?= Just ProjectFolders { profile = "ci", out = "build", src = "contracts", test = "fuzzing", remappings = [] })
   , testCase "the same as in the tree of solc" $ do
       let conf = overrideQuiet defaultConfig
       build <- compileContracts conf.solConf ("cores/Literals.sol" :| [])

@@ -4,13 +4,15 @@
 -- comments, pragmas, imports and inline assembly does not count.
 module Echidna.SourceAnalysis.Literals
   ( Literals(..), literalsIn, literalsOf, enumsOf
-  , ProjectCode(..), projectCode, readProjectCode, describeCode
+  , ProjectCode(..), projectCode, isTestFunction, readProjectCode, describeCode
   ) where
 
 import Data.ByteString (ByteString)
-import Data.List (intercalate, isPrefixOf, isSuffixOf, partition, sortOn)
+import Data.ByteString.Char8 qualified as BS8
+import Data.List (foldl', intercalate, isPrefixOf, isSuffixOf, partition, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Ord (Down(..))
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -20,7 +22,7 @@ import System.Directory (makeAbsolute)
 import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
 import EVM.ABI (AbiType)
-import EVM.Solidity (SourceCache(..))
+import EVM.Solidity (Method(..), SolcContract(..), SourceCache(..))
 
 import Echidna.SourceAnalysis.Constants (constantsIn)
 import Echidna.SourceAnalysis.Tokens
@@ -93,11 +95,19 @@ instance Monoid ProjectCode where
 
 -- | The code of the project at this path. More folders are those of
 -- foundryLiteralsFrom in the config, the file is that of the tested contract.
-readProjectCode :: [FilePath] -> FilePath -> FilePath -> SourceCache -> IO ProjectCode
-readProjectCode more tested root cache = do
+readProjectCode :: [FilePath] -> FilePath -> FilePath -> [SolcContract] -> SourceCache -> IO ProjectCode
+readProjectCode more tested root contracts cache = do
   absRoot <- makeAbsolute root
   folders <- projectFolders root
-  pure $ projectCode more tested absRoot folders cache
+  let noTests = [ T.unpack $ T.dropEnd 1 file
+                | contract <- contracts, let file = fst $ T.breakOnEnd ":" contract.contractName
+                , not $ any (isTestFunction . (.name)) contract.abiMap ]
+  pure $ projectCode more tested absRoot folders noTests cache
+
+-- | Functions that make a contract a test, by TestFunctionKind::classify in
+-- crates/common/src/traits.rs.
+isTestFunction :: Text -> Bool
+isTestFunction name = any (`T.isPrefixOf` name) ["test", "invariant", "statefulFuzz", "table"]
 
 -- | Like Foundry it takes what lies in the folders for sources and tests. See
 -- LiteralsCollector::process in crates/evm/fuzz/src/strategies/literals.rs;
@@ -105,8 +115,13 @@ readProjectCode more tested root cache = do
 -- contracts are not lost, the core finds them in the bytecode. A contract that
 -- forge tests always lies in these folders. Here it can lie elsewhere, and then
 -- its folder counts as one for tests.
-projectCode :: [FilePath] -> FilePath -> FilePath -> Maybe ProjectFolders -> SourceCache -> ProjectCode
-projectCode more tested absRoot known cache = ProjectCode
+--
+-- When forge is told which contract to test, it does not compile the other tests,
+-- see get_sources_to_compile in crates/forge/src/cmd/test/mod.rs. It takes all
+-- sources, the tested contract, files of the test folder that hold a contract
+-- without tests, unless their name ends with .t.sol, and what all these import.
+projectCode :: [FilePath] -> FilePath -> FilePath -> Maybe ProjectFolders -> [FilePath] -> SourceCache -> ProjectCode
+projectCode more tested absRoot known noTests cache = ProjectCode
   { literals = foldMap (literalsOf . snd) own
   , from = rule <> concat [ ", " <> folder <> " of the tested contract" | folder <- ofTested ] <> concatMap (", " <>) more
   , files = length own
@@ -114,7 +129,28 @@ projectCode more tested absRoot known cache = ProjectCode
   , enums = foldMap (Set.fromList . enumsOf . snd) (solidityFiles cache)
   , withEnums = mempty }
   where
-  (own, others) = partition (\(path, _) -> isOwn path || path `isIn` (ofTested <> more)) (solidityFiles cache)
+  (own, others) = partition (\(path, _) -> Set.member (parts path) compiled) candidates
+  candidates = solidityFiles cache
+  inFolders = Map.fromList [ (parts path, file) | file@(path, _) <- candidates, isOwn path || path `isIn` (ofTested <> more) ]
+  -- what forge starts with, and then what is imported from there
+  compiled = case known of
+    Just folders -> reach (importsFrom folders) Set.empty $ Map.keys $ Map.filter (startsWith folders . fst) inFolders
+    Nothing -> Map.keysSet inFolders
+  startsWith folders path = path `isIn` (folders.src : ofTested <> more) || parts path == parts tested
+    || not (".t.sol" `isSuffixOf` path) && Set.member (parts path) holdNoTests
+  holdNoTests = Set.fromList $ parts <$> noTests
+  reach next done = \case
+    [] -> done
+    file : rest | Set.member file done -> reach next done rest
+                | otherwise -> reach next (Set.insert file done) (next file <> rest)
+  importsFrom folders file = filter (`Map.member` inFolders)
+    [ imported folders (joinPath $ init file) (BS8.unpack path) | path <- maybe [] (importsOf . snd) (Map.lookup file inFolders) ]
+  imported folders here path
+    | any (`isPrefixOf` path) ["./", "../"] = parts (here </> path)
+    | otherwise = parts $ fromMaybe path $ listToMaybe
+        [ target <> drop (length name) path | (name, target) <- sortOn (Down . length . fst) (remapping <$> folders.remappings), name `isPrefixOf` path ]
+  -- [folder:]name=target. Which folder it is for makes no difference in practice
+  remapping text = let (name, target) = T.breakOn "=" text in (T.unpack $ T.takeWhileEnd (/= ':') name, T.unpack $ T.drop 1 target)
   ofTested
     | isOwn tested = []
     -- the whole project would be too much
@@ -126,7 +162,9 @@ projectCode more tested absRoot known cache = ProjectCode
   libraries = ["lib", "node_modules", "script"]
   isIn path = any $ \folder -> parts folder `isPrefixOf` parts path
   root = parts "."
-  parts = splitDirectories . normalise . (absRoot </>) . foundryPath absRoot
+  parts = up . splitDirectories . normalise . (absRoot </>) . foundryPath absRoot
+  -- a/../b is b
+  up = reverse . foldl' (\done part -> if part == ".." then drop 1 done else part : done) []
   relative path = if root `isPrefixOf` parts path then joinPath $ drop (length root) (parts path) else path
 
 -- | For the log: whoever reads it sees whether the protocol is missing.

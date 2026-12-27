@@ -105,7 +105,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
   let root = if isProject then NE.head solFiles else "."
       workersOfFoundry = Foundry `elem` campaignConf.cores
   code <- if workersOfFoundry
-    then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) root buildOutput.sources
+    then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) root contracts buildOutput.sources
     else pure env0.projectCode
 
   -- deploy contracts

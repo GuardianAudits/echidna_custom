@@ -182,6 +182,8 @@ data ProjectFolders = ProjectFolders
   { profile :: Text
   , out :: FilePath
   , src, test :: FilePath
+  , remappings :: [Text]
+    -- ^ @name/=lib/name/@, with that an import begins
   } deriving (Eq, Show)
 
 instance FromJSON ProjectFolders where
@@ -190,14 +192,15 @@ instance FromJSON ProjectFolders where
     <*> o .:? "out" .!= standard.out
     <*> o .:? "src" .!= standard.src
     <*> o .:? "test" .!= standard.test
+    <*> o .:? "remappings" .!= standard.remappings
     where standard = standardFolders
 
 instance ToJSON ProjectFolders where
-  toJSON folders = object ["profile" .= folders.profile, "out" .= folders.out, "src" .= folders.src, "test" .= folders.test]
+  toJSON folders = object ["profile" .= folders.profile, "out" .= folders.out, "src" .= folders.src, "test" .= folders.test, "remappings" .= folders.remappings]
 
 -- | Those of Foundry when foundry.toml does not name others.
 standardFolders :: ProjectFolders
-standardFolders = ProjectFolders { profile = "default", out = "out", src = "src", test = "test" }
+standardFolders = ProjectFolders { profile = "default", out = "out", src = "src", test = "test", remappings = [] }
 
 -- | The active profile's out directory, as @forge config@ resolves it, or
 -- Foundry's default when forge can't tell.
