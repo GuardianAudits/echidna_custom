@@ -688,6 +688,7 @@ pub struct Machine {
     waiting: bool,
     /// Watches the call beside `watcher`, see `Machine::call_probed`.
     probe: Option<Box<dyn probe::Probe>>,
+    isolated: probe::Isolated,
     /// What `evm` reads from.
     db: Db,
     /// A call is running.
@@ -738,6 +739,7 @@ impl Machine {
             changes: Vec::new(),
             waiting: false,
             probe: None,
+            isolated: Default::default(),
             db,
             busy: Default::default(),
             stack: stack::Stack::new(),
@@ -879,12 +881,13 @@ impl Machine {
         let probed = self.probe.is_some();
         match self.probe.take() {
             None => self.evm.set_inspector(watcher),
-            Some(probe) => self.evm.set_inspector(probe::Both { watcher, probe }),
+            Some(probe) => self.evm.set_inspector(probe::Both { watcher, probe, isolated: Default::default() }),
         }
         let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
         let watcher = if probed {
             let both = *self.evm.clear_inspector_as::<probe::Both>().expect("set above");
             self.probe = Some(both.probe);
+            self.isolated = both.isolated;
             both.watcher
         } else {
             *self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above")

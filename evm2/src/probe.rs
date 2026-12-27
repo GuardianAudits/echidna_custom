@@ -5,6 +5,7 @@
 //! gives an inspector to `Machine::call_probed`.
 
 use super::*;
+use evm2::evm::State;
 use std::any::Any;
 
 /// Any inspector of evm2. The machine passes on `step`, `call`, `call_end` and `create_end`.
@@ -16,6 +17,53 @@ impl<P: Inspector<T> + Any> Probe for P {}
 pub(crate) struct Both {
     pub watcher: Box<Watcher>,
     pub probe: Box<dyn Probe>,
+    pub isolated: Isolated,
+}
+
+/// Which slots Foundry would not know after the call. By default (`isolate`) it runs each `CALL` and
+/// `CREATE` of the called contract as a transaction of its own, and afterwards the outer one only
+/// loads the slots that are still warm: not those that only reverted frames read
+/// (crates/evm/evm/src/inspectors/stack.rs:1425 `transact_inner`, 3066 `warm_nested`). It does not do
+/// so for `STATICCALL`, `DELEGATECALL` and `CREATE2`.
+///
+/// Here the whole call is one transaction, as in hevm.
+#[derive(Default)]
+pub(crate) struct Isolated {
+    /// A frame reverted since the last call or creation of the called contract ended.
+    reverted: bool,
+    /// The slots that were cold when such a call or creation ended, and whether Foundry misses them.
+    cold: HashMap<(Address, U256), bool>,
+}
+
+impl Isolated {
+    fn frame_ended(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, stop: InstrStop) {
+        self.reverted |= !stop.is_success();
+        if message.depth != 1 {
+            return;
+        }
+        let state = interp.host().state_mut();
+        self.cold.retain(|(address, key), _| !is_warm(state, address, key));
+        if std::mem::take(&mut self.reverted) {
+            let isolated = matches!(message.kind, MessageKind::Call | MessageKind::Create);
+            for slot in loaded_slots(state) {
+                if !is_warm(state, &slot.0, &slot.1) {
+                    self.cold.entry(slot).or_insert(isolated);
+                }
+            }
+        }
+    }
+
+    fn misses(&self, state: &mut State<'_>, address: Address, key: U256) -> bool {
+        self.cold.get(&(address, key)) == Some(&true) && !is_warm(state, &address, &key)
+    }
+}
+
+fn loaded_slots(state: &State<'_>) -> Vec<(Address, U256)> {
+    state.loaded_accounts().flat_map(|(address, keys)| keys.map(|key| (*address, *key))).collect()
+}
+
+fn is_warm(state: &mut State<'_>, address: &Address, key: &U256) -> bool {
+    state.storage_slot(address, *key).is_ok_and(|slot| slot.is_warm())
 }
 
 impl Inspector<T> for Both {
@@ -56,6 +104,7 @@ impl Inspector<T> for Both {
     }
 
     fn call_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.isolated.frame_ended(interp, message, result.stop);
         self.probe.call_end(interp, message, result);
         self.watcher.call_end(interp, message, result);
     }
@@ -65,6 +114,7 @@ impl Inspector<T> for Both {
     }
 
     fn create_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.isolated.frame_ended(interp, message, result.stop);
         self.probe.create_end(interp, message, result);
         self.watcher.create_end(interp, message, result);
     }
@@ -74,7 +124,7 @@ impl Inspector<T> for Both {
     }
 }
 
-/// What a call loaded of an account, also when it only read it or was reverted.
+/// What a call loaded of an account, also when it only read it or was reverted, see `Isolated`.
 pub struct Loaded {
     pub address: Address,
     /// The account after the call. `None`: there is no such account.
@@ -116,7 +166,7 @@ impl Machine {
         let copy = || Some(Box::new(probe.clone()) as Box<dyn Probe>);
         let mut result = self.attempt(block, &tx, ask, &copy);
         if let Ok(done) = &mut result {
-            done.loaded = loaded(self.evm.state_mut());
+            done.loaded = loaded(self.evm.state_mut(), &self.isolated);
         }
         match &result {
             Ok(done) if !ask && done.stop.is_success() => self.waiting = true,
@@ -165,12 +215,13 @@ impl Machine {
     }
 }
 
-fn loaded(state: &mut evm2::evm::State<'_>) -> Vec<Loaded> {
+fn loaded(state: &mut State<'_>, isolated: &Isolated) -> Vec<Loaded> {
     const LOADED: &str = "the call loaded it";
     let keys: Vec<(Address, Vec<U256>)> =
         state.loaded_accounts().map(|(address, keys)| (*address, keys.copied().collect())).collect();
     keys.into_iter()
-        .map(|(address, keys)| {
+        .map(|(address, mut keys)| {
+            keys.retain(|key| !isolated.misses(state, address, *key));
             let account = state.account(&address).expect(LOADED);
             let (created, info) = (account.is_created(), account.get().cloned());
             drop(account);
@@ -282,5 +333,44 @@ mod tests {
             assert_eq!(next(&mut machine), (U256::from(3), 1));
             machine.call(block(), tx(), false).unwrap();
         }
+    }
+
+    #[test]
+    fn slots_that_only_reverted_frames_read_are_missing_as_in_foundry() {
+        let reader = Address::with_last_byte(0xa1);
+        let middle = Address::with_last_byte(0xa2);
+        // Reads slot 1. Reverts without calldata.
+        let reads = [op::PUSH1, 1, op::SLOAD, op::POP, op::CALLDATASIZE, op::PUSH1, 11, op::JUMPI, op::PUSH0, op::PUSH0, op::REVERT, op::JUMPDEST, op::STOP];
+        let call = |kind: u8, to: u8, input: u8| {
+            let mut code = vec![op::PUSH0, op::PUSH0, op::PUSH1, input, op::PUSH0];
+            code.extend((kind == op::CALL).then_some(op::PUSH0));
+            code.extend([op::PUSH1, to, op::GAS, kind, op::POP]);
+            code
+        };
+        let nested = [&[op::PUSH1, 2, op::SLOAD, op::POP][..], &call(op::CALL, 0xa1, 0)].concat();
+        // The slots that are known after a call of this code.
+        let known = |code: &[u8]| {
+            let mut base = Base::default();
+            for (address, code) in [(COUNTER, code), (reader, &reads), (middle, &nested)] {
+                let info = AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code)));
+                base.accounts.insert(address, Account { info: Some(info), complete: true, ..Default::default() });
+            }
+            let (done, _) = Machine::new(Arc::new(base)).call_probed(block(), tx(), false, &Writes::default());
+            let loaded = done.unwrap().loaded;
+            let slots = loaded.iter().flat_map(|account| account.slots.iter().map(|slot| (account.address, slot.0.to::<u8>())));
+            let mut slots: Vec<_> = slots.collect();
+            slots.sort();
+            slots
+        };
+        assert_eq!(known(&call(op::CALL, 0xa1, 0)), []);
+        assert_eq!(known(&call(op::CALL, 0xa1, 1)), [(reader, 1)]);
+        assert_eq!(known(&call(op::CALL, 0xa2, 0)), [(middle, 2)]);
+        // Another frame read it as well, before or after.
+        assert_eq!(known(&[call(op::CALL, 0xa1, 0), call(op::CALL, 0xa1, 1)].concat()), [(reader, 1)]);
+        assert_eq!(known(&[call(op::CALL, 0xa1, 1), call(op::CALL, 0xa1, 0)].concat()), [(reader, 1)]);
+        // Foundry runs these inside the transaction of the called contract.
+        assert_eq!(known(&call(op::STATICCALL, 0xa1, 0)), [(reader, 1)]);
+        assert_eq!(known(&call(op::DELEGATECALL, 0xa1, 0)), [(COUNTER, 1)]);
+        assert_eq!(known(&[call(op::STATICCALL, 0xa1, 0), call(op::CALL, 0xa1, 0)].concat()), [(reader, 1)]);
     }
 }
