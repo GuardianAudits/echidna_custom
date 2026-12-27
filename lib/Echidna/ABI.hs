@@ -33,6 +33,8 @@ import EVM.ABI hiding (genAbiValue)
 import EVM.Types (Addr, abiKeccak, W256, FunctionSelector(..))
 
 import Echidna.Mutator.Array (mutateLL, replaceAt)
+import Echidna.Types.Core (ValueRule(..))
+import Echidna.Types.Core qualified as Core
 import Echidna.Types.Random
 import Echidna.Types.Signature
 
@@ -129,6 +131,10 @@ data GenDict = GenDict
     -- ^ A set of int/uint constants for better performance
   , callbackSigs    :: ![SolSignature]
     -- ^ A list of callback signatures (for generating random callbacks)
+  , valueRule  :: !ValueRule
+    -- ^ How values are made: with 'MedusaValues' see 'medusaValue'
+  , arithmetic :: !Bool
+    -- ^ Whether 'MedusaValues' may change an integer by a step of arithmetic
   }
 
 hashMapBy
@@ -164,6 +170,8 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , rTypes = typingRule
   , dictValues = mkDictValues abiValues
   , callbackSigs = callbacks
+  , valueRule = EchidnaValues
+  , arithmetic = False
   }
   where known = hashMapBy abiValueType abiValues
 
@@ -484,18 +492,24 @@ genAbiValueM' genDict funcName depth t =
         AbiTupleType v        -> AbiTuple <$> traverse (genAbiValueM' genDict funcName (depth + 1)) v
         AbiFunctionType       -> AbiFunction <$> rElem (NE.fromList pregenAdds)
                                              <*> (FunctionSelector <$> getRandom)
-  in genWithDict genDict genDict.constants go t
+  in case genDict.valueRule of
+    MedusaValues | Just value <- medusaValue genDict t -> value
+    _ -> genWithDict genDict genDict.constants go t
 
 -- | Given a 'SolSignature', generate a random 'SolCall' with that signature,
 -- possibly with a dictionary.
 genAbiCallM :: MonadRandom m => GenDict -> SolSignature -> m SolCall
 genAbiCallM genDict (name, types) = do
   let genVals = zipWithM (flip (genAbiValueM' genDict name)) types (repeat 0)
-  solCall <- genWithDict genDict
-                         genDict.wholeCalls
-                         (const ((name,) <$> genVals))
-                         (name, types)
-  mutateAbiCall solCall
+  case genDict.valueRule of
+    -- no whole calls from before, and nothing on top of the values
+    MedusaValues -> (name,) <$> genVals
+    EchidnaValues -> do
+      solCall <- genWithDict genDict
+                             genDict.wholeCalls
+                             (const ((name,) <$> genVals))
+                             (name, types)
+      mutateAbiCall solCall
 
 -- | Given a list of 'SolSignature's, generate a random 'SolCall' for one,
 -- possibly with a dictionary.
@@ -506,6 +520,101 @@ genInteractionsM
   -> m SolCall
 genInteractionsM genDict solSignatures =
   rElem solSignatures >>= genAbiCallM genDict
+
+-- Values as Medusa makes them. The files named here are in its folder
+-- fuzzing/valuegeneration, the numbers are in fuzzing/fuzzer.go:886-903.
+
+-- | The dictionary for a worker with these rules.
+dictFor :: Core.Rules -> GenDict -> GenDict
+dictFor rules dict = case rules.values of
+  EchidnaValues -> dict
+  MedusaValues -> dict
+    { valueRule = MedusaValues
+    , arithmetic = rules.arithmetic
+      -- numbers that a step of arithmetic needs, generator_mutational.go:97-100
+    , dictValues = dict.dictValues <> Set.fromList [0, 1, 2, -1]
+    }
+
+-- | A value of a type for which Medusa has a rule of its own. Bytes, strings,
+-- and how long an array is stay as Echidna makes them.
+medusaValue :: MonadRandom m => GenDict -> AbiType -> Maybe (m AbiValue)
+medusaValue dict = \case
+  AbiUIntType n  -> Just $ AbiUInt n . fromInteger <$> medusaInt dict Nothing False n
+  AbiIntType n   -> Just $ AbiInt n . fromInteger <$> medusaInt dict Nothing True n
+  AbiAddressType -> Just $ do
+    -- generator_mutational.go:381-397, fuzzer.go:889
+    random <- withChance 0.05
+    case Map.lookup AbiAddressType dict.constants of
+      Just known | not random && not (null known) -> rElem' known
+      _ -> randomAddress
+  AbiBoolType    -> Just $ AbiBool <$> getRandom -- generator_random.go:77-79
+  _              -> Nothing
+
+-- | An integer of this many bits, generator_mutational.go:149-189. Half of them
+-- are random. The others start from the given value, or without one from any
+-- integer of the dictionary, and may then take one step of arithmetic with
+-- another integer of the dictionary. What does not fit is wrapped around.
+medusaInt :: MonadRandom m => GenDict -> Maybe Integer -> Bool -> Int -> m Integer
+medusaInt dict start signed bits = do
+  random <- withChance 0.5 -- fuzzer.go:890
+  if random then getRandomR (lowest, highest) else do
+    value <- wrap <$> maybe known pure start
+    steps <- if dict.arithmetic then getRandomR (0, 1 :: Int) else pure 0 -- fuzzer.go:887-888
+    if steps == 0 then pure value else do
+      operation <- uniform operations
+      wrap . operation value <$> known
+  where
+  (lowest, highest)
+    | signed = (-(2 ^ (bits - 1)), 2 ^ (bits - 1) - 1)
+    | otherwise = (0, 2 ^ bits - 1)
+  -- utils/integer_utils.go:13-40
+  wrap x = lowest + (x - lowest) `mod` (2 ^ bits)
+
+  -- an integer of the dictionary, or an end of the range
+  known = do
+    i <- getRandomR (0, Set.size dict.dictValues + length ends - 1)
+    pure $ if i < length ends then ends !! i else number (Set.elemAt (i - length ends) dict.dictValues)
+  ends = if signed then [lowest, highest] else [highest]
+  -- the dictionary has negative numbers as words
+  number word
+    | signed && word >= 2 ^ (255 :: Int) = toInteger word - 2 ^ (256 :: Int)
+    | otherwise = toInteger word
+
+  -- generator_mutational.go:116-145
+  operations = [(+), (-), (*), orSame quotient, orSame remainder]
+  -- nothing can be divided by zero
+  orSame operation x y = if y == 0 then x else operation x y
+  -- as in Go the remainder is never negative
+  remainder x y = x `mod` abs y
+  quotient x y = (x - remainder x y) `div` y
+
+randomAddress :: MonadRandom m => m AbiValue
+randomAddress = AbiAddress . fromInteger <$> getRandomR (0, 2 ^ (160 :: Int) - 1)
+
+withChance :: MonadRandom m => Float -> m Bool
+withChance chance = (< chance) <$> getRandom
+
+-- | Change the values of a call that was run before, each with a chance of
+-- 10% (fuzzer.go:893-901, abi_values.go:110-290).
+mutateCallMedusa :: MonadRandom m => GenDict -> SolCall -> m SolCall
+mutateCallMedusa dict = traverse (traverse change)
+  where
+  change value = case value of
+    AbiUInt n x -> rarely value $ AbiUInt n . fromInteger <$> changeInt (toInteger x) False n
+    AbiInt n x -> rarely value $ AbiInt n . fromInteger <$> changeInt (toInteger x) True n
+    -- not one of the dictionary, generator_mutational.go:400-407
+    AbiAddress _ -> rarely value randomAddress
+    AbiBool _ -> rarely value $ AbiBool <$> getRandom
+    -- of these each part is a value of its own
+    AbiArray n t values -> AbiArray n t <$> traverse change values
+    AbiArrayDynamic t values -> AbiArrayDynamic t <$> traverse change values
+    AbiTuple values -> AbiTuple <$> traverse change values
+    _ -> rarely value $ mutateAbiValue value
+  rarely value new = withChance 0.1 >>= \yes -> if yes then new else pure value
+  -- generator_mutational.go:496-509, fuzzer.go:902
+  changeInt x signed n = do
+    fromNothing <- withChance 0.5
+    medusaInt dict (if fromNothing then Nothing else Just x) signed n
 
 abiCalldata :: Text -> Vector AbiValue -> ByteString
 abiCalldata s xs = BSLazy.toStrict . runPut $ do

@@ -32,6 +32,7 @@ import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.SymExec.Symbolic (forceWord, forceAddr)
 import Echidna.Types (ExecException(..), fromEVM, Gas)
 import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Core (ValueRule(..))
 import Echidna.Types.Random
 import Echidna.Types.Signature
   (SignatureMap, SolCall, ContractA)
@@ -219,6 +220,14 @@ mutateTx tx@Tx{call = SolCall c} = do
   where mutate z = mutateAbiCall z >>= \c' -> pure tx { call = SolCall c' }
         skip _ = pure tx
 mutateTx tx = pure tx
+
+-- | Change the values of a call of the corpus a little, by the rule of the
+-- worker. A wait and raw calldata stay as they are, and so does the delay.
+changeTx :: MonadRandom m => GenDict -> Tx -> m Tx
+changeTx dict tx = case (dict.valueRule, tx.call) of
+  (EchidnaValues, _) -> mutateTx tx
+  (MedusaValues, SolCall call) -> (\changed -> tx { call = SolCall changed }) <$> mutateCallMedusa dict call
+  (MedusaValues, _) -> pure tx
 
 -- | Given a 'Transaction', set up some 'VM' so it can be executed. Effectively, this just brings
 -- 'Transaction's \"on-chain\".

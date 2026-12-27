@@ -35,7 +35,7 @@ import EVM.Types (VM(..), VMType(Concrete), Expr(..), EType(..), Contract)
 import qualified EVM.Types as EVM
 
 import EVM.ABI (AbiValue)
-import Echidna.ABI (GenDict(..))
+import Echidna.ABI (GenDict(..), dictFor)
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
@@ -46,7 +46,7 @@ import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), medusishBase)
 import Echidna.Shrink (shrinkTest)
-import Echidna.Transaction (genTx, genTxFromPrototype, mutateTx)
+import Echidna.Transaction (changeTx, genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
@@ -94,14 +94,15 @@ instance Agent FuzzerAgent where
         core = coreOf env.cfg.campaignConf.cores workerId
 
         effectiveSeed = dict.defSeed + workerId
-        effectiveGenDict = dict { defSeed = effectiveSeed }
+        rules = rulesFor env.cfg.campaignConf core
+        effectiveGenDict = dictFor rules dict { defSeed = effectiveSeed }
 
         initialState = WorkerState
           { workerId
           , covSlot = agent.covSlot
           , genDict = effectiveGenDict
           , core
-          , rules = rulesFor env.cfg.campaignConf core
+          , rules
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0
@@ -454,7 +455,7 @@ genMedusishSeq deployedContracts = do
   (slots, changed) <- medusishBase rules.freshShare env.cfg.campaignConf.seqLen corpus
   decideBy rules.decide $ slots <&> \case
     Fresh -> genTx env.world deployedContracts
-    Kept tx -> if changed then mutateTx tx else pure tx
+    Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx
 
 -- | Choose all calls now, or leave each until its turn.
 decideBy :: Monad m => Decide -> [m Tx] -> m [m Tx]

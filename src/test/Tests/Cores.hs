@@ -21,6 +21,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Vector qualified as V
 import Data.Yaml qualified as Y
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -32,7 +33,7 @@ import EVM.Types (VM, VMType(Concrete), W256, keccak')
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
 import Echidna (prepareContract)
-import Echidna.ABI (GenDict(..))
+import Echidna.ABI (GenDict(..), dictFor, emptyDict, genAbiValueM, medusaInt)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
@@ -40,11 +41,12 @@ import Echidna.Execution (callseqDeciding, callseqFrom)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
+import Echidna.Transaction (changeTx)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Cluster (SequenceOrigin(Generated))
-import Echidna.Types.Core (CoreKind(..), Keep(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
+import Echidna.Types.Core (CoreKind(..), Keep(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..))
@@ -195,6 +197,70 @@ coreTests = testGroup "Kinds of workers"
       (before, during, after) <- learnedBy (rulesOf Medusish) { keep = AllCalls, learnEvents = True } Hevm
       during @?= [(False, False, 0), (True, True, 0), (True, True, 1)]
       after @?= before
+  , testCase "integers by the rule of Medusa" $ do
+      let big = [1000003, 2 ^ (200 :: Int) + 5]
+          numbers = big <> [-7]
+          dict steps = emptyDict { valueRule = MedusaValues, arithmetic = steps, dictValues = Set.fromList (fromInteger <$> numbers) }
+          draws steps from signed bits = evalRand (replicateM 100000 $ medusaInt (dict steps) from signed bits) (mkStdGen 3)
+          wrapped :: Bool -> Int -> Integer -> Integer
+          wrapped signed bits x
+            | signed && low >= 2 ^ (bits - 1) = low - 2 ^ bits
+            | otherwise = low
+            where low = x `mod` (2 ^ bits)
+          ends signed bits = if signed then [-(2 ^ (bits - 1)), 2 ^ (bits - 1) - 1] else [2 ^ bits - 1]
+          share p xs = genericLength (filter p xs) / genericLength xs :: Double
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.01
+      forM_ [(signed, bits) | signed <- [False, True], bits <- [8, 32, 256 :: Int]] $ \(signed, bits) -> do
+        let known = Set.fromList $ wrapped signed bits <$> numbers <> ends signed bits
+            plain = draws False Nothing signed bits
+            lowest = if signed then -(2 ^ (bits - 1)) else 0
+        assertBool "outside its type" $ all (\x -> x >= lowest && x < lowest + 2 ^ bits) $ plain <> draws True Nothing signed bits
+        assertEqual "an integer of the dictionary never came" mempty $ known `Set.difference` Set.fromList plain
+        -- a small type gets some of them by chance
+        when (bits > 8) $ near 0.5 $ share (`Set.member` known) plain
+        assertBool "one integer comes too often" $
+          and [ abs (share (== x) plain - 0.5 / genericLength (Set.toList known)) < 0.01 | bits > 8, x <- Set.toList known ]
+      -- with arithmetic: a quarter as they are, a quarter after one step
+      let inputs = [1000003, 2 ^ (200 :: Int) + 5, 2 ^ (256 :: Int) - 7, 2 ^ (256 :: Int) - 1]
+          step x = Set.fromList $ wrapped False 256 <$> concat [[x + y, x - y, x * y, x `div` y, x `mod` y] | y <- inputs]
+          one = Set.unions $ step <$> inputs
+          stepped = draws True Nothing False 256
+      near 0.5 $ share (\x -> x `Set.member` one || x `elem` inputs) stepped
+      assertBool "no step was taken" $ share (\x -> x `Set.member` one && x `notElem` inputs) stepped > 0.15
+      -- from a value of its own
+      near 0.5 $ share (== 77) $ draws False (Just 77) False 256
+      near 0.5 $ share (\x -> x == 77 || x `Set.member` step 77) $ draws True (Just 77) False 256
+      -- as in Go, what a division leaves is never negative
+      let few = emptyDict { arithmetic = True, dictValues = Set.fromList [-2] }
+          results = Set.fromList $ evalRand (replicateM 20000 $ medusaInt few (Just (-7)) True 256) (mkStdGen 4)
+      forM_ [1, 4, -9, -5, 14] $ \x -> assertBool ("missing: " <> show x) $ x `Set.member` results
+      -- nothing is divided by zero
+      let zero = emptyDict { arithmetic = True, dictValues = Set.fromList [0] }
+      assertBool "" $ all (>= 0) $ evalRand (replicateM 20000 $ medusaInt zero Nothing False 64) (mkStdGen 4)
+  , testCase "the other values, and changing those of a kept call" $ do
+      let own = AbiAddress 0xabc
+          dict = dictFor (rulesOf Medusish) emptyDict { constants = Map.singleton AbiAddressType (Set.singleton own) }
+          many action = evalRand (replicateM 100000 action) (mkStdGen 5)
+          share p xs = genericLength (filter p xs) / 100000 :: Double
+          between low high got = assertBool (show got) $ low < got && got < high
+      dict.dictValues @?= Set.fromList [0, 1, 2, maxBound]
+      between 0.94 0.96 $ share (== own) $ many (genAbiValueM dict AbiAddressType)
+      between 0.49 0.51 $ share (== AbiBool True) $ many (genAbiValueM dict AbiBoolType)
+      let tx = (call "f" 0) { delay = (3, 4) }
+          args = [AbiUInt 256 123456, own, AbiArrayDynamic (AbiIntType 64) (V.fromList [AbiInt 64 77777, AbiInt 64 88888]), AbiBytesDynamic "abcdefgh"]
+          changed = [ after | Tx { call = SolCall (_, after), delay = (3, 4) } <- many $ changeTx dict tx { call = SolCall ("f", args) } ]
+          share' i = share (\after -> after !! i /= args !! i) changed
+      length changed @?= 100000
+      -- one of eight comes out as it was: from its own value, without a step
+      between 0.08 0.095 $ share' 0
+      between 0.095 0.105 $ share' 1
+      -- two integers in one array
+      between 0.155 0.185 $ share' 2
+      between 0.05 0.105 $ share' 3
+      assertBool "another length" $ all (\after -> case after !! 2 of { AbiArrayDynamic _ v -> length v == 2; _ -> False }) changed
+      -- a wait and raw calldata stay as they are
+      forM_ [NoCall, SolCalldata "1234"] $ \other ->
+        Set.fromList (many $ changeTx dict tx { call = other }) @?= Set.singleton tx { call = other }
   , testCase "a medusish worker fuzzes with its corpus" $ do
       campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
       fuzzAs 0 campaign
