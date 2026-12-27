@@ -43,7 +43,6 @@ import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
-import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Coverage (coverageStats)
@@ -227,14 +226,8 @@ callseqDeciding origin publishState vm choices = do
       (_, found) <- readIORef foundRef
       finishSequence cluster origin [ (ix, before) | (ix, Just before) <- found ] ran
   when intoCorpus $ do
-    ncallseqs <- gets (.ncallseqs)
-    -- Even if this takes a bit of time, this is okay as finding new coverage
-    -- is expected to be infrequent in the long term
-    newSize <- liftIO $ atomicModifyIORef' env.corpusRef $ \corp ->
-      -- Corpus is a bit too lazy, force the evaluation to reduce the memory usage
-      let !corp' = force $ addToCorpus (ncallseqs + 1) results corp
-      in (corp', corpusSize corp')
-
+    keepSequence ran
+    newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
     pushWorkerEvent NewCoverage { points
@@ -308,11 +301,20 @@ callseqDeciding origin publishState vm choices = do
       getTupleVector (AbiTuple ts) = ts
       getTupleVector _ = error "Not a tuple!"
 
-  -- | Add transactions to the corpus, discarding reverted ones
-  addToCorpus :: Int -> [(Tx, VMResult Concrete)] -> Corpus -> Corpus
-  addToCorpus n res corpus =
-    if null rtxs then corpus else Set.insert (n, rtxs) corpus
-    where rtxs = fst <$> res
+-- | Add calls to the corpus of this worker's kind. Their weight there is the
+-- number of the sequence that this worker runs.
+keepSequence :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => [Tx] -> m ()
+keepSequence [] = pure ()
+keepSequence txs = do
+  env <- ask
+  core <- gets (.core)
+  ncallseqs <- gets (.ncallseqs)
+  -- Even if this takes a bit of time, this is okay as finding new coverage
+  -- is expected to be infrequent in the long term
+  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp ->
+    -- Corpus is a bit too lazy, force the evaluation to reduce the memory usage
+    let !corp' = force $ Set.insert (ncallseqs + 1, txs) corp
+    in (corp', ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.

@@ -55,7 +55,7 @@ import Echidna.Output.Corpus (loadTxs)
 
 import Echidna.Types.Config
   ( Env(..), EConfig(..), InitialCorpusReplayState, MCPConf(..)
-  , initialCorpusReplayComplete
+  , initialCorpusReplayComplete, totalCorpusSize
   )
 import Echidna.Types.World (World(..))
 import Echidna.Types.Campaign
@@ -95,7 +95,7 @@ getFunctionName tx = case tx.call of
 -- chain on individual fields without parsing free-form text.
 statusTool :: [IORef WorkerState] -> IORef StatusState -> ToolExecution
 statusTool workerRefs statusRef _ env _ = do
-  c <- readIORef env.corpusRef
+  corpusSize <- totalCorpusSize env
   st <- readIORef statusRef
   now <- getCurrentTime
 
@@ -123,7 +123,7 @@ statusTool workerRefs statusRef _ env _ = do
   let samples = map sampleStatsJson (Map.toList (collectSamples workers))
 
   pure $ BL8.unpack $ encode $ object
-    [ "corpus_size"                  .= Set.size c
+    [ "corpus_size"                  .= corpusSize
     , "iterations"                   .= iterations
     , "iteration_limit"              .= maxIterations
     , "coverage_points"              .= covPoints
@@ -995,11 +995,10 @@ streamableStatus :: Env -> [IORef WorkerState] -> StreamableMCPState -> IO Value
 streamableStatus env workerRefs st = do
   workers <- mapM readIORef workerRefs
   tests <- mapM readIORef env.testRefs
-  corpus <- readIORef env.corpusRef
+  corpusSize <- totalCorpusSize env
   (points, codehashes) <- coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
   now <- getCurrentTime
   let failedTests = length $ filter didFail tests
-      corpusSize = Set.size corpus
   pure $ streamableStatusSnapshot st.streamableStartedAt now workers failedTests (length tests) points codehashes corpusSize
 
 streamableStatusSnapshot :: UTCTime -> UTCTime -> [WorkerState] -> Int -> Int -> Int -> Int -> Int -> Value

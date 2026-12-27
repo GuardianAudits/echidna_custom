@@ -149,6 +149,8 @@ fuzz opts@Options{..} = do
         saveTxs env (dir </> "reproducers") (filter (not . null) $ (.reproducer) <$> tests)
 
       measureIO cfg.solConf.quiet "Saving corpus" $ do
+        -- That of the medusish workers also has the starts of its sequences.
+        -- The whole ones have their files since they were found.
         corpus <- readIORef env.corpusRef
         saveTxs env (dir </> "coverage") (snd <$> Set.toList corpus)
 

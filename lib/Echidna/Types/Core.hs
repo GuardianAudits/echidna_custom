@@ -6,7 +6,10 @@ module Echidna.Types.Core where
 
 import Control.Monad (foldM)
 import Data.Aeson (FromJSON(..), withText)
-import Data.List (intercalate)
+import Data.Char (toLower)
+import Data.List (intercalate, nub)
+import Data.List.Split (splitPlaces)
+import Data.Map qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 
@@ -26,8 +29,25 @@ coreOf kinds worker = kinds !! (worker `mod` length kinds)
 
 -- | The kinds that a campaign has, each once.
 kindsIn :: [CoreKind] -> [CoreKind]
-kindsIn cores = filter (`elem` cores') [minBound ..]
-  where cores' = if null cores then [Echidna] else cores
+kindsIn [] = [Echidna]
+kindsIn kinds = nub kinds
+
+nameOf :: CoreKind -> String
+nameOf = map toLower . show
+
+-- | What each worker of these kinds replays at the start. The workers of one
+-- kind have all sequences between them, so every kind makes its corpus from
+-- all of them.
+splitAmong :: [CoreKind] -> [a] -> [[a]]
+splitAmong kinds sequences = Map.elems $ Map.fromList $ concat
+  [ zip workers (evenly (length workers) ++ repeat [])
+  | kind <- nub kinds
+  , let workers = [ worker | (worker, k) <- zip [0 :: Int ..] kinds, k == kind ]
+  ]
+  where
+  evenly n =
+    let (size, larger) = length sequences `divMod` n
+    in splitPlaces (replicate larger (size + 1) <> replicate (n - larger) size) sequences
 
 -- | When a call is chosen: all of a sequence before the first one runs, or
 -- each right before it runs, so that it can use what the calls before it returned.

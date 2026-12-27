@@ -51,8 +51,9 @@ import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(Generated))
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
-import Echidna.Types.Config (Env(..), EConfig(..), markInitialCorpusReplayWorkerComplete)
+import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (coreOf)
+import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
@@ -347,6 +348,13 @@ randseq deployedContracts = do
     Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
     Nothing -> map pure <$> genStandardSeq deployedContracts
 
+-- | The corpus of this worker's kind
+ownCorpus :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Corpus
+ownCorpus = do
+  env <- ask
+  core <- gets (.core)
+  liftIO $ readIORef (corpusFor env core)
+
 -- | Generate a sequence of transactions based on a prioritized prototype
 genPrioritizedSeq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
@@ -373,7 +381,7 @@ genPrioritizedSeq deployedContracts seqPrototype = do
                return ((tx : rndTxs) ++ rest)
 
        expandedTxs <- expandPrototype seqPrototype
-       corpusSet <- liftIO $ readIORef env.corpusRef
+       corpusSet <- ownCorpus
        wid <- gets (.workerId)
 
        -- Select a prefix from the existing corpus
@@ -423,7 +431,7 @@ genStandardSeq deployedContracts = do
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
        let mut = getCorpusMutation cmut
-       corpus <- liftIO $ readIORef env.corpusRef
+       corpus <- ownCorpus
        if null corpus
          then pure randTxs -- Use the generated random transactions
          else mut seqLen corpus randTxs -- Apply the mutator

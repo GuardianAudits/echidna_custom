@@ -1,26 +1,34 @@
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
 module Tests.Cores (coreTests) where
 
+import Control.Concurrent.STM (newBroadcastTChanIO)
 import Control.Monad (when)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
-import Data.IORef (readIORef)
+import Data.IORef (newIORef, readIORef)
 import Data.List (isInfixOf)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Primitive.PrimVar (readPrimVar)
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Yaml qualified as Y
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
-import EVM.Types (W256, keccak')
+import EVM.Types (VM, VMType(Concrete), W256, keccak')
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
+import Echidna (prepareContract)
+import Echidna.ABI (GenDict)
+import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
-import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..))
+import Echidna.Solidity (compileContracts)
+import Echidna.Types.Agent (runAgent)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), Rules(..), coreOf, rulesOf, switches, switchesOff)
+import Echidna.Types.Core (CoreKind(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..))
@@ -51,6 +59,29 @@ coreTests = testGroup "Kinds of workers"
       when Evm2.available $ do
         refused "cores: [echidna, medusish]\nengine: evm2" >>= (@?= "nothing")
         refused "cores: [medusish]\nengine: evm2\ncluster:\n  isolated: true" >>= (@?= "medusish workers do not work in a cluster yet")
+  , testCase "every kind replays all sequences" $ do
+      splitAmong (replicate 3 Echidna) ['a' .. 'g'] @?= ["abc", "de", "fg"]
+      splitAmong [Echidna, Medusish, Echidna, Medusish] ['a' .. 'e'] @?= ["abc", "abc", "de", "de"]
+      splitAmong [Echidna, Medusish, Medusish] ['a'] @?= ["a", "a", ""]
+      splitAmong [] ['a'] @?= []
+  , testCase "each kind has a corpus of its own" $ do
+      -- by the rules of an echidna worker, so that only the corpus differs
+      campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf ->
+        conf { cores = [Echidna, Medusish], medusishRules = rulesOf Echidna, workers = Just 2, testLimit = 2000 }
+      let sizes = (,) <$> (length <$> readIORef env.corpusRef) <*> (length <$> readIORef env.medusishCorpusRef)
+      fuzzAs 1 campaign
+      (none, some) <- sizes
+      none @?= 0
+      assertBool "the medusish worker kept nothing" $ some > 0
+      fuzzAs 0 campaign
+      (_, after) <- sizes
+      after @?= some
+      -- on its own the echidna worker finds what it needs
+      other@(env', _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 2000 }
+      fuzzAs 0 other
+      kept <- length <$> readIORef env'.corpusRef
+      assertBool "the echidna worker kept nothing" $ kept > 0
+      length <$> readIORef env'.medusishCorpusRef >>= (@?= 0)
   ]
   where
   parse yaml = (\(EConfigWithUsage conf _ _) -> conf) <$> Y.decodeEither' (BS8.pack yaml)
@@ -58,6 +89,27 @@ coreTests = testGroup "Kinds of workers"
   wrong yaml message = case parse yaml of
     Left e -> assertBool (show e) $ message `isInfixOf` show e
     Right _ -> assertFailure $ "accepted: " <> yaml
+
+type Campaign = (Env, VM Concrete, GenDict)
+
+-- | A contract of Cores.sol, deployed.
+prepare :: Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
+prepare contract engine change = do
+  let file = "cores/Cores.sol" :| []
+      conf = overrideQuiet defaultConfig
+        { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
+        , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }
+        }
+  buildOutput <- compileContracts conf.solConf file
+  (vm, env, dict) <- prepareContract conf file buildOutput (Just contract) 7
+  pure (env, vm, dict)
+
+-- | Fuzz with one worker, to the limit of the campaign.
+fuzzAs :: Int -> Campaign -> IO ()
+fuzzAs number (env, vm, dict) = do
+  bus <- newBroadcastTChanIO
+  stateRef <- newIORef initialWorkerState
+  runAgent (FuzzerAgent number number vm dict [] env.cfg.campaignConf.testLimit stateRef True) bus env
 
 -- | A hash of everything that some 300 sequences leave behind: the corpus, the
 -- failed tests with their calls, and how much was covered. The numbers in the

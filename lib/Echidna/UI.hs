@@ -12,7 +12,6 @@ import Control.Monad.Catch
 import Control.Monad.Reader
 import Control.Monad.State.Strict hiding (state)
 import Data.ByteString.Lazy qualified as BS
-import Data.List.Split (splitPlaces)
 import Data.Map (Map)
 import Data.Maybe (mapMaybe)
 import Data.Sequence ((|>))
@@ -46,7 +45,7 @@ import Echidna.Onchain (showError)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Corpus qualified as Corpus
+import Echidna.Types.Core (coreOf, splitAmong)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail, isOptimizationTest, needsShrinking)
 import Echidna.Types.Tx (Tx)
@@ -98,13 +97,8 @@ ui vm dict initialCorpus cliSelectedContract = do
       | otherwise = ceiling
           (fromIntegral conf.campaignConf.testLimit / fromIntegral nFuzzWorkers :: Double)
 
-    (corpusChunkSize, largerCorpusChunks)
-      | nFuzzWorkers == 0 = (0, 0)
-      | otherwise = length initialCorpus `divMod` nFuzzWorkers
-    corpusChunkSizes =
-      replicate largerCorpusChunks (corpusChunkSize + 1) <>
-      replicate (nFuzzWorkers - largerCorpusChunks) corpusChunkSize
-    corpusChunks = splitPlaces corpusChunkSizes initialCorpus ++ repeat []
+    kinds = coreOf conf.campaignConf.cores <$> [0 .. nFuzzWorkers - 1]
+    corpusChunks = splitAmong kinds initialCorpus ++ repeat []
     initialCorpusReplayWorkers =
       length $ filter (not . null) (take nFuzzWorkers corpusChunks)
 
@@ -449,7 +443,7 @@ statusLine
 statusLine env states lastUpdateRef = do
   tests <- traverse readIORef env.testRefs
   (points, _) <- coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
-  corpus <- readIORef env.corpusRef
+  corpusSizes <- ppCorpusSizes env
   now <- getTimestamp
   let totalCalls = sum ((.ncalls) <$> states)
   let totalGas = sum ((.totalGas) <$> states)
@@ -488,7 +482,7 @@ statusLine env states lastUpdateRef = do
     <> ", fuzzing: " <> show totalCalls <> "/" <> show env.cfg.campaignConf.testLimit
     <> ", values: " <> show ((.value) <$> filter isOptimizationTest tests)
     <> ", cov: " <> show points
-    <> ", corpus: " <> show (Corpus.corpusSize corpus)
+    <> ", corpus: " <> corpusSizes
     <> shrinkingPart
     <> ", gas/s: " <> show gasPerSecond
     <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)

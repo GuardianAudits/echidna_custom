@@ -25,7 +25,8 @@ import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Cache
 import Echidna.Types.Campaign (CampaignConf)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
-import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
 import Echidna.Types.InterWorker (Bus)
 import Echidna.Types.Solidity (SolConf)
@@ -200,6 +201,8 @@ data Env = Env
   , hitCountBudget :: Int
   , hitCountUsed :: PrimVar RealWorld Int
   , corpusRef :: IORef Corpus
+    -- ^ of the 'Echidna' workers and of everything that is not a fuzz worker
+  , medusishCorpusRef :: IORef Corpus
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
 
   -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated
@@ -225,3 +228,13 @@ data Env = Env
   -- | Set in a cluster, and for a run whose breaks are compared with one.
   , breakCollector :: Maybe BreakCollector
   }
+
+-- | The corpus that all workers of a kind share.
+corpusFor :: Env -> CoreKind -> IORef Corpus
+corpusFor env = \case
+  Echidna -> env.corpusRef
+  Medusish -> env.medusishCorpusRef
+
+-- | How many sequences the corpora of all kinds have together.
+totalCorpusSize :: Env -> IO Int
+totalCorpusSize env = sum <$> traverse (fmap corpusSize . readIORef . corpusFor env) [minBound ..]

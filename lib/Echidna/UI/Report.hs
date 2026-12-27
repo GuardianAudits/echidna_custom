@@ -3,7 +3,7 @@ module Echidna.UI.Report where
 import Control.Monad (forM)
 import Control.Monad.Reader (MonadReader, MonadIO (liftIO), asks, ask)
 import Data.IORef (readIORef, atomicModifyIORef')
-import Data.List (nub)
+import Data.List (intercalate, nub)
 import Data.Map qualified as Map
 import Data.Maybe (catMaybes, fromJust, fromMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
@@ -23,6 +23,7 @@ import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
 import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
+import Echidna.Types.Core (kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..))
@@ -158,8 +159,15 @@ ppCoverage = do
 -- | Pretty-print the corpus a 'Campaign' has obtained.
 ppCorpus :: (MonadIO m, MonadReader Env m) => m String
 ppCorpus = do
-  corpus <- liftIO . readIORef =<< asks (.corpusRef)
-  pure $ "Corpus size: " <> show (corpusSize corpus)
+  sizes <- liftIO . ppCorpusSizes =<< ask
+  pure $ "Corpus size: " <> sizes
+
+-- | How many sequences the corpus has, with several kinds of workers that of each.
+ppCorpusSizes :: Env -> IO String
+ppCorpusSizes env = case kindsIn env.cfg.campaignConf.cores of
+  [kind] -> show <$> size kind
+  kinds -> intercalate " + " <$> traverse (\kind -> (<> " " <> nameOf kind) . show <$> size kind) kinds
+  where size = fmap corpusSize . readIORef . corpusFor env
 
 -- | Pretty-print the status of a solved test.
 ppFail :: (MonadReader Env m, MonadIO m) => Maybe (Int, Int) -> TxResult -> VM Concrete -> [Tx] -> m String
