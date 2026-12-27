@@ -12,7 +12,7 @@ import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, runSta
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
 import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
-import Data.List (genericLength, isInfixOf)
+import Data.List (genericLength, isInfixOf, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map qualified as Map
 import Data.Maybe (isNothing)
@@ -53,6 +53,7 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (WorkerType(..))
+import Echidna.UI.Report (ppCampaign)
 
 coreTests :: TestTree
 coreTests = testGroup "Kinds of workers"
@@ -276,6 +277,18 @@ coreTests = testGroup "Kinds of workers"
       let other = replicate 3 (call "second" 1)
       new 1 other >>= (@?= [True, False, False])
       new 0 other >>= (@?= [True, False, False])
+  , testCase "the end report has a line for each kind when there are several" $ do
+      let report cores = do
+            (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)
+              { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
+              , campaignConf = defaultConfig.campaignConf { cores, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
+              } FuzzWorker
+            lines <$> runReaderT (ppCampaign [state]) env
+      plain <- report []
+      report [Echidna] >>= (@?= plain)
+      several <- report [Echidna, Medusish]
+      map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
+        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
   , testCase "a medusish worker fuzzes with its corpus" $ do
       campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
       fuzzAs 0 campaign

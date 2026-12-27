@@ -23,10 +23,10 @@ import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
 import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (kindsIn, nameOf)
+import Echidna.Types.Core (coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..))
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult)
 import Echidna.Types.Worker
 import Echidna.Utility (applyAnsiColor, timePrefix)
@@ -71,15 +71,36 @@ ppCampaign workerStates = do
   let seedPrinted = "Seed: " <> ppSeed workerStates
   corpusPrinted <- ppCorpus
   let callsPrinted = ppTotalCalls workerStates
+  kindsPrinted <- ppKinds workerStates tests
   logicalCoveragePrinted <- ppLogicalCoverage workerStates
-  pure $ unlines
+  pure $ unlines $
     [ testsPrinted
     , coveragePrinted
     , corpusPrinted
     , seedPrinted
     , callsPrinted
-    , logicalCoveragePrinted
-    ]
+    ] ++ kindsPrinted ++
+    [ logicalCoveragePrinted ]
+
+-- | A line for each kind of fuzz worker, when there are several.
+ppKinds :: (MonadIO m, MonadReader Env m) => [WorkerState] -> [EchidnaTest] -> m [String]
+ppKinds workerStates tests = do
+  env <- ask
+  let conf = env.cfg.campaignConf
+      isFuzzer worker = worker < getNFuzzWorkers conf
+      kindOf = coreOf conf.cores
+      kinds = kindsIn conf.cores
+  forM (if length kinds > 1 then kinds else []) $ \kind -> do
+    entries <- liftIO $ corpusSize <$> readIORef (corpusFor env kind)
+    let states = [ state | state <- workerStates, isFuzzer state.workerId, kindOf state.workerId == kind ]
+        failedFirst = [ () | Just worker <- (.workerId) <$> filter didFail tests, isFuzzer worker, kindOf worker == kind ]
+    pure $ nameOf kind <> ": " <> intercalate ", "
+      [ "workers " <> show (length states)
+      , "calls " <> show (sum $ (.ncalls) <$> states)
+      , "sequences " <> show (sum $ (.ncallseqs) <$> states)
+      , "corpus entries " <> show entries
+      , "tests failed first " <> show (length failedFirst)
+      ]
 
 ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
 ppLogicalCoverage workerStates = do
