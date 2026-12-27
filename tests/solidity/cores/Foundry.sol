@@ -199,3 +199,41 @@ contract TakesEnums {
     function orders(Order[] calldata list) external {}
     function other(uint8 plain) external {}
 }
+
+// Time that only passes in calls that revert.
+contract Clock {
+    address constant vm = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    uint256 immutable start = block.timestamp;
+    uint256 immutable first = block.number;
+
+    function set(string memory cheat, uint256 to) internal {
+        (bool done, ) = vm.call(abi.encodeWithSignature(cheat, to));
+        assert(done);
+    }
+    function jump() external {
+        set("warp(uint256)", block.timestamp + 1000 days);
+        revert();
+    }
+    function climb() external {
+        set("roll(uint256)", block.number + 1e9);
+        revert();
+    }
+    function back() external {
+        set("warp(uint256)", block.timestamp - 1);
+        revert();
+    }
+    // evm2 leaves this one to hevm
+    function jumpInHevm() external {
+        set("warp(uint256)", block.timestamp + 1e12);
+        vm.call(abi.encodeWithSignature("noSuchCheatcode()"));
+        revert();
+    }
+    function rejected() external {
+        set("warp(uint256)", block.timestamp + 1e15);
+        vm.call(abi.encodeWithSignature("assume(bool)", false));
+    }
+    function late() external view { assert(block.timestamp < start + 900 days); }
+    function high() external view { assert(block.number < first + 1e9); }
+    function later() external view { assert(block.timestamp < start + 1e12); }
+    function never() external view { assert(block.timestamp < start + 1e15); }
+}

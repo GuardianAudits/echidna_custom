@@ -242,6 +242,16 @@ foundryWorkerTests = testGroup "Foundry workers"
       (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = False }
       (.savedStates) <$> state.coreNumbers @?= Just 0
       failures env >>= (@?= [])
+  , withCores "the time of a reverted call stays for the next one, if wanted" $
+      forM_ [(True, ["high", "late", "later"]), (False, [])] $ \(foundryKeepsTimeOfReverts, wanted) -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "Clock" FastEvm $ \conf ->
+          (alone Foundry conf) { foundryKeepsTimeOfReverts, shrinkLimit = 500, testLimit = 20000 }
+        void $ agent env vm dict { defSeed = 1 } [] 20000
+        failures env >>= (@?= wanted) . sort
+        -- it is in the waits of the sequence, so hevm has confirmed these
+        tests <- traverse readIORef env.testRefs
+        let long call = fst call.delay > env.cfg.txConf.maxTimeDelay || snd call.delay > env.cfg.txConf.maxBlockDelay
+        [ any long test.reproducer | test <- tests, didFail test ] @?= [ True | _ <- wanted ]
   , withCores "a call that hevm cannot run ends no worker" $
       forM_ [(FastEvm, [Foundry]), (FastEvm, []), (Hevm, [])] $ \(engine, cores) -> do
         (env, vm, dict) <- prepare "cores/Foundry.sol" "Impossible" engine $ \conf -> (alone Foundry conf) { cores, shrinkLimit = 0 }

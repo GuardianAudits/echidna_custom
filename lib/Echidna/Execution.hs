@@ -148,6 +148,8 @@ callseqDeciding origin publishState vm = callseqWith Nothing origin publishState
 data CoreRun = CoreRun
   { from      :: Maybe SavedState
     -- ^ Where it begins, if not at the state after setUp
+  , atEnd     :: Maybe (VM Concrete -> IO ())
+    -- ^ Wants to see the VM at the end of each call, before a revert is undone
   , afterCall :: Tx -> (VMResult Concrete, VM Concrete) -> IO ()
   }
 
@@ -174,9 +176,10 @@ callseqWith coreRun origin publishState vm choices = do
   -- reason of a failed assertion
   logsRef <- liftIO $ newIORef []
   let
-    optC = case env.breakCollector of
-      Nothing -> execTxOptC
-      Just _ -> execTxOptCObserving $ \vmi -> let !callLogs = vmi.logs in writeIORef logsRef callLogs
+    keepLogs vmi = let !callLogs = vmi.logs in writeIORef logsRef callLogs
+    optC = case (keepLogs <$ env.breakCollector, coreRun >>= (.atEnd)) of
+      (Nothing, Nothing) -> execTxOptC
+      (a, b) -> execTxOptCObserving $ \vmi -> forM_ a ($ vmi) >> forM_ b ($ vmi)
     execFunc = case origin of
       -- keep the state before the last call, to check what that call reaches
       FromHub beforeLast -> \vmi tx -> liftIO (writeIORef beforeLast (Just vmi)) >> optC vmi tx

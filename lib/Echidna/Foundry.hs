@@ -14,6 +14,7 @@ module Echidna.Foundry
   , Start(..)
   , SavedState(..)
   , afterCall
+  , atEnd
   , endRun
   , importSequence
   , shareOf
@@ -40,12 +41,13 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (find, fold, toList)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Functor ((<&>))
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (partition, sort)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -71,6 +73,7 @@ import Echidna.Minimize.Replay (compactVM)
 import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), describeCode)
 import Echidna.Solidity (isFoundryTest)
 import Echidna.SourceMapping (lookupUsingCodehash)
+import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
@@ -108,6 +111,8 @@ data FoundryCore = FoundryCore
   , sofar     :: IORef ([Tx], (W256, W256))
     -- ^ The calls that led to where the run is now, as in 'SavedState', and
     -- how long it waited since the last of them
+  , clock     :: Maybe Clock
+    -- ^ With 'foundryKeepsTimeOfReverts'
   , report    :: String -> IO ()
   }
 
@@ -118,6 +123,21 @@ data SavedState = SavedState
   , calls :: [Tx]
     -- ^ The calls that lead there from the state after setUp, the last one first,
     -- without those that reverted. States of the same run share them.
+  }
+
+-- | In Foundry the time and block that a call sets outlive its revert. Here nothing
+-- does, so they become part of the wait before the next call. So they are in the
+-- sequence itself, and every replay of it, in hevm too, comes to the same.
+data Clock = Clock
+  { ended     :: IORef (Maybe (W256, W256))
+    -- ^ Time and block at the end of the last call, before its revert was undone.
+    -- Nothing when hevm could not run it
+  , passed    :: IORef (W256, W256)
+    -- ^ How far a reverted call was ahead: the next call waits so much longer
+  , replaying :: IORef Bool
+    -- ^ The waits of a start file have it already
+  , wentBack  :: IORef Int
+    -- ^ How many reverted calls ended earlier than they began. A wait cannot do that
   }
 
 -- | The functions that may be called, by the address and the selector.
@@ -148,6 +168,9 @@ newCore env number vm seed = do
   works <- newIORef True
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
+  clock <- if env.cfg.campaignConf.foundryKeepsTimeOfReverts
+    then Just <$> (Clock <$> newIORef Nothing <*> newIORef (0, 0) <*> newIORef False <*> newIORef 0)
+    else pure Nothing
   whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst) targets.callable
   tests <- traverse readIORef env.testRefs
   let invariants = [ name | EchidnaTest { testType = AssertionTest _ signature@(name, _) _ } <- tests, signature `Set.member` env.world.invariants ]
@@ -159,7 +182,7 @@ newCore env number vm seed = do
     unless (null targets.leftOut) $ report $ "Foundry workers do not call, as in forge: " <> names targets.leftOut
     report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
   pure FoundryCore
-    { core, worker, works, saved, begunAt, sofar
+    { core, worker, works, saved, begunAt, sofar, clock
     , functions = functionsOf targets.callable
     , targets = functionsOf [contract | (contract, _) <- targets.chosen]
     , place
@@ -332,6 +355,9 @@ beginRun foundry = do
     let from = (states IntMap.!) <$> number
     forM_ number $ \n -> modifyIORef' foundry.begunAt $ IntMap.insertWith (+) n 1
     writeIORef foundry.sofar (foldMap (.calls) from, (0, 0))
+    forM_ foundry.clock $ \clock -> do
+      writeIORef clock.passed (0, 0)
+      writeIORef clock.replaying (isJust file)
     pure Start { from, file }
 
 -- | The next call of the run. It has to run right after this, in the machine of
@@ -342,13 +368,44 @@ nextCall foundry = do
   next <- fromCore foundry (c_coreNext foundry.core) $ \case
     0 -> Just <$> getChosen foundry
     _ -> pure Nothing
-  forM (join next) $ \(tx, calldata) -> tx <$ writeIORef foundry.worker.asked (Just (foundry.core, calldata))
+  forM (join next) $ \(tx, calldata) -> do
+    writeIORef foundry.worker.asked (Just (foundry.core, calldata))
+    (time, blocks) <- maybe (pure (0, 0)) (\clock -> atomicModifyIORef' clock.passed ((0, 0),)) foundry.clock
+    pure tx { delay = (fst tx.delay + time, snd tx.delay + blocks) }
+
+-- | What has to see the state at the end of a call.
+atEnd :: FoundryCore -> Maybe (VM Concrete -> IO ())
+atEnd foundry = foundry.clock <&> \clock vm -> writeIORef clock.ended (Just (timeOf vm))
+
+timeOf :: VM Concrete -> (W256, W256)
+timeOf vm = (forceWord vm.block.timestamp, forceWord vm.block.number)
+
+-- | After a reverted call the state has the time at which the call began. A call
+-- that @vm.assume@ rejected leaves nothing.
+keepTime :: FoundryCore -> (VMResult Concrete, VM Concrete) -> IO ()
+keepTime foundry (result, vm) = forM_ foundry.clock $ \clock -> do
+  replaying <- readIORef clock.replaying
+  ended <- readIORef clock.ended
+  writeIORef clock.ended Nothing
+  case (result, ended) of
+    (VMFailure why, Just (time, block)) | not replaying, not (rejected why) -> do
+      let (time0, block0) = timeOf vm
+          ahead now begin = if now > begin then now - begin else 0
+      writeIORef clock.passed (ahead time time0, ahead block block0)
+      when (time < time0 || block < block0) $ do
+        n <- atomicModifyIORef' clock.wentBack $ \n -> (n + 1, n + 1)
+        when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ foundry.report $
+          "a call set the clock back and reverted (" <> show n <> "), the next call does not begin so early"
+    _ -> pure ()
+  where
+  rejected = \case AssumeCheatFailed -> True; _ -> False
 
 -- | Keep the state after a call if the core wants to begin later runs there, and
 -- let go of those that it does not need any more. A reverted call leaves nothing
 -- but the time it waited, which goes to the next one.
 afterCall :: FoundryCore -> Tx -> (VMResult Concrete, VM Concrete) -> IO ()
 afterCall foundry tx (result, vm) = do
+  keepTime foundry (result, vm)
   (calls, (time, blocks)) <- readIORef foundry.sofar
   let delay = (time + fst tx.delay, blocks + snd tx.delay)
       calls' = tx { delay } : calls

@@ -204,6 +204,8 @@ data CampaignConf = CampaignConf
     -- ^ More folders whose numbers and strings 'Foundry' workers use, see 'projectCode'
   , foundrySavedStates :: Bool
     -- ^ Whether a 'Foundry' worker begins runs at states that earlier runs left
+  , foundryKeepsTimeOfReverts :: Bool
+    -- ^ Whether the time that a reverted call set stays for the next call of a 'Foundry' worker
   }
 
 -- | What the core of a foundry worker says about itself.

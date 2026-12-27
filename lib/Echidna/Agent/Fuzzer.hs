@@ -42,7 +42,7 @@ import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
 import Echidna.Execution (CoreRun(..), replayCorpus, replayCorpusWith, callseqDeciding, callseqWith, callseqWithStateFlush, updateTests)
-import Echidna.Foundry (FoundryCore, Start(..), afterCall, beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
+import Echidna.Foundry (FoundryCore, Start(..), afterCall, atEnd, beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Shrink (shrinkTest)
@@ -380,7 +380,7 @@ foundryRun callback vm origin core files = liftIO (beginRun core) >>= \case
   Nothing -> pure False
   Just start -> do
     modify' $ \worker -> worker { startFile = (files !?) =<< start.file }
-    void $ callseqWith (Just $ CoreRun start.from $ afterCall core) origin callback vm $ repeat $ liftIO $ nextCall core
+    void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core)) origin callback vm $ repeat $ liftIO $ nextCall core
     liftIO $ endRun core
     modify' $ \worker -> worker { startFile = Nothing }
     True <$ noteNumbers core

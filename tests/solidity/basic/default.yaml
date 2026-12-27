@@ -196,6 +196,13 @@ callTestFunctions: false
 foundryLiteralsFrom: []
 #whether foundry workers begin sequences at states that earlier ones left
 foundrySavedStates: true
+#whether the time and block that a call set with vm.warp or vm.roll stay when it
+#reverts, as in Foundry, for the next call of a foundry worker. They become part of its
+#waits, which can then exceed maxTimeDelay and maxBlockDelay by what the handler set. No
+#transaction on a real chain does that, though as much time can pass there. What else
+#outlives a reverted call in Foundry is not copied: pranks, mocked calls, the rest of
+#the block
+foundryKeepsTimeOfReverts: false
 # share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null
 cluster: null
 # cluster:

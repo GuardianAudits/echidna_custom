@@ -393,11 +393,13 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
                     & #burned .~ ready.burned + (ready.state.gas - gasLeft)
                     & #env .~ vm.env
                     & #env % #contracts .~ contracts
+                    & #block % #number .~ Lit number
+                    & #block % #timestamp .~ Lit timestamp
         after
           | reverted = revertedTo vm ready result
               & #logs .~ end.logs
               & #burned .~ end.burned
-          | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
+          | otherwise = end
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)

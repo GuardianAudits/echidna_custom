@@ -267,8 +267,7 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
 
 -- | An answer that a precompile must give: a failure when there is no output.
 data KnownAnswer = KnownAnswer
-  { name :: String
-  , address :: Addr
+  { address :: Addr
   , input :: ByteString
   , output :: Maybe ByteString
   , gas :: W256
@@ -276,8 +275,7 @@ data KnownAnswer = KnownAnswer
 
 instance FromJSON KnownAnswer where
   parseJSON = withObject "KnownAnswer" $ \o -> KnownAnswer
-    <$> o .: "name"
-    <*> (fromIntegral <$> (o .: "address" :: Parser Int))
+    <$> (fromIntegral <$> (o .: "address" :: Parser Int))
     <*> (hex <$> o .: "input")
     <*> (fmap hex <$> o .: "output")
     <*> (fromIntegral <$> (o .: "gas" :: Parser Int))
