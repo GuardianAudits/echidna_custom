@@ -9,10 +9,13 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Added
 
-* A sequence whose failure hevm does not confirm is no longer thrown away. It is kept in the folder `unconfirmed` of the corpus folder, with a note that names the test, what each engine says and the first call that ends differently. So is every sequence that `engineCheck` finds `DIFFERENT`, and a break that fails for another reason in hevm. The folder is never loaded, and nothing in it is reported as a failure. See "Failures that hevm does not confirm" in [docs/cluster.md](docs/cluster.md)
+* A sequence whose failure hevm does not confirm is no longer thrown away. It is kept in the folder `unconfirmed` of the corpus folder, with a note that names the test, what each engine says and the first call that ends differently. So is every sequence that `engineCheck` finds `DIFFERENT`, and a break that fails for another reason in hevm. The folder is never loaded. See "Failures that only one engine sees" in [docs/cluster.md](docs/cluster.md)
 
 ### Fixed
 
+* A failure that only hevm sees is reported with evm2 too, when the engines are seen to differ in that sequence. Before, it was only a line about the difference
+* An error of hevm while it confirms a failure no longer ends the worker: the failure counts as not confirmed, the sequence is kept, and the worker goes on
+* No part of an RPC address is shown in warnings and errors. Before, the warning about a retry had the host, and the user and key in front of it
 * A property or optimization test that fails in evm2 before any call is confirmed in hevm too. Before, it was reported although hevm did not see it, or with the value of evm2
 * With evm2, an inner call that stops in the middle of a block of code, for example because it runs out of gas, is marked and counted up to the instruction that fails, as with hevm. Before, the whole block was left out: lines that are only reached that way were missing from the coverage, `coverageHitCounts` was too low there, and a block that had run to its end earlier in the same call was lost with it. On a suite where a mock burns the gas of its caller, 11 of 100 calls had such a call inside
 * Most of these stops are seen where they happen. For the others the call runs a second time, and the totals at the end of the log count them: `calls run twice`

@@ -1,5 +1,8 @@
 module Echidna.Onchain
-  ( redactRpcPaths
+  ( hideRpc
+  , showError
+  , rpcEndpointLabel
+  , shortRpcId
   , etherscanApiKey
   , fetchChainIdFrom
   , fetchWithFallbacks
@@ -20,11 +23,11 @@ import Control.Monad (when, forM_)
 import Data.Bits (xor)
 import Data.ByteString qualified as BS
 import Data.ByteString.UTF8 qualified as UTF8
-import Data.Char (ord)
-import Data.List (elemIndex)
+import Data.Char (ord, toLower)
+import Data.List (elemIndex, foldl', sortOn)
 import Data.IORef (atomicModifyIORef', readIORef)
 import Data.Map qualified as Map
-import Data.Maybe (isJust, fromJust, fromMaybe)
+import Data.Maybe (isJust, fromJust, fromMaybe, maybeToList)
 import Data.Sequence (Seq)
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -44,7 +47,7 @@ import System.IO (hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.X509 (getSystemCertificateStore)
 import Text.Read (readMaybe)
-import UnliftIO.Exception (catchAny)
+import UnliftIO.Exception (SomeException, catchAny)
 
 import EVM (bytecode)
 import EVM.Effects (defaultConfig)
@@ -148,7 +151,7 @@ fetchWithFallbacks urls action = go 1_000_000
       case result of
         EVM.Fetch.FetchError reason -> do
           cooldown <- coolRpcUrl rpcUrl reason
-          let e = redactRpcPaths urls reason
+          let e = hideRpc urls reason
           hPutStrLn stderr $
             "WARNING: RPC fetch failed via " <> Text.unpack (rpcEndpointLabel urls rpcUrl) <>
             "; cooling for " <> show (round cooldown :: Integer) <> "s and trying fallback: " <>
@@ -195,29 +198,36 @@ rpcFailureCooldown reason
   where
     lower = Text.toLower reason
 
-redactRpcUrl :: Text -> Text
-redactRpcUrl rpcUrl =
-  case Text.breakOn "://" rpcUrl of
-    (_, "") -> rpcUrl
-    (scheme, rest) ->
-      let afterScheme = Text.drop 3 rest
-          (host, path') = Text.breakOn "/" afterScheme
-       in scheme <> "://" <> host <> if Text.null path' then "" else "/<redacted>"
+-- | An error in words, without the RPC addresses of this campaign.
+showError :: Env -> SomeException -> String
+showError env = Text.unpack . hideRpc (maybeToList env.cfg.rpcUrl <> env.cfg.fallbackRpcUrls) . Text.pack . show
 
--- | Take the paths of these URLs out of an error message: they are often API
--- keys, and HTTP exceptions show the whole request.
-redactRpcPaths :: [Text] -> Text -> Text
-redactRpcPaths urls message = foldr hide message (concatMap secrets urls)
+-- | Take these RPC addresses out of a text, also when it only has a piece of
+-- one: errors show the host, the path and the query apart, some repeat the key
+-- alone, and all of that is private.
+hideRpc :: [Text] -> Text -> Text
+hideRpc urls message = foldl' hide message $ sortOn (negate . Text.length) (concatMap pieces urls)
   where
-    hide secret = Text.replace secret "/<redacted>"
-    secrets url =
-      let path = Text.dropWhile (/= '/') . Text.drop 3 . snd $ Text.breakOn "://" url
+    hide text piece = case Text.breakOn (lower piece) (lower text) of
+      (_, "") -> text
+      (before, _) -> let (start, rest) = Text.splitAt (Text.length before) text
+                     in start <> "<rpc>" <> hide (Text.drop (Text.length piece) rest) piece
+    lower = Text.map toLower
+    pieces url =
+      let address = snd $ Text.breakOnEnd "://" url
+          (server, path) = Text.break (`elem` ("/?" :: String)) address
+          (user, hostAndPort) = Text.breakOnEnd "@" server
+          host | "[" `Text.isPrefixOf` hostAndPort = Text.takeWhile (/= ']') (Text.drop 1 hostAndPort)
+               | otherwise = Text.takeWhile (/= ':') hostAndPort
           (withoutQuery, query) = Text.breakOn "?" path
-      in filter ((> 1) . Text.length) [query, withoutQuery, path]
+          -- a short one, such as v2, is no key and could be a part of any word
+          keys = filter ((>= 8) . Text.length) (Text.split (`elem` ("/?&=" :: String)) path)
+            <> filter ((>= 4) . Text.length) (Text.split (`elem` (":@" :: String)) user)
+      in filter ((> 1) . Text.length) $ [url, address, server, path, withoutQuery, query, hostAndPort, host] <> keys
 
 rpcEndpointLabel :: [Text] -> Text -> Text
 rpcEndpointLabel urls rpcUrl =
-  "upstream #" <> indexLabel <> " id=rpc-" <> shortRpcId rpcUrl <> " " <> redactRpcUrl rpcUrl
+  "upstream #" <> indexLabel <> " id=rpc-" <> shortRpcId rpcUrl
   where
     indexLabel = maybe "?" (Text.pack . show . (+ 1)) (elemIndex rpcUrl urls)
 

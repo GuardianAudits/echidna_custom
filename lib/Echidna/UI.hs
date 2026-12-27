@@ -42,6 +42,7 @@ import Echidna.Types.Agent (runAgent)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Agent.Symbolic (SymbolicAgent(..))
 import Echidna.MCP (runStreamableMCPServer)
+import Echidna.Onchain (showError)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
@@ -280,7 +281,7 @@ ui vm dict initialCorpus cliSelectedContract = do
             Nothing -> Just TimeLimitReached
         )
         [ Handler $ \(e :: AsyncException) -> pure $ Just (Killed (show e))
-        , Handler $ \(e :: SomeException)  -> pure $ Just (Crashed (show e))
+        , Handler $ \(e :: SomeException)  -> pure $ Just (Crashed (showError env e))
         ]
 
       case maybeStopReason of

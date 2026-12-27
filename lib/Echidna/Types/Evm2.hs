@@ -24,6 +24,8 @@ data Evm2 = Evm2
   , reports :: Reports
   , notes   :: IORef (Map String Int)
     -- ^ What was worth a line on stderr, and how often
+  , disputed :: IORef (Set String)
+    -- ^ What hevm did not confirm in the running sequence; each has its own
   , printed :: IORef (Set Int)
     -- ^ Without a corpus folder: the sequences that the log has, by their hash
   }

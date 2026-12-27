@@ -3,15 +3,14 @@ module Tests.Engines (engineTests) where
 
 import Control.Concurrent.STM (readTVarIO)
 import Control.Monad (forM, forM_, unless)
-import Control.Monad.Catch (SomeException, try)
 import Data.Aeson (eitherDecodeFileStrict)
-import Data.Either (isLeft)
 import Data.Foldable (toList)
 import Data.IORef (readIORef)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
+import Data.List qualified as List
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, listToMaybe)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Text (Text)
 import Data.Vector.Unboxed qualified as VU
@@ -100,7 +99,7 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           (fst <$> kept) @?= replicate 2 [call "real" 1, call0 "evm2Only"]
           let note = concat [ text | (_, text) <- kept, "failure of (\"evm2Only\",[])" `isInfixOf` text ]
           has note [ "evm2: value False, reason: only evm2 sees this", "hevm: value True"
-                   , "differently: call 2, evm2Only", "events: 1 / 0", "after the last call, when the test failed", "engine: evm2", "rpcBlock: none"]
+                   , "differently: call 2, evm2Only", "events: 1 / 0", "engine: evm2", "rpcBlock: none"]
           assertBool "the test failed" =<< passed "evm2Only" (env, error "not used")
           assertBool "the real failure is missing" =<< solved "real" (env, error "not used")
           -- not loaded at the next start, only from the folder coverage
@@ -117,14 +116,13 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       , unconfirmed "only the answer of a property test" "property" id [[call "real" 6]] $ \_ folder -> do
           [(txs, note)] <- keptIn folder
           txs @?= [call "real" 6]
-          has note ["failure of \"echidna_asks\"", "no call ends differently", "only the check of the test differs"]
+          has note ["failure of \"echidna_asks\"", "no call ends differently"]
       , unconfirmedOn "FromStart" "property test before any call" "property" id [[call "real" 1], [call "real" 2]] $ \env folder -> do
           -- it fails again after the calls, which are files of their own
           notes <- notesWithoutCalls folder
           length notes @?= 1
           has (concat notes) ["failure of \"echidna_start\"", "0 calls", "evm2: value False", "hevm: value True", "There is no file with calls"]
-          tests <- mapM readIORef env.testRefs
-          [ (show t.testType, t.reproducer) | t <- tests, didFail t ] @?= [(show ("echidna_never" :: String), [])]
+          failed env >>= (@?= [("\"echidna_never\"", Nothing)])
       , unconfirmedOn "BestFromStart" "optimization test before any call" "optimization" id [[call "real" 1]] $ \env folder -> do
           notes <- notesWithoutCalls folder
           length notes @?= 1
@@ -132,10 +130,45 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           best <- mapM readIORef env.testRefs
           Map.fromList [ (show t.testType, t.value) | t <- best, isOptimizationTest t ]
             @?= Map.fromList [(show ("echidna_opt_start" :: String), IntValue 5), (show ("echidna_opt_same" :: String), IntValue 7)]
-      , unconfirmed "check of whole sequences" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly", call "real" 2], [call "real" 1]] $ \_ folder -> do
+      , unconfirmed "check of whole sequences" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "keep", call "real" 2], [call "real" 1]] $ \_ folder -> do
+          [(txs, note)] <- keptIn folder
+          txs @?= [call "real" 1, call0 "keep", call "real" 2]
+          has note ["a sequence of evm2 ends differently in hevm", "3 calls", "differently: call 2, keep"]
+      , unconfirmed "a failure that only hevm sees" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly", call "real" 2], [call "real" 1]] $ \env folder -> do
           [(txs, note)] <- keptIn folder
           txs @?= [call "real" 1, call0 "hevmOnly", call "real" 2]
-          has note ["a sequence of evm2 ends differently in hevm", "3 calls", "differently: call 2, hevmOnly", "events: 0 / 1"]
+          take 1 (lines note) @?= ["hevm fails, evm2 does not: (\"hevmOnly\",[]), \"AssertionFailed(..)\""]
+          has note ["3 calls", "differently: call 2, hevmOnly", "events: 0 / 1"]
+          failed env >>= (@?= [("(\"hevmOnly\",[])", Just (call0 "hevmOnly")), ("\"AssertionFailed(..)\"", Just (call0 "hevmOnly"))])
+      , unconfirmedOn "Stops" "a property that only hevm sees fail" "property" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "keep", call "real" 4]] $ \env folder -> do
+          kept <- keptIn folder
+          assertBool "no note about it" $ any (("hevm fails, evm2 does not: \"echidna_zero\"" `isInfixOf`) . snd) kept
+          failed env >>= (@?= [("\"echidna_zero\"", Just (call "real" 4))])
+      , unconfirmed "a break that only hevm sees" "shard" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly"]] $ \env folder -> do
+          kept <- keptIn folder
+          assertBool "no note about it" $ any (("hevm fails, evm2 does not: " `isPrefixOf`) . snd) kept
+          reported <- traverse (readTVarIO . (.known)) env.breakCollector
+          (map (.report.handler) . Map.elems <$> reported) @?= Just ["hevmOnly()"]
+      , unconfirmed "a failure of hevm beside one of evm2" "assertion" id [[call0 "evm2Only", call0 "hevmOnly"]] $ \env folder -> do
+          kept <- keptIn folder
+          length [ () | (_, note) <- kept, "hevm fails, evm2 does not: " `isPrefixOf` note ] @?= 1
+          failed env >>= (@?= [("(\"hevmOnly\",[])", Just (call0 "hevmOnly")), ("\"AssertionFailed(..)\"", Just (call0 "hevmOnly"))])
+      , unconfirmed "two sequences with one cause" "property" id [[call "real" 6], [call "real" 1, call "real" 6]] $ \_ folder -> do
+          kept <- keptIn folder
+          List.sortOn length (fst <$> kept) @?= [[call "real" 6], [call "real" 1, call "real" 6]]
+      , unconfirmed "a failure that stays is written once in a sequence" "property" id [[call0 "keep", call "real" 1, call "real" 2], [call "real" 2, call0 "keep", call "real" 1]] $ \env folder -> do
+          kept <- keptIn folder
+          List.sortOn length (fst <$> kept) @?= [[call0 "keep"], [call "real" 2, call0 "keep"]]
+          -- but hevm is asked each time
+          times <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+          Map.lookup "evm2: hevm does not confirm the failure of \"echidna_left\"" times @?= Just 5
+      , unconfirmedOn "Stops" "a break with another reason in hevm" "shard" id [[call0 "both"]] $ \env folder -> do
+          kept <- keptIn folder
+          let note = concat [ text | (_, text) <- kept, "break in both()" `isInfixOf` text ]
+          take 1 (lines note) @?= ["the break in both() fails in hevm for another reason"]
+          has note ["evm2: reason: reason in evm2", "hevm: reason: reason in hevm"]
+          reported <- traverse (readTVarIO . (.known)) env.breakCollector
+          (map (.report.handler) . Map.elems <$> reported) @?= Just ["both()"]
       , unconfirmed "break of a shard" "shard" id [[call "real" 1, call0 "evm2Only"], [call "real" 3]] $ \env folder -> do
           -- the shard's collector and the two tests
           kept <- keptIn folder
@@ -147,10 +180,11 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           doesDirectoryExist folder >>= (@?= False)
       , testCase "hevm stops in the sequence" $ withSolcVersion (Just (>= solcV (0,8,25))) $ withSystemTempDirectory "unconfirmed" $ \dir -> do
           conf <- failuresConf "assertion"
-          stopped <- try @_ @SomeException $ replayOn "Stops" (conf { campaignConf = conf.campaignConf { corpusDir = Just dir } } :: EConfig) [[call0 "keep", call0 "boom"]]
-          assertBool "the worker did not stop" $ isLeft stopped
-          (_, note) : _ <- keptIn (dir </> "unconfirmed")
-          has note ["hevm: stopped: ", "differently: call 1, keep"]
+          result <- replayOn "Stops" (conf { campaignConf = conf.campaignConf { corpusDir = Just dir } } :: EConfig) [[call0 "keep", call0 "boom"], [call "real" 3]]
+          note <- concatMap snd <$> keptIn (dir </> "unconfirmed")
+          has note ["does not confirm the failure of (\"boom\"", "hevm: stopped at call 2, boom: ", "differently: call 1, keep"]
+          assertBool "the failure was reported" =<< passed "boom" result
+          assertBool "the worker did not go on" =<< solved "real" result
       , testCase "without a corpus folder it is printed" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
           conf <- failuresConf "assertion"
           (env, _) <- replay conf [[call "real" 1, call0 "evm2Only"], [call "real" 1, call0 "evm2Only"]]
@@ -221,6 +255,12 @@ notesWithoutCalls :: FilePath -> IO [String]
 notesWithoutCalls folder = do
   files <- listDirectory folder
   mapM (readFile . (folder </>)) [ f | f <- files, takeExtension f == ".md", (dropExtension f <.> "txt") `notElem` files ]
+
+-- | The failed tests, with the last call of each sequence.
+failed :: Env -> IO [(String, Maybe Tx)]
+failed env = do
+  tests <- mapM readIORef env.testRefs
+  pure [ (show t.testType, listToMaybe (reverse t.reproducer)) | t <- tests, didFail t ]
 
 has :: String -> [String] -> IO ()
 has note = mapM_ $ \text -> assertBool (show text <> " is not in the note:\n" <> note) $ text `isInfixOf` note

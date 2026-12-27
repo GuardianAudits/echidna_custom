@@ -9,6 +9,7 @@
 module Echidna.Cluster.Breaks
   ( newCollector
   , collectBreak
+  , collectMissed
   , failedAssertion
   , failedCall
   , describeFailure
@@ -27,13 +28,12 @@ module Echidna.Cluster.Breaks
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.DeepSeq (force)
-import Control.Monad (foldM, forM_, when)
+import Control.Monad (foldM, unless, when)
 import Control.Monad.Catch (MonadThrow)
 import Control.Monad.Reader (MonadIO, MonadReader, ask, asks, liftIO, runReaderT)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Functor ((<&>))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Sequence ((|>))
@@ -59,7 +59,7 @@ import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..))
-import Echidna.Unconfirmed (askHevm)
+import Echidna.Unconfirmed (Dispute(..), askHevm, keepFirst)
 
 -- | The tests are those of all handlers, also of the ones that this shard does
 -- not generate: they can come with a sequence of another shard, or a corpus.
@@ -106,22 +106,40 @@ collectBreak
   -> m ()
 collectBreak collector vm0 callLogs txs tx vm =
   failedAssertion collector callLogs tx vm >>= mapM_ (\(handler, failure) -> do
-    known <- liftIO $ Map.member (keyOf handler failure) <$> readTVarIO collector.known
+    known <- isKnown collector handler failure
     asks (.evm2) >>= \case
       -- A break that evm2 found is one only if hevm finds it too. A known
       -- one was checked when it was new, so it is only counted.
       Just evm2 | not known -> do
         env <- ask
-        confirmed <- liftIO $ askHevm env evm2 vm0 txs vm ("break in " <> T.unpack handler) (describeFailure failure) $ \after ->
-          failedAssertion collector after.logs tx after <&> \case
-            Nothing -> (Nothing, Just $ "no failed assertion, " <> T.unpack (lastOutcome after))
-            Just (handler', failure')
-              | keyOf handler' failure' == keyOf handler failure -> (Just (handler', failure'), Nothing)
-              -- a break, but not the one that evm2 found
-              | otherwise -> (Just (handler', failure'), Just $ describeFailure failure')
-        forM_ confirmed $ \(handler', failure') -> recordBreak collector failure' handler' txs
+        (hevm, answer) <- liftIO $ askHevm env vm0 txs $ \after -> failedAssertion collector after.logs tx after
+        let name = "break in " <> T.unpack handler
+            dispute cause hevmSays = liftIO $ keepFirst env evm2 Dispute
+              { cause, says = ["evm2: " <> describeFailure failure, "hevm: " <> hevmSays], vm0, txs, hevm, fast = Nothing }
+        case answer of
+          Left why -> dispute ("hevm does not confirm the " <> name) why
+          Right Nothing -> dispute ("hevm does not confirm the " <> name) "no failed assertion"
+          Right (Just (handler', failure')) -> do
+            unless (keyOf handler' failure' == keyOf handler failure) $
+              dispute ("the " <> name <> " fails in hevm for another reason") (describeFailure failure')
+            recordBreak collector failure' handler' txs
       _ -> recordBreak collector failure handler txs)
-  where keyOf handler failure = breakKey handler failure.reason failure.outcome
+
+-- | Look at a call that ran in hevm because the engines differ. A break that is
+-- new here is reported, and named.
+collectMissed :: (MonadIO m, MonadReader Env m, MonadThrow m) => BreakCollector -> [Tx] -> VM Concrete -> m (Maybe String)
+collectMissed collector txs vm = failedAssertion collector vm.logs (last txs) vm >>= \case
+  Nothing -> pure Nothing
+  Just (handler, failure) -> do
+    known <- isKnown collector handler failure
+    unless known $ recordBreak collector failure handler txs
+    pure $ if known then Nothing else Just ("break in " <> T.unpack handler)
+
+isKnown :: MonadIO m => BreakCollector -> Text -> FailedCall -> m Bool
+isKnown collector handler failure = liftIO $ Map.member (keyOf handler failure) <$> readTVarIO collector.known
+
+keyOf :: Text -> FailedCall -> BreakKey
+keyOf handler failure = breakKey handler failure.reason failure.outcome
 
 -- | Whether a call failed an assertion: the handler, and what says why.
 failedAssertion

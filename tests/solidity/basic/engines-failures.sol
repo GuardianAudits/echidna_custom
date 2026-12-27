@@ -27,11 +27,15 @@ contract Failures {
 }
 
 contract Stops is Failures {
-    // hevm stops here after keep(), and with it the worker
+    // hevm stops here after keep()
     function boom() external {
-        if (left != 0) assembly { returndatacopy(0, 1000, 1) }
+        if (left > 1) assembly { returndatacopy(0, 1000, 1) }
         emit AssertionFailed("only evm2 gets here");
     }
+    // a failure in both, for another reason
+    function both() external { emit AssertionFailed(stale() == 0 ? "reason in evm2" : "reason in hevm"); }
+    // false in hevm only
+    function echidna_zero() external view returns (bool) { return n != 4 || stale() == 0; }
 }
 
 // Before any call: evm2 has another answer than hevm to the first one, both have the same to the second.

@@ -87,23 +87,33 @@ the 2nd, 10th and 100th of the first worker, so that a mistake shows early. A
 line `sequences checked in hevm, DIFFERENT` in a shard's log is a mistake in one of
 the engines and worth a report.
 
-### Failures that hevm does not confirm
+### Failures that only one engine sees
 
-They are not reported, but none is thrown away: each points at a mistake in one
-of the engines. The folder `unconfirmed` in the corpus folder of the shard gets
-every sequence whose failure hevm does not confirm, and every one that a check in hevm
-found `DIFFERENT`. The log has a line with the path of each new file, and the
+hevm is right. A failure that only evm2 sees is not reported. One that only hevm
+sees is reported like any other, but it is only found when evm2 and hevm are
+seen to differ in that sequence: when `engineCheck` compares it, or when evm2
+finds another failure there that hevm does not confirm.
+
+Both point at a mistake in one of the engines, so none is thrown away. The folder
+`unconfirmed` in the corpus folder of the shard gets every sequence whose failure
+hevm does not confirm, and every one that a check in hevm found `DIFFERENT`. The log has a line with the path of each new file, and the
 totals at its end say how many there are and where. `--cluster-stop` brings the
 folder along with the corpus.
 
 - `unconfirmed/N.txt`: the sequence, in the corpus format
 - `unconfirmed/N.md`: which test or handler, what each engine says, the first
-  call that ends differently and what differs there, the settings
+  call that ends differently and what differs there, the settings. The first
+  line says which it is, for example `hevm does not confirm the failure of ...`,
+  `hevm fails, evm2 does not: ...`, or that a break `fails in hevm for another
+  reason`. If hevm stops with an error, the note names that call
 
 A test that fails in evm2 before any call has only the note: there is nothing to
 replay. The same sequence with the same cause is one file; a sequence that fails two
-tests is there twice. There is no limit: a handler that often fails in evm2 only
-can fill tens of megabytes in a minute.
+tests is there twice. A failure often stays after later calls: in one run of a
+sequence only the first calls up to it are written, and the totals count the rest.
+A sequence that hevm still runs when the time limit or a kill comes is not kept.
+There is no limit: a handler that often fails in evm2 only can fill tens of
+megabytes in a minute.
 
 Echidna never loads this folder. To see a difference again, give the sequence a
 corpus folder of its own and run both engines on it:

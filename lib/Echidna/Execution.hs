@@ -5,10 +5,10 @@ module Echidna.Execution where
 
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
-import Control.Monad (when, unless, forM_, foldM)
+import Control.Monad (when, unless, forM, forM_, foldM, join, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
-import Control.Monad.Reader (MonadReader, asks, liftIO, ask)
+import Control.Monad.Reader (MonadReader, asks, liftIO, ask, local, runReaderT)
 import Control.Monad.State.Strict
   (MonadState(..), StateT(..), gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
@@ -18,13 +18,14 @@ import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
 
 import Data.Text (Text)
+import UnliftIO.Exception (tryAny)
 
 import EVM (cheatCode)
 import EVM.ABI (getAbi, AbiType(AbiAddressType, AbiTupleType), AbiValue(..), abiValueType)
@@ -32,9 +33,10 @@ import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..))
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
-import Echidna.Cluster.Breaks (collectBreak, collectFalsified, describeFailure, failedCall)
+import Echidna.Cluster.Breaks (collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
+import Echidna.Evm2 (noteCause, noteChecked)
 import Echidna.Exec
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
@@ -43,6 +45,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Engine (Engine(..))
+import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -52,7 +55,7 @@ import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFr
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
-import Echidna.Unconfirmed (askHevm, checkInHevm)
+import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent)
 
 -- | Run all the transaction sequences from the corpus and accumulate campaign
@@ -166,10 +169,16 @@ callseqFrom origin publishState vm txSeq = do
       r <- run vmi tx
       liftIO $ modifyIORef' endsRef (r :)
       pure r
-  (results, vm', eventDiffs) <- evalSeq publishState vm0 (if isJust checked then kept else run) txSeq
-  forM_ checked $ \evm2 -> liftIO $ do
-    ends <- reverse <$> readIORef endsRef
-    checkInHevm env evm2 vm0 (zip txSeq ends)
+  disputed <- liftIO $ newIORef mempty
+  let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (if isJust checked then kept else run) txSeq
+  disputes <- liftIO $ readIORef disputed
+  forM_ env.evm2 $ \evm2 -> if
+    | isJust checked -> do
+        ends <- liftIO $ reverse <$> readIORef endsRef
+        checkInHevm evm2 vm0 txSeq $ Just $ Run ends Nothing
+    | not (null disputes) -> checkInHevm evm2 vm0 txSeq Nothing
+    | otherwise -> pure ()
   forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length txSeq)
 
   -- Update sample stats for any tracked functions. Off the hot path when
@@ -287,6 +296,43 @@ callseqFrom origin publishState vm txSeq = do
   addToCorpus n res corpus =
     if null rtxs then corpus else Set.insert (n, rtxs) corpus
     where rtxs = fst <$> res
+
+-- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
+-- right, so a test that fails there has failed, even if evm2 does not see it.
+-- Without the run in evm2, it is known that the engines differ.
+checkInHevm
+  :: (MonadIO m, MonadThrow m, MonadReader Env m, MonadState WorkerState m)
+  => Evm2 -> VM Concrete -> [Tx] -> Maybe Run -> m ()
+checkInHevm evm2 vm0 txs fast = do
+  env <- ask
+  hevm <- liftIO $ runInHevm env vm0 txs
+  let difference = fast >>= \run -> whereTheyPart txs run hevm
+  when (isJust fast) $ liftIO $ noteChecked evm2 difference
+  missed <- if isJust fast && isNothing difference then pure [] else
+    -- the state before the first call, and that after each one
+    concat <$> zipWithM failuresInHevm (List.inits txs) (vm0 : map snd hevm.ends)
+  let cause | null missed = "a sequence of evm2 ends differently in hevm"
+            | otherwise = "hevm fails, evm2 does not: " <> List.intercalate ", " missed
+  unless (null missed) $ liftIO $ noteCause evm2 cause
+  when (isJust difference || not (null missed)) $ liftIO $
+    keep env evm2 Dispute { cause, says = [], vm0, txs, hevm, fast }
+
+-- | The tests that are still open and fail in this state of hevm. They count as
+-- failed from here on, and so do new breaks.
+failuresInHevm
+  :: (MonadIO m, MonadThrow m, MonadReader Env m, MonadState WorkerState m)
+  => [Tx] -> VM Concrete -> m [String]
+failuresInHevm txs vm = do
+  env <- ask
+  let lastCall = if null txs then Nothing else Just (last txs).call
+  tests <- forM env.testRefs $ \ref -> liftIO (readIORef ref) >>= \test ->
+    if not (isOpen test) || otherFunction lastCall test then pure Nothing else do
+      answer <- liftIO $ tryAny $ runReaderT (checkETest test vm) env
+      either (const $ pure Nothing) (\(value, vm') -> recordAnswer txs test vm value vm') answer >>= \case
+        Nothing -> pure Nothing
+        Just test' -> Just (show test.testType) <$ liftIO (writeIORef ref test')
+  breaks <- forM (if null txs then Nothing else env.breakCollector) $ \collector -> collectMissed collector txs vm
+  pure $ catMaybes (tests <> [join breaks])
 
 -- | Apply a sequence of tx results to the sampling map, updating call
 -- counts, revert summaries, and return-value min/max for each tracked
@@ -426,38 +472,7 @@ updateOpenTest vm0 fastVm reproducer test = do
       slots <- asks (.coverageSlots)
       slot <- gets (.covSlot)
       (vm, testValue, vm') <- confirmed =<< checkETestWith (execQuestion (slots V.! slot)) test fastVm
-      let result = getResultFromVM vm'
-      case testValue of
-        BoolValue False -> do
-          workerId <- Just <$> gets (.workerId)
-          let test' = test { Test.state = Large 0
-                           , reproducer
-                           , vm = Just (compactVMForReport vm)
-                           , result
-                           , workerId
-                           }
-          pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
-          asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
-          pure $ Just test'
-
-        IntValue value' | value' > value -> do
-          let test' = test { reproducer
-                           , value = IntValue value'
-                           , vm = Just (compactVMForReport vm)
-                           , result
-                           }
-          pushWorkerEvent (TestOptimized (test' { Test.vm = Nothing }))
-          pure $ Just test'
-          where
-          value =
-            case test.value of
-              IntValue x -> x
-              -- TODO: fix this with proper types
-              _ -> error "Invalid type of value for optimization"
-
-        _ ->
-          -- no luck with fuzzing this time
-          pure Nothing
+      recordAnswer reproducer test vm testValue vm'
     _ ->
       -- not an open test, skip
       pure Nothing
@@ -472,11 +487,60 @@ updateOpenTest vm0 fastVm reproducer test = do
     case engine of
       Just evm2 | found && better value -> do
         env <- ask
+        (hevm, answer) <- liftIO $ askHevm env vm0 reproducer $ \vm -> (vm,) <$> checkETest test vm
         let says v end = "value " <> show v <> ", " <> describeFailure (failedCall env.dapp end.logs end)
-        liftIO $ askHevm env evm2 vm0 reproducer fastVm ("failure of " <> show test.testType) (says value vm') $ \vm -> do
-          (value', vm'') <- checkETest test vm
-          pure ((vm, value', vm''), if value' == value then Nothing else Just (says value' vm''))
+            dispute hevmSays = liftIO $ keepFirst env evm2 Dispute
+              { cause = "hevm does not confirm the failure of " <> show test.testType
+              , says = ["evm2: " <> says value vm', "hevm: " <> hevmSays], vm0, txs = reproducer, hevm, fast = Nothing }
+        case answer of
+          Left why -> (fastVm, NoValue, vm') <$ dispute why
+          Right (vm, (value', vm'')) -> do
+            unless (value' == value) $ dispute (says value' vm'')
+            pure (vm, value', vm'')
       _ -> pure (fastVm, value, vm')
   better value = case (value, test.value) of
     (IntValue new, IntValue old) -> new > old
     _ -> True
+
+-- | What the answer of an open test changes: a failure or a better value.
+recordAnswer
+  :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
+  => [Tx] -- ^ potential reproducer
+  -> EchidnaTest
+  -> VM Concrete -- ^ VM after the reproducer
+  -> TestValue
+  -> VM Concrete -- ^ VM after the check
+  -> m (Maybe EchidnaTest)
+recordAnswer reproducer test vm testValue vm' = do
+  let result = getResultFromVM vm'
+  case testValue of
+    BoolValue False -> do
+      workerId <- Just <$> gets (.workerId)
+      let test' = test { Test.state = Large 0
+                       , reproducer
+                       , vm = Just (compactVMForReport vm)
+                       , result
+                       , workerId
+                       }
+      pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
+      asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
+      pure $ Just test'
+
+    IntValue value' | value' > value -> do
+      let test' = test { reproducer
+                       , value = IntValue value'
+                       , vm = Just (compactVMForReport vm)
+                       , result
+                       }
+      pushWorkerEvent (TestOptimized (test' { Test.vm = Nothing }))
+      pure $ Just test'
+      where
+      value =
+        case test.value of
+          IntValue x -> x
+          -- TODO: fix this with proper types
+          _ -> error "Invalid type of value for optimization"
+
+    _ ->
+      -- no luck with fuzzing this time
+      pure Nothing

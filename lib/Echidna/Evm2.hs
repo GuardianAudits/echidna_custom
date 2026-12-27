@@ -18,7 +18,7 @@ module Echidna.Evm2
   , noteRefused
   , noteCompared
   , noteGas
-  , noteUnconfirmed
+  , noteCause
   , noteChecked
   , noteTotals
   , countNote
@@ -168,7 +168,7 @@ times one = int >>= (`replicateM` one)
 -- | A machine for each fuzz worker and one for replays; deployment stays in hevm.
 newEvm2 :: Int -> IO Evm2
 newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing)
-  <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty <*> newIORef mempty
+  <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty <*> newIORef mempty <*> newIORef mempty
 
 -- | The machine of the fuzz worker with this coverage slot, if it has one.
 workerOf :: Evm2 -> Int -> Maybe (IORef (Maybe Worker))
@@ -522,9 +522,9 @@ noteGas :: Evm2 -> Tx -> Word64 -> Word64 -> IO ()
 noteGas evm2 tx ours theirs = when (ours /= theirs) $
   note evm2 ("evm2: gas differs from hevm: " <> callName tx) [show ours <> " / " <> show theirs]
 
--- | A failure that is not there in hevm: not reported as a finding.
-noteUnconfirmed :: Evm2 -> String -> IO ()
-noteUnconfirmed evm2 what = note evm2 ("evm2: hevm does not confirm the " <> what) []
+-- | Something on which the engines do not agree.
+noteCause :: Evm2 -> String -> IO ()
+noteCause evm2 cause = note evm2 ("evm2: " <> cause) []
 
 note :: Evm2 -> String -> [String] -> IO ()
 note evm2 what details = do

@@ -12,12 +12,12 @@ import GHC.Clock (getMonotonicTime)
 import Network.Socket qualified as Socket
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
 import EVM.Fetch qualified as Fetch
 
 import Echidna ()
-import Echidna.Onchain (fetchWithFallbacks, redactRpcPaths, rpcFailureCooldown, safeFetchSlotFrom)
+import Echidna.Onchain (fetchWithFallbacks, hideRpc, rpcEndpointLabel, rpcFailureCooldown, safeFetchSlotFrom, shortRpcId)
 
 onchainTests :: TestTree
 onchainTests = testGroup "On-chain RPC"
@@ -90,11 +90,18 @@ onchainTests = testGroup "On-chain RPC"
       assertEqual "too many requests" 600 $ rpcFailureCooldown "Status {statusCode = 429, statusMessage = \"Too Many Requests\"}"
       assertEqual "anything else" 30 $ rpcFailureCooldown "connection reset by peer"
 
-  , testCase "keys in URLs stay out of error messages" $ do
-      let shown = redactRpcPaths ["https://rpc.example/v2/s3cret?key=abc"]
-            "Request { path = \"/v2/s3cret\" queryString = \"?key=abc\" } at https://rpc.example/v2/s3cret?key=abc"
-      assertBool (Text.unpack shown) $ not $ any (`Text.isInfixOf` shown) ["s3cret", "abc"]
-      assertBool "the host stays" $ "https://rpc.example/" `Text.isInfixOf` shown
+  , testCase "RPC addresses stay out of error messages" $ do
+      let check urls text expected = hideRpc urls text @?= expected
+      check ["https://rpc.example/v2/s3cretkey?key=abcdefgh"]
+        "Request { host = \"rpc.example\" path = \"/v2/s3cretkey\" queryString = \"?key=abcdefgh\" } at https://rpc.example/v2/s3cretkey?key=abcdefgh: refused"
+        "Request { host = \"<rpc>\" path = \"<rpc>\" queryString = \"<rpc>\" } at <rpc>: refused"
+      check ["https://user:s3cret@rpc.example/"] "user:s3cret@rpc.example refused, Basic s3cret" "<rpc> refused, Basic <rpc>"
+      check ["rpc.example:8545/s3cretkey"] "cannot connect to rpc.example:8545, key s3cretkey" "cannot connect to <rpc>, key <rpc>"
+      check ["http://[2001:db8::1]:8545/s3cretkey"] "no route to 2001:db8::1, port 8545" "no route to <rpc>, port 8545"
+      check ["https://RPC.example/s3cretkey"] "rpc.example: unknown" "<rpc>: unknown"
+      check ["https://rpc.example"] "ReturnDataOutOfBounds" "ReturnDataOutOfBounds"
+  , testCase "the name of an endpoint has no address" $
+      rpcEndpointLabel ["https://user:s3cret@rpc.example/"] "https://user:s3cret@rpc.example/" @?= "upstream #1 id=rpc-" <> shortRpcId "https://user:s3cret@rpc.example/"
   ]
   where
   silentServer = do
