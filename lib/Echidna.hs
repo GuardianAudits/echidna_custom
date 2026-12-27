@@ -94,12 +94,14 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     Just version                              -> throwM $ OutdatedSolcVersion version
     Nothing -> pure ()
 
-  let world = mkWorld cfg.solConf mainContract signatureMap selectedContract slitherInfo contracts
+  let -- path/File.sol:Contract
+      fileOf contract = T.unpack $ T.dropEnd 1 $ fst $ T.breakOnEnd ":" contract.contractName
+      world = mkWorld cfg.solConf mainContract signatureMap selectedContract slitherInfo contracts
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
   isProject <- doesDirectoryExist (NE.head solFiles)
   projectCode <- if Foundry `elem` campaignConf.cores
-    then readProjectCode campaignConf.foundryLiteralsFrom (if isProject then NE.head solFiles else ".") buildOutput.sources
+    then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) (if isProject then NE.head solFiles else ".") buildOutput.sources
     else pure env0.projectCode
 
   -- deploy contracts

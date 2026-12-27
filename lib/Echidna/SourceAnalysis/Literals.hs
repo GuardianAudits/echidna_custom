@@ -22,7 +22,7 @@ import Data.Set qualified as Set
 import Numeric (readHex)
 import System.Directory (makeAbsolute)
 import System.Environment (lookupEnv)
-import System.FilePath (joinPath, normalise, splitDirectories, (</>))
+import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
 import EVM.Solidity (SourceCache(..))
 
@@ -67,27 +67,34 @@ instance Monoid ProjectCode where
   mempty = ProjectCode mempty mempty 0 mempty
 
 -- | The code of the project at this path. More folders are those of
--- foundryLiteralsFrom in the config.
-readProjectCode :: [FilePath] -> FilePath -> SourceCache -> IO ProjectCode
-readProjectCode more root cache = do
+-- foundryLiteralsFrom in the config, the file is that of the tested contract.
+readProjectCode :: [FilePath] -> FilePath -> FilePath -> SourceCache -> IO ProjectCode
+readProjectCode more tested root cache = do
   absRoot <- makeAbsolute root
   folders <- projectFolders root
   profile <- fromMaybe "default" <$> lookupEnv "FOUNDRY_PROFILE"
-  let code = projectCode more absRoot folders cache
+  let code = projectCode more tested absRoot folders cache
   pure code { from = maybe "" (const $ "profile " <> profile <> ", ") folders <> code.from }
 
 -- | Like Foundry it takes what lies in the folders for sources and tests. See
 -- LiteralsCollector::process in crates/evm/fuzz/src/strategies/literals.rs;
 -- what the comment there says is not quite what it does. Constants of other
--- contracts are not lost, the core finds them in the bytecode.
-projectCode :: [FilePath] -> FilePath -> Maybe ProjectFolders -> SourceCache -> ProjectCode
-projectCode more absRoot known cache = ProjectCode
+-- contracts are not lost, the core finds them in the bytecode. A contract that
+-- forge tests always lies in these folders. Here it can lie elsewhere, and then
+-- its folder counts as one for tests.
+projectCode :: [FilePath] -> FilePath -> FilePath -> Maybe ProjectFolders -> SourceCache -> ProjectCode
+projectCode more tested absRoot known cache = ProjectCode
   { literals = foldMap (literalsOf . snd) own
-  , from = rule <> concatMap (" and " <>) more
+  , from = rule <> concat [ ", " <> folder <> " of the tested contract" | folder <- ofTested ] <> concatMap (", " <>) more
   , files = length own
   , leftOut = relative . fst <$> others }
   where
-  (own, others) = partition (\(path, _) -> path `isIn` more || isOwn path) (solidityFiles cache)
+  (own, others) = partition (\(path, _) -> isOwn path || path `isIn` (ofTested <> more)) (solidityFiles cache)
+  ofTested
+    | isOwn tested = []
+    -- the whole project would be too much
+    | parts (takeDirectory tested) == root = [relative tested]
+    | otherwise = [relative $ takeDirectory tested]
   (rule, isOwn) = case known of
     Just folders -> ("folders " <> folders.src <> " and " <> folders.test, (`isIn` [folders.src, folders.test]))
     Nothing -> ("no foundry.toml that forge can read, all but " <> intercalate ", " libraries, not . (`isIn` libraries))

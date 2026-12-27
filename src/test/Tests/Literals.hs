@@ -51,10 +51,16 @@ literalTests = testGroup "Literals of the source"
           cache = SourceCache { files = Map.fromList $ zip [0 ..] $ zip paths [ BS8.pack (show n) | n <- [1 :: Int ..] ], asts = mempty }
           paths = [ "/home/p/contracts/Vault.sol", "fuzzing/Fuzz.sol", "lib/fuzzing/Test.sol", "/home/p/lib/forge-std/Test.sol"
                   , "fuzzing2/Fuzz.sol", "script/Deploy.sol", "/home/shared/A.sol", "fuzzing/Old.vy" ]
-          found more known = let code = projectCode more "/home/p" known cache in (Set.toList code.literals.numbers, code.files, code.leftOut)
+          found = foundFor "fuzzing/Fuzz.sol"
+          foundFor tested more known = let code = projectCode more tested "/home/p" known cache in (Set.toList code.literals.numbers, code.files, code.leftOut)
       found [] (Just folders) @?=
         ([2, 3], 2, ["contracts/Vault.sol", "lib/forge-std/Test.sol", "fuzzing2/Fuzz.sol", "script/Deploy.sol", "/home/shared/A.sol"])
       found ["contracts", "../shared"] (Just folders) @?= ([1, 2, 3, 7], 4, ["lib/forge-std/Test.sol", "fuzzing2/Fuzz.sol", "script/Deploy.sol"])
+      -- a tested contract outside of these folders brings its own, but never the whole project
+      foundFor "/home/p/fuzzing2/Fuzz.sol" [] (Just folders) @?=
+        ([2, 3, 5], 3, ["contracts/Vault.sol", "lib/forge-std/Test.sol", "script/Deploy.sol", "/home/shared/A.sol"])
+      projectCode [] "Fuzz.sol" "/home/p" (Just folders) cache @?=
+        (projectCode [] "fuzzing/Fuzz.sol" "/home/p" (Just folders) cache) { from = "folders fuzzing and ./lib/fuzzing/, Fuzz.sol of the tested contract" }
       -- without a foundry.toml
       found [] Nothing @?= ([1, 2, 5, 7], 4, ["lib/fuzzing/Test.sol", "lib/forge-std/Test.sol", "script/Deploy.sol"])
       found ["lib/fuzzing"] Nothing @?= ([1, 2, 3, 5, 7], 5, ["lib/forge-std/Test.sol", "script/Deploy.sol"])
