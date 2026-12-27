@@ -1,7 +1,7 @@
 module Echidna.SourceMapping where
 
 import Control.Applicative ((<|>))
-import Data.Bits (shiftL, (.|.))
+import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, readIORef, atomicModifyIORef')
@@ -9,10 +9,11 @@ import Data.List (find, sortBy, sortOn)
 import Data.Ord (Down(..))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Vector qualified as V
 import Data.Word (Word16)
 
+import EVM (initialContract)
 import EVM.Dapp (Code(..), DappInfo(..), compareCode, findSrc)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Solidity (CodeType(..), SolcContract(..))
@@ -54,7 +55,7 @@ lookupCodehash :: CodehashMap -> W256 -> Contract -> DappInfo -> IO W256
 lookupCodehash chmap codehash contr dapp
   -- Not kept in the memo: there is no end to the clones, and the memo is
   -- thrown away when it is full.
-  | Just program <- cloneProgram contr = pure (keccak' program)
+  | Just clone <- cloneProgram contr = pure (keccak' clone)
   | otherwise = do
       chmapVal <- readIORef chmap
       let kind = codeTypeOf contr
@@ -62,11 +63,12 @@ lookupCodehash chmap codehash contr dapp
         Just val -> pure val
         Nothing -> do
           -- hevm's `findSrc` doesn't always work, since `SolcContract.immutableReferences` isn't always populated
-          let solcContract = findSrcForReal dapp contr
+          let program = maybe contr (\code -> initialContract (InitCode code mempty)) (codeProgram contr)
+              solcContract = findSrcForReal dapp program
               canonical = case kind of
                 Creation -> (.creationCodehash)
                 Runtime -> (.runtimeCodehash)
-              originalCodehash = maybe codehash canonical solcContract
+              originalCodehash = maybe (forceWord program.codehash) canonical solcContract
           cacheCodehash chmap kind codehash originalCodehash
           pure originalCodehash
 
@@ -80,7 +82,7 @@ lookupCodehash chmap codehash contr dapp
 -- > runtime   3d 3d 3d 3d 36 3d 3d 37 61 [length] 60 37 36 39 36 61 [length] 01 3d
 -- >           73 [implementation] 5a f4 3d 3d 93 80 3e 60 35 57 fd 5b f3, then the data
 --
--- The engine in `evm2/src/coverage.rs` has the same function.
+-- `clone_program` in `evm2/src/coverage.rs` is the same function.
 cloneProgram :: Contract -> Maybe ByteString
 cloneProgram contr = case contr.code of
   InitCode bytes _
@@ -97,6 +99,37 @@ cloneProgram contr = case contr.code of
   middle = "\x60\x37\x36\x39\x36\x61"
   push = "\x01\x3d\x73"
   end = "\x5a\xf4\x3d\x3d\x93\x80\x3e\x60\x35\x57\xfd\x5b\xf3"
+
+-- | Where the constructor arguments start in a creation code: behind the last
+-- metadata of the compiler that has a hash of the sources. Two codes that are
+-- the same up to there are the same contract, known to the build or not: the
+-- hash covers its sources and settings, and what else can follow is constant
+-- data of those sources. Without such metadata nothing tells arguments from code.
+-- `constructor_arguments` in `evm2/src/coverage.rs` is the same function.
+constructorArguments :: ByteString -> Maybe Int
+constructorArguments creation = listToMaybe $ mapMaybe end $ findAllPrefixes creation $
+  filter (\prefix -> BS.take 1 prefix == "\xa2") knownBzzrPrefixes
+  where
+  end (start, prefix) = do
+    let metadata = BS.drop start creation
+        byte = fmap fromIntegral . BS.indexMaybe metadata
+        name = BS.length prefix + fromIntegral (BS.last prefix)
+    version <- (\head -> name + 1 + head .&. 0x1f) <$> byte name
+    size <- byte version >>= \case
+      0x43 -> Just (version + 4)
+      0x78 -> (\text -> version + 2 + text) <$> byte (version + 1)
+      _ -> Nothing
+    high <- byte size
+    low <- byte (size + 1)
+    if high * 256 + low == size then Just (start + size + 2) else Nothing
+
+-- | The part of a code that tells contracts apart, if that is not all of it:
+-- without the data of a clone and without constructor arguments. evm2 has the
+-- same function and sends this part, so both engines get one key.
+codeProgram :: Contract -> Maybe ByteString
+codeProgram contr = cloneProgram contr <|> case contr.code of
+  InitCode bytes _ | Just end <- constructorArguments bytes, end < BS.length bytes -> Just (BS.take end bytes)
+  _ -> Nothing
 
 -- | Given a map from codehash to some values of type `a`, lookup a contract in the map using its codehash.
 -- In current use, the `Map W256 a` will be either a `SignatureMap` or a `CoverageMap`.

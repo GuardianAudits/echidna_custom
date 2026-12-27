@@ -24,7 +24,7 @@ import Data.ByteString qualified as BS
 import Data.IORef (readIORef, newIORef, writeIORef)
 import Data.Primitive.PrimArray (indexPrimArray)
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe, fromJust, isNothing)
+import Data.Maybe (fromMaybe, fromJust, isJust, isNothing)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Primitive.PrimVar (atomicReadInt, fetchAddInt)
 import Data.Text qualified as T
@@ -49,7 +49,7 @@ import Echidna.Events (emptyEvents)
 import Echidna.Evm2 (askEvm2, callEvm2, countsIn, noteCompared, noteGas, noteRefused, sameOutcome, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
-import Echidna.SourceMapping (cloneProgram, codeTypeOf, lookupUsingCodehashOrInsert)
+import Echidna.SourceMapping (codeProgram, codeTypeOf, lookupUsingCodehashOrInsert)
 import Echidna.SymExec.Symbolic (forceBuf, forceWord)
 import Echidna.Transaction
 import Echidna.Types (ExecException(..), fromEVM, emptyAccount)
@@ -515,11 +515,12 @@ lookupContractCoverage env slot contract executing = do
   built <- newIORef Nothing
   maybeEntry <- lookupUsingCodehashOrInsert env.codehashMap contract env.dapp covRef $ \key -> do
     let
-      -- All clones of one implementation share the entry: it is as long as
-      -- their program, without the data of the one that came first.
-      clone = cloneProgram contract
+      -- All clones of one implementation share the entry, and one contract
+      -- with all its constructor arguments: it is as long as the program,
+      -- without the data of the one that came first.
+      program = codeProgram contract
       size = case contract.code of
-        _ | Just program <- clone -> BS.length program
+        _ | Just bytes <- program -> BS.length bytes
         InitCode b _ -> BS.length b
         _ -> BS.length . forceBuf . fromJust . view bytecode $ contract
       -- The key is a compile-time hash, so it finds its contract in the dapp
@@ -528,7 +529,7 @@ lookupContractCoverage env slot contract executing = do
     if size == 0 then pure Nothing else do
       eligible <- reserveHitCounts env size
       let bytes = case contract.code of
-            _ | Just program <- clone -> Just program
+            _ | isJust program -> program
             InitCode b _ -> Just b
             RuntimeCode (ConcreteRuntimeCode b) -> Just b
             _ -> Nothing

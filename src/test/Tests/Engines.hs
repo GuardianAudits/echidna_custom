@@ -228,6 +228,20 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           unknown <- Map.filterWithKey (\key _ -> key `Map.notMember` env.dapp.solcByHash) <$> readIORef ref
           (show engine, kind :: String, Map.size unknown, (.len) <$> Map.elems unknown)
             @?= (show engine, kind, 2, if kind == "runtime" then [55, 55] else [65, 65])
+  , testCase "a contract is one contract with all its constructor arguments" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+      conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/engines-counts.yaml"
+      forM_ [Hevm, FastEvm] $ \engine -> do
+        let with = conf { campaignConf = conf.campaignConf { engine, testLimit = 300 } } :: EConfig
+        (env, _) <- runContract "basic/engines-arguments.sol" (Just "Arguments") with FuzzWorker
+        (known, unknown) <- Map.partitionWithKey (\key _ -> key `Map.member` env.dapp.solcByHash) <$> readIORef env.coverageRefInit
+        -- the suite and Known; and the two codes without a source, with their
+        -- metadata and without the argument
+        (show engine, Map.size known, (.len) <$> Map.elems unknown) @?= (show engine, 2, [81, 81])
+  , sameInBoth "constructor arguments, hevm and evm2 the same" "basic/engines-arguments.sol" "Arguments" $ \_ _ -> pure ()
+  , run "constructor arguments, both engines" "basic/engines-arguments.sol" "Arguments" "basic/engines-compare.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      ]
   ]
   where
   run name file contract config =

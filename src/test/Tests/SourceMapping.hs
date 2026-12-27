@@ -16,12 +16,12 @@ import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 import EVM (initialContract)
 import EVM.Dapp (dappInfo, emptyDapp)
 import EVM.Solidity (BuildOutput(..), CodeType(..), Contracts(..), Reference(..), SolcContract(..))
-import EVM.Types (Contract(..), ContractCode(..), RuntimeCode(..), W256, word256Bytes)
+import EVM.Types (Contract(..), ContractCode(..), RuntimeCode(..), W256, keccak', word256Bytes)
 
 import Echidna.Solidity (readSolcBatch)
 import Echidna.Solidity.Foundry (restoreImmutableReferences)
 import Echidna.SourceMapping
-  (cacheCodehash, findSrcForReal, lookupCodehash, maxCodehashCacheEntries, stripFinalMetadata)
+  (cacheCodehash, codeProgram, findSrcForReal, lookupCodehash, maxCodehashCacheEntries, stripFinalMetadata)
 import Echidna.SymExec.Symbolic (forceWord)
 
 sourceMappingTests :: TestTree
@@ -124,6 +124,37 @@ sourceMappingTests = testGroup "Source mapping"
           when (at `elem` sizes) $ key @?= first
         pure (first :: W256)
       assertBool "creation and runtime have one key" $ keys == nub keys
+
+  , testCase "a contract has one key with all its constructor arguments" $ do
+      -- the second fixture has "solar" and a longer map, the third no hash of the sources
+      [solc, solar, none] <- forM ["foundry-ids/solc", "immutables/solar-ipfs", "immutables/solc-none"] $ \path ->
+        mconcat <$> readSolcBatch [] ("coverage/" <> path <> "/export")
+      let keyIn build code = do
+            memo <- newIORef Map.empty
+            let contract = initialContract (InitCode code mempty)
+            lookupCodehash memo (forceWord contract.codehash) contract (dappInfo "" build)
+          contractsOf (BuildOutput (Contracts contracts) _) = filter (not . BS.null . (.creationCode)) (Map.elems contracts)
+          arguments = [word256Bytes 1, word256Bytes 2, BS.replicate 200 0xa2]
+      forM_ [solc, solar] $ \build -> do
+        assertBool "the fixture is empty" $ not (null $ contractsOf build)
+        forM_ (contractsOf build) $ \contract -> do
+          let code = contract.creationCode
+          -- known to the build, and not: the same keys as evm2 gets, which sends the code without the arguments
+          known <- mapM (keyIn build . (code <>)) ("" : arguments)
+          known @?= map (const contract.creationCodehash) known
+          unknown <- mapM (keyIn mempty . (code <>)) ("" : arguments)
+          unknown @?= map (const $ keccak' code) unknown
+          codeProgram (initialContract $ InitCode (code <> word256Bytes 1) mempty) @?= Just code
+          codeProgram (initialContract $ InitCode code mempty) @?= Nothing
+          -- one other byte, in the code or in the hash of the sources
+          forM_ [0, BS.length code - 20] $ \at -> do
+            other <- keyIn mempty $ BS.take at code <> BS.singleton (BS.index code at + 1) <> BS.drop (at + 1) code <> word256Bytes 1
+            assertBool "two contracts have one key" $ other /= keccak' code
+        length (nub $ map (keccak' . (.creationCode)) $ contractsOf build) @?= length (nub $ map (.creationCode) $ contractsOf build)
+      -- where the arguments start is not certain, so each code is on its own
+      forM_ (contractsOf none) $ \contract -> do
+        keys <- mapM (keyIn mempty . (contract.creationCode <>)) arguments
+        keys @?= map (keccak' . (contract.creationCode <>)) arguments
 
   , testCase "metadata length comes from the final trailer" $ do
       (_, child) <- fixture "solar-ipfs"

@@ -2,7 +2,7 @@
 //! every jump, here each piece and jump is reported once per worker and depth.
 use alloy_primitives::{B256, hex, keccak256, map::HashMap};
 use evm2::interpreter::op;
-use std::sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}};
+use std::{borrow::Cow, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
 
 /// Straight code from `start`: it can only be entered there, and `last` is its last instruction.
 #[derive(Clone, Copy)]
@@ -72,7 +72,8 @@ impl Codes {
         }
         let code = Arc::new(Code::new(creation, bytes));
         let mut codes = self.0.write().unwrap();
-        // Constructor arguments make creation codes that never come back.
+        // Some creation codes never come back: constructor arguments that
+        // `code_program` cannot tell from the code make a new one each time.
         if self.1.fetch_add(bytes.len(), Ordering::Relaxed) > 40 << 20 {
             codes.clear();
             self.1.store(0, Ordering::Relaxed);
@@ -153,9 +154,8 @@ const TAKE_EVERY: u32 = 4096;
 /// runtime:  3d 3d 3d 3d 36 3d 3d 37 61 [length] 60 37 36 39 36 61 [length] 01 3d
 ///           73 [implementation] 5a f4 3d 3d 93 80 3e 60 35 57 fd 5b f3, then the data
 ///
-/// `cloneProgram` in SourceMapping.hs is the same function. Echidna hashes
-/// what it is sent, so both get one key.
-pub fn clone_program(creation: bool, bytes: &[u8]) -> Option<Vec<u8>> {
+/// `cloneProgram` in SourceMapping.hs is the same function.
+fn clone_program(creation: bool, bytes: &[u8]) -> Option<Vec<u8>> {
     const CREATION: [u8; 7] = hex!("3d81600a3d39f3");
     const RUNTIME: [(usize, &[u8]); 4] =
         [(0, &hex!("3d3d3d3d363d3d3761")), (11, &hex!("603736393661")), (19, &hex!("013d73")), (42, &hex!("5af43d3d93803e603557fd5bf3"))];
@@ -174,11 +174,53 @@ pub fn clone_program(creation: bool, bytes: &[u8]) -> Option<Vec<u8>> {
     Some(program)
 }
 
+/// Where the constructor arguments start in a creation code: behind the last
+/// metadata of the compiler that has a hash of the sources. Two codes that are
+/// the same up to there are the same contract: the hash covers its sources and
+/// settings, and what else can follow is constant data of those sources.
+/// `None` without such metadata (solc before 0.5.9, `bytecode_hash = "none"`,
+/// other languages): then nothing tells arguments from code.
+///
+/// a map of two: a2, "ipfs" or "bzzr0" or "bzzr1" and a hash, the name of the
+/// compiler and its version as bytes or as text; then the length of the map
+///
+/// `constructorArguments` in SourceMapping.hs is the same function.
+fn constructor_arguments(creation: &[u8]) -> Option<usize> {
+    const HASHES: [&[u8]; 3] = [b"\xa2\x64ipfs\x58\x22", b"\xa2\x65bzzr0\x58\x20", b"\xa2\x65bzzr1\x58\x20"];
+    (0..creation.len()).rev().find_map(|start| {
+        let map = &creation[start..];
+        let hash = HASHES.into_iter().find(|hash| map.starts_with(hash))?;
+        let name = hash.len() + hash[hash.len() - 1] as usize;
+        let version = name + 1 + (*map.get(name)? as usize & 0x1f);
+        let length = version + match *map.get(version)? {
+            0x43 => 4,
+            0x78 => 2 + *map.get(version + 1)? as usize,
+            _ => return None,
+        };
+        let end = length + 2;
+        (map.get(length..end)? == (length as u16).to_be_bytes()).then_some(start + end)
+    })
+}
+
+/// The part of a code that tells contracts apart, if that is not all of it:
+/// without the data of a clone and without constructor arguments. Its hash is
+/// the key of the contract in the coverage. Echidna is sent this part and
+/// hashes it, and `codeProgram` in SourceMapping.hs finds the same part for
+/// hevm, so both engines have one key.
+pub fn code_program(creation: bool, bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if let Some(clone) = clone_program(creation, bytes) {
+        return Some(clone.into());
+    }
+    let end = if creation { constructor_arguments(bytes)? } else { return None };
+    (end < bytes.len()).then(|| bytes[..end].into())
+}
+
 impl Seen {
     pub fn unit(&mut self, codes: &Codes, creation: bool, hash: B256, bytes: &[u8]) -> u32 {
-        // All clones of one implementation are one unit, with one table.
-        let clone = clone_program(creation, bytes);
-        let (hash, bytes) = clone.as_ref().map_or((hash, bytes), |program| (keccak256(program), &program[..]));
+        // All clones of one implementation are one unit, with one table, and so
+        // is one contract with all its constructor arguments.
+        let program = code_program(creation, bytes);
+        let (hash, bytes) = program.as_ref().map_or((hash, bytes), |program| (keccak256(program), &program[..]));
         let next = self.units.len() as u32;
         let number = *self.numbers.entry((creation, hash)).or_insert(next);
         if number == next {
@@ -415,6 +457,56 @@ mod tests {
         assert_eq!(clone_program(true, &clone(true, 1, b"one")).unwrap()[10..], program);
         assert_eq!(clone_program(true, &clone(false, 1, b"one")), None);
         assert_eq!(clone_program(false, &program[..54]), None);
+    }
+
+    #[test]
+    fn a_contract_is_one_unit_with_all_its_constructor_arguments() {
+        let ipfs = |hash: u8, compiler: &[u8]| {
+            let map = [&b"\xa2\x64ipfs\x58\x22\x12\x20"[..], &[hash; 32], compiler].concat();
+            [&map[..], &(map.len() as u16).to_be_bytes()].concat()
+        };
+        let bzzr = [&b"\xa2\x65bzzr1\x58\x20"[..], &[7; 32], b"\x64solc\x43\x00\x05\x11\x00\x32"].concat();
+        let solc = &b"\x64solc\x43\x00\x08\x1c"[..];
+        let all = [ipfs(1, solc), ipfs(1, b"\x65solar\x43\x00\x03\x00"), ipfs(1, b"\x65solar\x78\x090.3.0-dev"), bzzr];
+        let (mut seen, codes) = (Seen::default(), Codes::default());
+        let mut unit = |creation, parts: &[&[u8]]| {
+            let code = parts.concat();
+            seen.unit(&codes, creation, keccak256(&code), &code)
+        };
+        let word = |n: u8| [n; 32];
+        let mut known = Vec::new();
+        for metadata in &all {
+            let first = unit(true, &[&[op::PUSH0, op::STOP], metadata]);
+            assert!(!known.contains(&first));
+            for n in 0..20 {
+                assert_eq!(unit(true, &[&[op::PUSH0, op::STOP], metadata, &word(n)]), first);
+                assert_eq!(unit(true, &[&[op::PUSH0, op::STOP], metadata, &word(n), b"and longer"]), first);
+            }
+            // another code before the metadata is another contract
+            let other = unit(true, &[&[op::PUSH1, 1, op::STOP], metadata, &word(1)]);
+            assert_ne!(other, first);
+            // a contract that is an argument, or is made by the constructor, is not cut in two
+            let mut inner = |inner: u8| unit(true, &[&[op::PUSH0, op::STOP], metadata, &[inner], &ipfs(9, solc), &word(1)]);
+            let (one, two) = (inner(1), inner(2));
+            assert!(one != two && ![first, other].contains(&one) && ![first, other].contains(&two));
+            // runtime code keeps what is behind its metadata
+            let mut runtime = |n: u8| unit(false, &[&[op::PUSH0, op::STOP], metadata, &word(n)]);
+            assert_ne!(runtime(1), runtime(2));
+            known.extend([first, other, one, two]);
+        }
+        // other sources, the same code
+        assert!(!known.contains(&unit(true, &[&[op::PUSH0, op::STOP], &ipfs(2, solc), &word(1)])));
+        // Without a hash of the sources, or with a wrong length, nothing is cut.
+        let mut broken = all[0].clone();
+        *broken.last_mut().unwrap() += 1;
+        for metadata in [&b"\xa1\x64solc\x43\x00\x08\x1c\x00\x0a"[..], &broken, &all[0][..all[0].len() - 1], &[]] {
+            assert_ne!(unit(true, &[&[op::PUSH0, op::STOP], metadata, &word(1)]), unit(true, &[&[op::PUSH0, op::STOP], metadata, &word(2)]));
+        }
+        // the part that Echidna is sent is found again as it is
+        let code = [&[op::PUSH0, op::STOP], &all[0][..], &word(1)].concat();
+        let program = code_program(true, &code).unwrap();
+        assert_eq!(program[..], code[..code.len() - 32]);
+        assert_eq!(code_program(true, &program), None);
     }
 
     #[test]
