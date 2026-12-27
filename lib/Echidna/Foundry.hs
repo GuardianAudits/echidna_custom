@@ -330,10 +330,9 @@ beginRun foundry = do
 nextCall :: FoundryCore -> IO (Maybe Tx)
 nextCall foundry = do
   next <- fromCore foundry (c_coreNext foundry.core) $ \case
-    0 -> Just <$> getCall foundry
+    0 -> Just <$> getCallAs foundry
     _ -> pure Nothing
-  when (isJust $ join next) $ writeIORef foundry.worker.asked (Just foundry.core)
-  pure $ join next
+  forM (join next) $ \(tx, calldata) -> tx <$ writeIORef foundry.worker.asked (Just (foundry.core, calldata))
 
 -- | Keep the state after a call if the core wants to begin later runs there, and
 -- let go of those that it does not need any more. A reverted call leaves nothing
@@ -420,15 +419,19 @@ onlyCalls leftOut = go (0, 0)
 -- * Calls
 
 getCall :: FoundryCore -> Reader Tx
-getCall foundry = do
+getCall foundry = fst <$> getCallAs foundry
+
+-- | A call and its calldata.
+getCallAs :: FoundryCore -> Reader (Tx, ByteString)
+getCallAs foundry = do
   src <- getAddress
   dst <- getAddress
   value <- getNum
   time <- getNum
   blocks <- getNum
   gasprice <- getNum
-  call <- decodeCall foundry.functions dst <$> getBytes
-  pure Tx { call, src, dst, gas = foundry.gasOfCall, gasprice, value, delay = (time, blocks) }
+  calldata <- getBytes
+  pure (Tx { call = decodeCall foundry.functions dst calldata, src, dst, gas = foundry.gasOfCall, gasprice, value, delay = (time, blocks) }, calldata)
 
 putCall :: Tx -> Words
 putCall tx = address tx.src . address tx.dst . num tx.value . num (fst tx.delay) . num (snd tx.delay)

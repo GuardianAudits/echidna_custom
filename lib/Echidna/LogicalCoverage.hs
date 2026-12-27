@@ -28,10 +28,10 @@ import Data.Text.Encoding (decodeUtf8)
 import Data.Vector qualified as V
 import Text.Printf (printf)
 
-import EVM.ABI (AbiValue(..), abiValueType)
+import EVM.ABI (AbiValue(..))
 import EVM.Types (VM(..), VMResult(..), VMType(Concrete), EvmError(..), Expr(..))
 
-import Echidna.ABI (signatureCall, encodeSig, encodeSigWithName, abiCalldata)
+import Echidna.ABI (calldataLengthOf, encodeSigWithName, signatureCall)
 import Echidna.ContractName (contractNameForAddr)
 import Echidna.Events (decodeRevertMsg)
 import Echidna.LogicalCoverage.Types
@@ -64,7 +64,7 @@ updateLogicalCoverage maxReasons vm tx result (LogicalCoverage m) =
       contractName <- contractNameForAddr vm tx.dst
       let sig = signatureCall solCall
       let methodKey = encodeSigWithName contractName sig
-      let calldataLen = calldataLength solCall
+      let calldataLen = Just $! calldataLengthOf (snd solCall)
       let success = isSuccess result
       let reason = if success then Nothing else failureReason result
       let existing = Map.findWithDefault (emptyCallStats (length (snd solCall))) methodKey m
@@ -230,12 +230,6 @@ updateMax existing newVal = case (existing, newVal) of
   (Nothing, x) -> x
   (x, Nothing) -> x
   (Just x, Just y) -> Just $! max x y
-
-calldataLength :: SolCall -> Maybe Int
-calldataLength (fname, args) =
-  let sig = encodeSig (fname, abiValueType <$> args)
-      calldata = abiCalldata sig (V.fromList args)
-  in Just $! BS.length calldata
 
 isSuccess :: VMResult Concrete -> Bool
 isSuccess = \case

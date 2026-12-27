@@ -2,6 +2,7 @@
 module Echidna.Types.Evm2 where
 
 import Control.Concurrent.MVar (MVar)
+import Data.ByteString (ByteString)
 import Data.IntMap.Strict (IntMap)
 import Data.IORef (IORef)
 import Data.Map.Strict (Map)
@@ -70,9 +71,9 @@ data Worker = Worker
     -- ^ Where its hit counts go; without a slot the machine does not count
   , judge   :: Maybe Judge
     -- ^ When a call is new; without one, if it is new to the coverage of all
-  , asked   :: IORef (Maybe (Ptr Core))
+  , asked   :: IORef (Maybe (Ptr Core, ByteString))
     -- ^ Between the choice of a call and its end: the core that chose it and has
-    -- to hear what it did. Always 'Nothing' for other calls and other workers.
+    -- to hear what it did, and the calldata. Always 'Nothing' for other calls and other workers.
   , advice  :: IORef Advice
     -- ^ What the core said about the state after the last call that it chose
   }

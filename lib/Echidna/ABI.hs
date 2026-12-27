@@ -507,6 +507,21 @@ genInteractionsM
 genInteractionsM genDict solSignatures =
   rElem solSignatures >>= genAbiCallM genDict
 
+-- | How many bytes a call with these arguments has, without encoding them.
+calldataLengthOf :: [AbiValue] -> Int
+calldataLengthOf args = 4 + sum (inTuple <$> args)
+  where
+  -- something of a dynamic type stands behind the others, and an offset in its place
+  inTuple arg = contents arg + (if abiKind (abiValueType arg) == Dynamic then 32 else 0)
+  contents = \case
+    AbiBytesDynamic bs -> 32 + padded bs
+    AbiString bs -> 32 + padded bs
+    AbiArrayDynamic _ values -> 32 + sum (inTuple <$> values)
+    AbiArray _ _ values -> sum (inTuple <$> values)
+    AbiTuple values -> sum (inTuple <$> values)
+    _ -> 32
+  padded bs = 32 * ((BS.length bs + 31) `div` 32)
+
 abiCalldata :: Text -> Vector AbiValue -> ByteString
 abiCalldata s xs = BSLazy.toStrict . runPut $ do
   putWord32be (abiKeccak (encodeUtf8 s)).unFunctionSelector

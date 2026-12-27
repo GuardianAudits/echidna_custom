@@ -12,7 +12,7 @@ import Control.Monad.State.Strict (MonadState, gets, modify', execState)
 import Data.ByteString qualified as BS
 import qualified Data.List.NonEmpty as NE
 import Data.Map (Map, toList)
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
@@ -223,14 +223,19 @@ mutateTx tx = pure tx
 -- | Given a 'Transaction', set up some 'VM' so it can be executed. Effectively, this just brings
 -- 'Transaction's \"on-chain\".
 setupTx :: (MonadIO m, MonadState (VM Concrete) m) => Tx -> m ()
-setupTx tx@Tx{call = NoCall} = fromEVM $ do
+setupTx = setupTxAs Nothing
+
+-- | 'setupTx' when the calldata of a call is known already. To make it from the
+-- arguments takes about as long as a cheap call runs.
+setupTxAs :: (MonadIO m, MonadState (VM Concrete) m) => Maybe BS.ByteString -> Tx -> m ()
+setupTxAs _ tx@Tx{call = NoCall} = fromEVM $ do
   resetState
   modify' $ \vm -> vm
     { state = vm.state
     , block = advanceBlock vm.block tx.delay
     }
 
-setupTx tx@Tx{call} = fromEVM $ do
+setupTxAs known tx@Tx{call} = fromEVM $ do
   resetState
   modify' $ \vm -> vm
     { result = Nothing
@@ -281,7 +286,7 @@ setupTx tx@Tx{call} = fromEVM $ do
       _ -> False
     calldata = case call of
       SolCreate bc -> bc
-      SolCall cd -> encode cd
+      SolCall cd -> fromMaybe (encode cd) known
       SolCalldata cd -> cd
     subState vm = let
         initialAccessedAddrs = Set.fromList $

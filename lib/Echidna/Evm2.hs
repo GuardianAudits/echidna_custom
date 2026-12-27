@@ -65,7 +65,7 @@ import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
-import Echidna.Transaction (hasSelfdestructed, setupTx)
+import Echidna.Transaction (hasSelfdestructed, setupTxAs)
 import Echidna.Types (emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..), getNFuzzWorkers, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..))
@@ -307,7 +307,8 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
       worker <- workerFor shared ref counts judge
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts
-      ready <- execStateT (setupTx tx) vm
+      calldata <- fmap snd <$> readIORef worker.asked
+      ready <- execStateT (setupTxAs calldata tx) vm
       let alone = evm2.reports == AllCoverage
       forget <- (|| alone) <$> readIORef worker.alone
       writeIORef worker.alone alone
@@ -316,7 +317,7 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
       let run = withWords (input ready forget) $ \p n -> alloca $ \len -> do
             when forget $ writeIORef worker.units IntMap.empty
             asked <- readIORef worker.asked
-            out <- maybe c_machineCall c_coreCall asked worker.machine p n len
+            out <- maybe c_machineCall (c_coreCall . fst) asked worker.machine p n len
             size <- peek len
             answer <- flip evalStateT out $ do
               answer <- getAnswer env evm2 shared worker entryOf vm ready
@@ -443,7 +444,7 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
 -- the call ended. Of the rest that hevm saw it learns nothing.
 tellResult :: Evm2 -> CovSlot -> VMResult Concrete -> IO ()
 tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIORef ref >>= \started ->
-  forM_ started $ \worker -> readIORef worker.asked >>= \asked -> forM_ asked $ \core -> do
+  forM_ started $ \worker -> readIORef worker.asked >>= \asked -> forM_ asked $ \(core, _) -> do
     writeIORef worker.asked Nothing
     withWords how $ \p n -> alloca $ \len -> do
       out <- c_coreTellPlain core p n len

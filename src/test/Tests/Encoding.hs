@@ -7,6 +7,7 @@ import Data.List (sortOn)
 import Data.Map qualified as Map
 import Data.Text (pack)
 import Data.Text qualified as T
+import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
 import System.Directory (createDirectory, removeFile)
 import System.FilePath ((</>))
@@ -18,6 +19,7 @@ import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), property, testProperty,
 import EVM.Solidity (SourceCache(..))
 import EVM.Types (Addr, W256)
 
+import Echidna.ABI (abiCalldata, calldataLengthOf)
 import Echidna.Output.Corpus (findTxs, loadTxs)
 import Echidna.Output.Source (CoverageSnapshot(..), coverageLineHits, ppCoveredCode)
 import Echidna.Types.Coverage (CoverageFileType(..))
@@ -46,6 +48,9 @@ encodingJSONTests =
     [ testProperty "decode . encode = id" $ property $ do
         t <- arbitrary :: Gen Tx
         return $ decode (encode t) === Just t
+    , testProperty "the length of calldata is right without encoding it" $ property $ do
+        args <- resize 12 arbitrary
+        pure $ calldataLengthOf args === BS.length (abiCalldata "f()" (V.fromList args))
     , testCase "coverage output escapes invalid source bytes" $ do
         let sourceCache = SourceCache
               { files = Map.singleton 0 ("Bad.sol", BS.pack [0x63, 0x6f, 0xfd, 0x0a, 0x6f, 0x6b])
