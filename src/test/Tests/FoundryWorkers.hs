@@ -252,6 +252,11 @@ foundryWorkerTests = testGroup "Foundry workers"
         tests <- traverse readIORef env.testRefs
         let long call = fst call.delay > env.cfg.txConf.maxTimeDelay || snd call.delay > env.cfg.txConf.maxBlockDelay
         [ any long test.reproducer | test <- tests, didFail test ] @?= [ True | _ <- wanted ]
+  , testCase "such time does not pile up in sequences that are kept again and again" $
+      forM_ [(0, 100), (100, 7), (100, 1000)] $ \(limit, time) -> do
+        let waits = take 1000 $ iterate (longer limit time) (limit `div` 2)
+        waits !! 1 @?= limit `div` 2 + time
+        assertBool "too long" $ maximum waits <= limit + time
   , withCores "a call that hevm cannot run ends no worker" $
       forM_ [(FastEvm, [Foundry]), (FastEvm, []), (Hevm, [])] $ \(engine, cores) -> do
         (env, vm, dict) <- prepare "cores/Foundry.sol" "Impossible" engine $ \conf -> (alone Foundry conf) { cores, shrinkLimit = 0 }

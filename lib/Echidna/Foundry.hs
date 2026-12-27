@@ -27,6 +27,7 @@ module Echidna.Foundry
   , decodeExact
   , calldataOf
   , onlyCalls
+  , longer
   ) where
 
 import Control.Exception (bracket, throwIO)
@@ -136,6 +137,8 @@ data Clock = Clock
     -- ^ How far a reverted call was ahead: the next call waits so much longer
   , replaying :: IORef Bool
     -- ^ The waits of a start file have it already
+  , limits    :: (W256, W256)
+    -- ^ The longest wait that a core chooses
   , wentBack  :: IORef Int
     -- ^ How many reverted calls ended earlier than they began. A wait cannot do that
   }
@@ -169,7 +172,8 @@ newCore env number vm seed = do
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
   clock <- if env.cfg.campaignConf.foundryKeepsTimeOfReverts
-    then Just <$> (Clock <$> newIORef Nothing <*> newIORef (0, 0) <*> newIORef False <*> newIORef 0)
+    then Just <$> (Clock <$> newIORef Nothing <*> newIORef (0, 0) <*> newIORef False
+      <*> pure (env.cfg.txConf.maxTimeDelay, env.cfg.txConf.maxBlockDelay) <*> newIORef 0)
     else pure Nothing
   whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst) targets.callable
   tests <- traverse readIORef env.testRefs
@@ -370,8 +374,17 @@ nextCall foundry = do
     _ -> pure Nothing
   forM (join next) $ \(tx, calldata) -> do
     writeIORef foundry.worker.asked (Just (foundry.core, calldata))
-    (time, blocks) <- maybe (pure (0, 0)) (\clock -> atomicModifyIORef' clock.passed ((0, 0),)) foundry.clock
-    pure tx { delay = (fst tx.delay + time, snd tx.delay + blocks) }
+    case foundry.clock of
+      Nothing -> pure tx
+      Just clock -> do
+        (time, blocks) <- atomicModifyIORef' clock.passed ((0, 0),)
+        pure tx { delay = (longer (fst clock.limits) time (fst tx.delay), longer (snd clock.limits) blocks (snd tx.delay)) }
+
+-- | A wait with the time that passed in a reverted call. A wait over the limit is
+-- from a sequence that was kept with such time in it, and does not get it again:
+-- otherwise it would grow each time that a change of the sequence is kept.
+longer :: W256 -> W256 -> W256 -> W256
+longer limit time wait = if wait > limit then wait else wait + time
 
 -- | What has to see the state at the end of a call.
 atEnd :: FoundryCore -> Maybe (VM Concrete -> IO ())
