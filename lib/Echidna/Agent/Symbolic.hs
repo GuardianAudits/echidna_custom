@@ -20,10 +20,9 @@ import Control.Exception (finally)
 import Control.Monad (when, void, unless, forM_)
 import Control.Monad.Reader (runReaderT, liftIO, asks, MonadReader)
 import Control.Monad.State.Strict (runStateT, get, gets, MonadState, modify')
-import Control.Monad.Random.Strict (evalRandT, MonadRandom, RandT)
+import Control.Monad.Random.Strict (evalRandT, MonadRandom)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (MonadIO)
-import Control.Monad.Trans (lift)
 import System.Random (mkStdGen)
 import Data.IORef (IORef, writeIORef, readIORef)
 import Data.Foldable (foldlM)
@@ -60,9 +59,6 @@ import qualified Echidna.Types.Test as Test
 import Echidna.Types.Tx (Tx)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
 import Echidna.Worker (pushCampaignEvent, pushWorkerEvent)
-
-instance (MonadThrow m) => MonadThrow (RandT g m) where
-  throwM = lift . throwM
 
 data SymbolicAgent = SymbolicAgent
   { covSlot :: Int

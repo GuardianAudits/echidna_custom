@@ -4,7 +4,7 @@ import Control.Concurrent.STM (TChan, atomically, dupTChan, writeTChan)
 import Control.Monad.Reader (MonadReader, MonadIO, liftIO, ask)
 import Control.Monad.State.Strict(MonadState(..), gets)
 import Data.Aeson
-import Data.Text (unpack)
+import Data.Text (Text, unpack)
 import Data.Time (LocalTime)
 
 import Echidna.ABI (encodeSig)
@@ -117,8 +117,11 @@ ppWorkerEvent = \case
   where
     -- at the end too, and not beside the worker's number, for the same reason
     how = maybe "" $ \text -> " (" <> unpack text <> ")"
-    showTest test = case test.testType of
-      PropertyTest n _ -> n
-      AssertionTest _ n _ -> encodeSig n
-      CallTest n _ -> n
-      _ -> error "impossible"
+
+-- | The name of a test that can fail, for the log
+showTest :: EchidnaTest -> Text
+showTest test = case test.testType of
+  PropertyTest n _ -> n
+  AssertionTest _ n _ -> encodeSig n
+  CallTest n _ -> n
+  _ -> error "impossible"

@@ -36,6 +36,26 @@ What they share:
 
 Foundry workers also give each other what gets into their own corpus.
 
+### Failures
+
+hevm has the last word about every failure, but it can be fifty times slower than
+evm2, and a sequence that began at a saved state can have five times `seqLen` calls.
+So foundry workers go on, and two threads beside them do this work:
+
+1. evm2 finds a failure. The log says `Test ... fails in evm2, hevm checks the 280 calls`,
+   and the sequence lies in the folder `waiting` of the corpus folder.
+2. hevm runs it. If it fails there too, the test counts as failed, and the usual line
+   `falsified!` comes. If not, it goes to `unconfirmed` (see docs/cluster.md), and
+   the test stays open. Either way the file in `waiting` goes away.
+3. The sequence is made shorter: first without the calls that revert, then without
+   groups of calls, then without single ones, and at last with smaller arguments. The
+   attempts, up to `shrinkLimit`, run in evm2. hevm runs the result, and only a
+   result that fails there replaces the sequence before.
+
+`hevm has to confirm: 2` in the status line says how many failures wait. When the
+time is up, the campaign goes on until none waits and all are short. When it is
+stopped by hand, the files in `waiting` stay, and the next start runs them again.
+
 ## What they call
 
 The entry points of the suite, like echidna workers: the public functions of the

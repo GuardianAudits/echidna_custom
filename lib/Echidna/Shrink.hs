@@ -1,10 +1,11 @@
-module Echidna.Shrink (shrinkTest) where
+module Echidna.Shrink (shrinkTest, shrinkTestWith, removeReverts, replaceByNoCall, tidy) where
 
 import Control.Monad ((<=<))
-import Control.Monad.Catch (MonadThrow)
-import Control.Monad.Random.Strict (MonadRandom, getRandomR, uniform)
+import Control.Monad.Catch (MonadThrow(..))
+import Control.Monad.Random.Strict (MonadRandom, RandT, getRandomR, uniform)
 import Control.Monad.Reader.Class (MonadReader (ask), asks)
 import Control.Monad.State.Strict (MonadIO)
+import Control.Monad.Trans (lift)
 import Data.List qualified as List
 import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
@@ -20,13 +21,25 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (TestValue(..), EchidnaTest(..), TestState(..), isOptimizationTest)
 import Echidna.Types.Tx (Tx(..), hasReverted, isUselessNoCall, catNoCalls, TxCall(..))
 
+instance (MonadThrow m) => MonadThrow (RandT g m) where
+  throwM = lift . throwM
+
  -- | Top level function to shrink the complexity of the sequence of transactions once
 shrinkTest
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m)
   => VM Concrete
   -> EchidnaTest
   -> m (Maybe EchidnaTest)
-shrinkTest vm test = do
+shrinkTest = shrinkTestWith execTx
+
+-- | The same with another way to run a transaction
+shrinkTestWith
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m)
+  => (VM Concrete -> Tx -> m (result, VM Concrete))
+  -> VM Concrete
+  -> EchidnaTest
+  -> m (Maybe EchidnaTest)
+shrinkTestWith run vm test = do
   env <- ask
   case test.state of
     -- If we run out of tries to shrink, return the sequence as we have it
@@ -34,12 +47,11 @@ shrinkTest vm test = do
       pure $ Just test { state = Solved }
     Large i ->
       -- Start removing the reverts, if any
-      do  repro <- removeReverts vm test.reproducer
-          let rr = removeUselessNoCalls $ catNoCalls repro
+      do  rr <- tidy <$> removeReverts run vm test.reproducer
           -- Check if the sequence can be reduced, in practice this almost never fails
           -- since the canShrinkTx function is hard to enforce for all transactions in the sequence
           if length rr > 1 || any canShrinkTx rr then do
-            maybeShrunk <- shrinkSeq vm (checkETest test) test.value rr
+            maybeShrunk <- shrinkSeq run vm (checkETest test) test.value rr
             -- check if the shrunk sequence passes the test or not
             pure $ case maybeShrunk of
               -- the test still fails, let's create another test with the reduced sequence
@@ -67,34 +79,39 @@ removeUselessNoCalls :: [Tx] -> [Tx]
 removeUselessNoCalls = mapMaybe f
   where f tx = if isUselessNoCall tx then Nothing else Just tx
 
+-- | A sequence without waits that do nothing, and with those that follow each other as one
+tidy :: [Tx] -> [Tx]
+tidy = removeUselessNoCalls . catNoCalls
+
 -- | Given a VM and a sequence of transactions, execute each transaction except the last one.
 -- If a transaction reverts, replace it by a "NoCall" with the same parameters as the original call
 -- (e.g. same block increment timestamp and number)
-removeReverts :: (MonadIO m, MonadReader Env m, MonadThrow m) => VM Concrete -> [Tx] -> m [Tx]
-removeReverts _ [] = return []
-removeReverts vm txs = do
+removeReverts :: Monad m => (VM Concrete -> Tx -> m (result, VM Concrete)) -> VM Concrete -> [Tx] -> m [Tx]
+removeReverts _ _ [] = return []
+removeReverts run vm txs = do
   let (itxs, le) = (init txs, last txs)
-  ftxs <- removeReverts' vm itxs []
+  ftxs <- removeReverts' run vm itxs []
   return (ftxs ++ [le])
 
-removeReverts' :: (MonadIO m, MonadReader Env m, MonadThrow m) => VM Concrete -> [Tx] -> [Tx] -> m [Tx]
-removeReverts' _ [] ftxs = return $ reverse ftxs
-removeReverts' vm (t:txs) ftxs = do
-  (_, vm') <- execTx vm t
+removeReverts' :: Monad m => (VM Concrete -> Tx -> m (result, VM Concrete)) -> VM Concrete -> [Tx] -> [Tx] -> m [Tx]
+removeReverts' _ _ [] ftxs = return $ reverse ftxs
+removeReverts' run vm (t:txs) ftxs = do
+  (_, vm') <- run vm t
   if hasReverted vm'
-  then removeReverts' vm' txs (replaceByNoCall t: ftxs)
-  else removeReverts' vm' txs (t:ftxs)
+  then removeReverts' run vm' txs (replaceByNoCall t: ftxs)
+  else removeReverts' run vm' txs (t:ftxs)
 
 -- | Given a call sequence that solves some Echidna test, try to randomly
 -- generate a smaller one that still solves that test.
 shrinkSeq
   :: (MonadIO m, MonadRandom m, MonadReader Env m, MonadThrow m)
-  => VM Concrete
+  => (VM Concrete -> Tx -> m (result, VM Concrete))
+  -> VM Concrete
   -> (VM Concrete -> m (TestValue, VM Concrete))
   -> TestValue
   -> [Tx]
   -> m (Maybe ([Tx], TestValue, VM Concrete))
-shrinkSeq vm f v txs = do
+shrinkSeq run vm f v txs = do
   -- apply one of the two possible simplification strategies (shrunk or shorten) with equal probability
   txs' <- uniform =<< sequence [shorten, shrunk]
   -- remove certain type of "no calls"
@@ -110,7 +127,7 @@ shrinkSeq vm f v txs = do
   where
     check [] vm' = f vm'
     check (x:xs') vm' = do
-      (_, vm'') <- execTx vm' x
+      (_, vm'') <- run vm' x
       check xs' vm''
     -- | Simplify a sequence of transactions reducing the complexity of its arguments (using shrinkTx)
     -- and then reducing its sender (using shrinkSender)

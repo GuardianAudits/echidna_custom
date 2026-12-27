@@ -40,6 +40,13 @@ contract Stops is Failures {
     function echidna_zero() external view returns (bool) { return n != 4 || stale() == 0; }
 }
 
+// Fails in both after step(), in evm2 without it too: the shortest sequence of evm2 is none for hevm.
+contract Shorter is Failures {
+    bool stepped;
+    function step() external { stepped = true; }
+    function after_(uint256) external { if (stale() == 0 || stepped) emit AssertionFailed("after step"); }
+}
+
 // Before any call: evm2 has another answer than hevm to the first one, both have the same to the second.
 contract FromStart is Failures {
     function echidna_start() external view returns (bool) { return stale() != 0; }

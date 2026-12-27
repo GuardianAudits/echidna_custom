@@ -34,6 +34,7 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.ABI
 import Echidna.Cluster.Breaks (newCollector)
 import Echidna.Cluster.Setup (mkClusterEnv)
+import Echidna.HevmQueue (waitingFolder)
 import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
@@ -154,7 +155,10 @@ loadInitialCorpus env = do
     Just dir -> do
       reproducers <- find (dir </> "reproducers")
       coverage <- find (dir </> "coverage")
-      pure (reproducers ++ coverage)
+      -- failures that hevm had not seen when the last campaign was stopped
+      isThere <- doesDirectoryExist (dir </> waitingFolder)
+      unsure <- if isThere then find (dir </> waitingFolder) else pure []
+      pure (reproducers ++ unsure ++ coverage)
   where
   find dir = do
     files <- findTxs dir
@@ -207,6 +211,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
              , coverageSlots, deploymentSlot
              , slitherInfo, useColor
              , evm2
+             , hevmQueue = Nothing
              , hevmStopped
              , cluster = Nothing
              , breakCollector = Nothing

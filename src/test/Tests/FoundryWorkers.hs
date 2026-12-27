@@ -3,6 +3,7 @@ module Tests.FoundryWorkers (foundryWorkerTests) where
 
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, tryReadMVar)
 import Control.Concurrent.STM (newBroadcastTChanIO)
+import Control.Exception (finally)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad (forM_, replicateM, void, when)
 import Data.ByteString qualified as BS
@@ -19,18 +20,23 @@ import Data.Vector qualified as V
 import System.Directory (listDirectory)
 import System.FilePath (takeExtension, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
 import EVM.ABI (AbiType(..), AbiValue(..))
 import EVM.Types (Addr, Expr(ConcreteBuf), VM, VMResult(VMSuccess), VMType(Concrete))
 
+import Echidna (loadInitialCorpus)
 import Echidna.ABI (GenDict(..))
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Cluster.Minimizer (MinimizerResult(..), runMinimizer)
 import Echidna.Evm2 (tellResult)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Foundry
+import Echidna.HevmQueue (unsureTests, waitingFolder)
+import Echidna.Shorten (candidate, firstStage, withThreads)
+import Echidna.Test (checkETest)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), Env(..))
@@ -38,10 +44,11 @@ import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
-import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.World (World(..))
 import Echidna.UI.Report (ppTests, ppTroubles)
+import Echidna.Unconfirmed (askHevm)
 import Echidna.Config (defaultConfig)
 import Tests.Cores (prepare, prepareFor, prepareWith)
 
@@ -300,6 +307,50 @@ foundryWorkerTests = testGroup "Foundry workers"
         assertBool "the real failure is missing" $ "real" `elem` failed
         notes <- filter ((== ".md") . takeExtension) <$> listDirectory (dir </> "unconfirmed")
         assertBool "it was not kept" $ not (null notes)
+  , testCase "shortening tries groups of calls, then single ones" $ do
+      let calls = [ (tx NoCall) { call = SolCall (T.pack $ show n, []) } | n <- [1 .. 300 :: Int] ]
+          needed = [ (calls !! n).call | n <- [2, 170, 171, 299] ]
+          fails txs = all (`elem` ((.call) <$> txs)) needed
+          go tries txs stage = case candidate txs stage of
+            Nothing -> (tries :: Int, (.call) <$> txs)
+            Just (shorter, next) -> go (tries + 1) (if fails shorter then shorter else txs) next
+          (used, left) = go 0 calls (firstStage calls)
+      left @?= needed
+      assertBool (show used <> " attempts") $ used < 60
+  , withCores "hevm does not confirm what evm2 made shorter: the last confirmed sequence stays" $
+      withSystemTempDirectory "shorter" $ \dir -> do
+        (env, vm, dict) <- prepare "basic/engines-failures.sol" "Shorter" FastEvm $ \conf ->
+          (alone Foundry conf) { corpusDir = Just dir, shrinkLimit = 100 }
+        void $ agent env vm dict [] 3000
+        tests <- filter ((== "after_") . nameOfTest) <$> traverse readIORef env.testRefs
+        case tests of
+          [test] -> do
+            test.state @?= Solved
+            assertBool "the call that hevm needs is gone" $ SolCall ("step", []) `elem` ((.call) <$> test.reproducer)
+            (_, answer) <- askHevm env vm test.reproducer (fmap fst . checkETest test)
+            answer @?= Right (BoolValue False)
+          _ -> assertFailure "no such test"
+        notes <- filter ((== ".md") . takeExtension) <$> listDirectory (dir </> "unconfirmed")
+        texts <- traverse (readFile . ((dir </> "unconfirmed") </>)) notes
+        assertBool "no note about it" $ any ("does not confirm the shorter sequence" `isInfixOf`) texts
+  , withCores "a failure that hevm had not seen when the program was stopped is in a folder, and runs again" $
+      withSystemTempDirectory "waiting" $ \dir -> do
+        let campaign = prepare "cores/Foundry.sol" "Selfdestructs" FastEvm $ \conf -> (alone Foundry conf) { corpusDir = Just dir }
+        (env0, vm, dict) <- campaign
+        (env, stop) <- withThreads env0 vm
+        stop -- hevm looks at nothing
+        worker <- forkFinally (void $ work env vm dict { defSeed = 1 } [] 1000000) (const $ pure ())
+        let wait = unsureTests env >>= \unsure -> when (null unsure) $ threadDelay 5000 >> wait
+        timeout 60_000_000 wait >>= (@?= Just ())
+        killThread worker
+        failures env >>= (@?= [])
+        length <$> listDirectory (dir </> waitingFolder) >>= (@?= 1)
+        (again, _, _) <- campaign
+        corpus <- loadInitialCorpus again
+        length corpus @?= 1
+        void $ agent again vm dict corpus 1
+        failures again >>= (@?= ["many"])
+        listDirectory (dir </> waitingFolder) >>= (@?= [])
   ]
   where
   withCores name act = testCase name $ when Evm2.available act
@@ -344,7 +395,13 @@ namesOf :: Targets -> [Text]
 namesOf targets = sort [ name | ((_, signatures), _) <- targets.chosen, (name, _) <- toList signatures ]
 
 agent :: Env -> VM Concrete -> GenDict -> [(FilePath, IO (Maybe [Tx]))] -> Int -> IO WorkerState
-agent env vm dict corpus limit = do
+agent env0 vm dict corpus limit = do
+  (env, stop) <- withThreads env0 vm
+  work env vm dict corpus limit `finally` stop
+
+-- | The same without the threads that run hevm beside the worker.
+work :: Env -> VM Concrete -> GenDict -> [(FilePath, IO (Maybe [Tx]))] -> Int -> IO WorkerState
+work env vm dict corpus limit = do
   bus <- newBroadcastTChanIO
   stateRef <- newIORef initialWorkerState
   runAgent (FuzzerAgent 0 0 vm dict corpus limit stateRef True) bus env
@@ -358,13 +415,14 @@ covered env = (,) <$> readPrimVar env.coveragePoints <*> readPrimVar env.coverag
 callsOf :: Env -> IO [(Text, [Text])]
 callsOf env = do
   tests <- traverse readIORef env.testRefs
-  pure $ sort [ (name test.testType, [ called | Tx { call = SolCall (called, _) } <- test.reproducer ]) | test <- tests, didFail test ]
-  where
-  name = \case
-    AssertionTest _ (function, _) _ -> function
-    PropertyTest function _ -> function
-    CallTest function _ -> function
-    _ -> "another test"
+  pure $ sort [ (nameOfTest test, [ called | Tx { call = SolCall (called, _) } <- test.reproducer ]) | test <- tests, didFail test ]
+
+nameOfTest :: EchidnaTest -> Text
+nameOfTest test = case test.testType of
+  AssertionTest _ (function, _) _ -> function
+  PropertyTest function _ -> function
+  CallTest function _ -> function
+  _ -> "another test"
 
 -- | The functions with a failed assertion.
 failures :: Env -> IO [Text]

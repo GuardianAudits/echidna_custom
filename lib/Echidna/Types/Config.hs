@@ -29,6 +29,7 @@ import Echidna.SourceAnalysis.Literals (ProjectCode)
 import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
+import Echidna.Types.HevmQueue (HevmQueue)
 import Echidna.Types.InterWorker (Bus)
 import Echidna.Types.Solidity (SolConf)
 import Echidna.Types.Test (TestConf, EchidnaTest)
@@ -193,6 +194,8 @@ data Env = Env
   , bus :: Bus
 
   , testRefs :: [IORef EchidnaTest]
+  , hevmQueue :: Maybe HevmQueue
+    -- ^ What hevm has to run while foundry workers go on, see 'Echidna.Shorten.withThreads'
   , coverageRefInit :: IORef CoverageMap
   , coverageRefRuntime :: IORef CoverageMap
   -- | Number of covered pcs across both coverage maps, bumped when a pc's

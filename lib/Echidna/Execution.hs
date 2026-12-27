@@ -8,9 +8,9 @@ import Control.DeepSeq (force)
 import Control.Monad (when, unless, forM, forM_, foldM, join, void, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
-import Control.Monad.Reader (MonadReader, asks, liftIO, ask, local, runReaderT)
+import Control.Monad.Reader (MonadReader, ReaderT, asks, liftIO, ask, local, runReaderT)
 import Control.Monad.State.Strict
-  (MonadState(..), StateT(..), gets, MonadIO, modify')
+  (MonadState(..), StateT(..), evalStateT, gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
@@ -41,6 +41,7 @@ import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked)
 import Echidna.Exec
 import Echidna.Foundry (SavedState(..))
+import Echidna.HevmQueue (goesBeside, later, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
@@ -48,7 +49,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (Rules(invariants), nameOf)
+import Echidna.Types.Core (CoreKind(..), Rules(invariants), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -60,7 +61,7 @@ import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
 import Echidna.Types.World (World(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
-import Echidna.Worker (pushWorkerEvent)
+import Echidna.Worker (pushWorkerEvent, showTest)
 
 -- | Run all the transaction sequences from the corpus and accumulate campaign
 -- state. Can be used to minimize corpus as the final campaign state will
@@ -245,7 +246,8 @@ callseqWith coreRun origin publishState vm choices = do
   forM_ env.evm2 $ \evm2 -> if
     | isJust checked -> do
         ends <- liftIO $ reverse <$> readIORef endsRef
-        checkInHevm evm2 vm0 before made $ Just $ Run ends Nothing
+        kind <- gets (.core)
+        beside kind Nothing $ checkInHevm evm2 vm0 before made $ Just $ Run ends Nothing
     | not (null disputes) -> checkInHevm evm2 vm0 before made Nothing
     | otherwise -> pure ()
   forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length made)
@@ -410,7 +412,9 @@ failuresInHevm
 failuresInHevm txs vm = do
   env <- ask
   let lastCall = if null txs then Nothing else Just (last txs).call
-  tests <- forM env.testRefs $ \ref -> liftIO (readIORef ref) >>= \test ->
+  -- evm2 did find these, and their own sequences wait for hevm
+  unsure <- liftIO $ unsureTests env
+  tests <- forM (filter (`notElem` unsure) env.testRefs) $ \ref -> liftIO (readIORef ref) >>= \test ->
     if not (isOpen test) || otherFunction lastCall test then pure Nothing else do
       answer <- liftIO $ tryAny $ runReaderT (checkETest test vm) env
       -- another worker can have found a failure while hevm ran
@@ -555,7 +559,8 @@ askInvariants vm0 vm soFar = do
   slot <- gets (.covSlot)
   how <- gets (.nowRunning)
   let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
-  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) env.testRefs
+  unsure <- liftIO $ unsureTests env
+  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) $ filter (`notElem` unsure) env.testRefs
   let asked = Map.fromListWith (flip (<>))
         [ (addr, [(signature, (ref, test))]) | (ref, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests, signature `Set.member` env.world.invariants ]
   forM_ (Map.toList asked) $ \(addr, invariants) -> do
@@ -629,38 +634,55 @@ updateOpenTest
 updateOpenTest vm0 fastVm reproducer testRef test = do
   case test.state of
     Open -> do
-      slots <- asks (.coverageSlots)
-      slot <- gets (.covSlot)
-      (vm, testValue, vm') <- confirmed =<< checkETestWith (execQuestion (slots V.! slot)) test fastVm
-      void $ recordAnswer reproducer testRef test vm testValue vm'
+      env <- ask
+      waits <- liftIO $ (testRef `elem`) <$> unsureTests env
+      unless waits $ do
+        slot <- gets (.covSlot)
+        (value, vm') <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
+        kind <- gets (.core)
+        case env.evm2 of
+          Just evm2 | value == BoolValue False -> do
+            when (goesBeside env kind) $ pushWorkerEvent $ Log $
+              "Test " <> T.unpack (showTest test) <> " fails in evm2, hevm checks the " <> show (length reproducer) <> " calls"
+            -- the text now, so that no state of the EVM waits with it
+            let !fastSays = force $ says env value vm'
+            beside kind (Just (testRef, test, reproducer)) $ confirm (goesBeside env kind) evm2 value fastSays
+          -- a better value has to be known before the next one is compared with it
+          Just evm2 | IntValue _ <- value, better value -> beside Echidna Nothing $ confirm False evm2 value (says env value vm')
+          _ -> void $ recordAnswer reproducer testRef test fastVm value vm'
     _ ->
       -- not an open test, skip
       pure ()
   where
   -- What evm2 found counts only when hevm ends the whole sequence the same way.
-  confirmed (value, vm') = do
-    engine <- asks (.evm2)
-    let found = case value of
-          BoolValue ok -> not ok
-          IntValue _ -> True
-          _ -> False
-    case engine of
-      Just evm2 | found && better value -> do
-        env <- ask
-        (hevm, answer) <- liftIO $ askHevm env vm0 reproducer $ \vm -> (vm,) <$> checkETest test vm
-        let says v end = "value " <> show v <> ", " <> describeFailure (failedCall env.dapp end.logs end)
-            dispute hevmSays = liftIO $ keepFirst env evm2 Dispute
-              { cause = "hevm does not confirm the failure of " <> show test.testType
-              , says = ["evm2: " <> says value vm', "hevm: " <> hevmSays], vm0, txs = reproducer, hevm, fast = Nothing }
-        case answer of
-          Left why -> (fastVm, NoValue, vm') <$ dispute why
-          Right (vm, (value', vm'')) -> do
-            unless (value' == value) $ dispute (says value' vm'')
-            pure (vm, value', vm'')
-      _ -> pure (fastVm, value, vm')
+  confirm alone evm2 value fastSays = do
+    env <- ask
+    (hevm, answer) <- liftIO $ askHevm env vm0 reproducer $ \vm -> (vm,) <$> checkETest test vm
+    let dispute hevmSays = do
+          liftIO $ keepFirst env evm2 Dispute
+            { cause = "hevm does not confirm the failure of " <> show test.testType
+            , says = ["evm2: " <> fastSays, "hevm: " <> hevmSays], vm0, txs = reproducer, hevm, fast = Nothing }
+          -- a worker that waited does this at the end of its sequence
+          when alone $ checkInHevm evm2 vm0 [] reproducer Nothing
+    case answer of
+      Left why -> dispute why
+      Right (vm, (value', vm'')) -> do
+        unless (value' == value) $ dispute (says env value' vm'')
+        void $ recordAnswer reproducer testRef test vm value' vm''
+  says env v end = "value " <> show v <> ", " <> describeFailure (failedCall env.dapp end.logs end)
   better value = case (value, test.value) of
     (IntValue new, IntValue old) -> new > old
     _ -> True
+
+-- | Let hevm do something of which a worker of this kind needs no answer, beside
+-- the worker if it is a foundry worker, see 'later'.
+beside
+  :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
+  => CoreKind -> Maybe (IORef EchidnaTest, EchidnaTest, [Tx]) -> StateT WorkerState (ReaderT Env IO) () -> m ()
+beside kind failure work = do
+  env <- ask
+  worker <- get
+  liftIO $ later env kind failure $ runReaderT (evalStateT work worker) env
 
 -- | What the answer of an open test changes: a failure or a better value. It is
 -- told once, by the worker that was first. 'False' when nothing changed.

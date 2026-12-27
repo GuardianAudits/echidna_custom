@@ -12,9 +12,8 @@ import Control.Exception (finally)
 import Control.Monad (forM, foldM, replicateM, void, forM_, unless, when)
 import Control.Monad.Reader (runReaderT, liftIO, asks, MonadReader, ask)
 import Control.Monad.State.Strict (runStateT, get, gets, modify', MonadState)
-import Control.Monad.Random.Strict (evalRandT, MonadRandom, RandT, getRandom, getRandomR)
+import Control.Monad.Random.Strict (evalRandT, MonadRandom, getRandom, getRandomR)
 import Control.Monad.Catch (MonadThrow(..))
-import Control.Monad.Trans (lift)
 import Control.Monad.IO.Class (MonadIO)
 import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
@@ -45,6 +44,8 @@ import Echidna.Execution (CoreRun(..), replayCorpus, replayCorpusWith, callseqDe
 import Echidna.Foundry (FoundryCore, Start(..), afterCall, atEnd, beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.HevmQueue (isShortenedLater)
+import Echidna.Shorten (waitUntilDone)
 import Echidna.Shrink (shrinkTest)
 import Echidna.Transaction (genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
@@ -62,9 +63,6 @@ import Echidna.Types.Tx (Tx, TxResult(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
 import qualified Echidna.Types.Worker as Worker
 import Echidna.Worker (pushWorkerEvent, pushCampaignEvent)
-
-instance (MonadThrow m) => MonadThrow (RandT g m) where
-  throwM = lift . throwM
 
 data FuzzerAgent = FuzzerAgent
   { fuzzerId :: Int
@@ -165,7 +163,8 @@ fuzzerLoop foundry callback vm testLimit bus = do
   run = do
     checkMessages
 
-    testRefs <- asks (.testRefs)
+    env <- ask
+    let testRefs = env.testRefs
     tests <- liftIO $ traverse readIORef testRefs
     CampaignConf{stopOnFail, shrinkLimit} <- asks (.cfg.campaignConf)
     ncalls <- gets (.ncalls)
@@ -190,7 +189,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
          callback >> pure FastFailed
 
        -- we shrink first before going back to fuzzing
-       | any (toShrink workerId shrinkLimit) tests ->
+       | any (toShrink env workerId shrinkLimit) tests ->
          shrinkTests vm >> callback >> run
 
        -- no shrinking work, fuzz
@@ -205,7 +204,9 @@ fuzzerLoop foundry callback vm testLimit bus = do
          callback >> run
 
        -- no more work to do, means we reached the test limit, exit
-       | otherwise ->
+       | otherwise -> do
+         core <- gets (.core)
+         when (core == Foundry) $ liftIO $ waitUntilDone env
          callback >> pure TestLimitReached
 
   fuzz = case foundry of
@@ -269,10 +270,10 @@ fuzzerLoop foundry callback vm testLimit bus = do
        _ -> pure ()
 
 -- | Is it for this worker to shrink the test further? We shrink only tests
--- which were solved on this worker.
-toShrink :: Int -> Int -> EchidnaTest -> Bool
-toShrink worker shrinkLimit test = case test.state of
-  Large n | test.workerId == Just worker -> n < shrinkLimit
+-- which were solved on this worker. Those of a foundry worker another thread shrinks.
+toShrink :: Env -> Int -> Int -> EchidnaTest -> Bool
+toShrink env worker shrinkLimit test = case test.state of
+  Large n | test.workerId == Just worker && not (isShortenedLater env test) -> n < shrinkLimit
   _ -> False
 
 -- | One round of shrinking for the tests of this worker
@@ -281,8 +282,9 @@ shrinkTests
   => VM Concrete -> m ()
 shrinkTests vm = do
   wid <- gets (.workerId)
+  env <- ask
   updateTests $ \test -> do
-    if test.workerId == Just wid then do
+    if test.workerId == Just wid && not (isShortenedLater env test) then do
       asks (.cluster) >>= mapM_ (`countShrink` test)
       shrinkTest vm test
     else
@@ -420,8 +422,9 @@ replayAsRuns callback vm core corpus = do
   shrinkOwn = do
     limit <- asks (.cfg.campaignConf.shrinkLimit)
     worker <- gets (.workerId)
-    tests <- asks (.testRefs) >>= liftIO . traverse readIORef
-    when (any (toShrink worker limit) tests) $ shrinkTests vm >> callback >> shrinkOwn
+    env <- ask
+    tests <- liftIO $ traverse readIORef env.testRefs
+    when (any (toShrink env worker limit) tests) $ shrinkTests vm >> callback >> shrinkOwn
 
 -- | The corpus of this worker's kind
 ownCorpus :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Corpus

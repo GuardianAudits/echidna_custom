@@ -42,6 +42,8 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Agent.Symbolic (SymbolicAgent(..))
 import Echidna.MCP (runStreamableMCPServer)
 import Echidna.Onchain (showError)
+import Echidna.HevmQueue (hasWaiting, unsureTests, waitingFolder)
+import Echidna.Shorten (withThreads)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
@@ -77,7 +79,19 @@ ui
   -> Maybe Text
   -> m [WorkerState]
 ui vm dict initialCorpus cliSelectedContract = do
-  env <- ask
+  (env, stopBeside) <- liftIO . flip withThreads vm =<< ask
+  local (const env) $ campaign env stopBeside vm dict initialCorpus cliSelectedContract
+
+campaign
+  :: (MonadCatch m, MonadReader Env m, MonadUnliftIO m)
+  => Env
+  -> IO () -- ^ Ends what runs beside the workers, see 'withThreads'
+  -> VM Concrete
+  -> GenDict
+  -> [(FilePath, IO (Maybe [Tx]))]
+  -> Maybe Text
+  -> m [WorkerState]
+campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
   conf <- asks (.cfg)
   terminalPresent <- liftIO isTerminal
 
@@ -108,7 +122,7 @@ ui vm dict initialCorpus cliSelectedContract = do
 
   let spawnWorkers =
         forM (zip corpusChunks [0..(nworkers-1)]) $
-          liftIO . uncurry (spawnWorker env perWorkerTestLimit)
+          liftIO . uncurry (spawnWorker perWorkerTestLimit)
 
   case effectiveMode of
     Interactive -> do
@@ -180,10 +194,13 @@ ui vm dict initialCorpus cliSelectedContract = do
         void $ app uiState { campaignWidget = initialCampaignWidget }
 
       -- Exited from the UI, stop the workers, not needed anymore
+      -- first the threads beside them: what these find has to be written too
+      liftIO $ stopBeside >> noteWaiting env
       stopWorkers workers
 
       -- wait for all events to be processed
       forM_ [uiEventsForwarderStopVar, corpusSaverStopVar] takeMVar
+      liftIO stopBeside
 
       liftIO $ killThread ticker
 
@@ -206,6 +223,9 @@ ui vm dict initialCorpus cliSelectedContract = do
       -- Handles ctrl-c
       liftIO $ forM_ [sigINT, sigTERM] $ \sig ->
         let handler _ = do
+              -- first the threads beside them: what these find has to be written too
+              stopBeside
+              noteWaiting env
               stopWorkers workers
               void $ tryPutMVar serverStopVar ()
         in installHandler sig handler
@@ -232,6 +252,7 @@ ui vm dict initialCorpus cliSelectedContract = do
 
       -- wait for all events to be processed
       forM_ [uiEventsForwarderStopVar, corpusSaverStopVar] takeMVar
+      liftIO stopBeside
 
       liftIO $ killThread ticker
 
@@ -251,7 +272,7 @@ ui vm dict initialCorpus cliSelectedContract = do
 
   where
 
-  spawnWorker env testLimit corpusChunk workerId = do
+  spawnWorker testLimit corpusChunk workerId = do
     stateRef <- newIORef initialWorkerState
     let bus = env.bus
 
@@ -290,7 +311,8 @@ ui vm dict initialCorpus cliSelectedContract = do
           case stopReason of
             TimeLimitReached | workerType == FuzzWorker -> do
               tests <- traverse readIORef env.testRefs
-              when (any needsShrinking tests) $ void $ do
+              waits <- hasWaiting env
+              when (waits || any needsShrinking tests) $ void $ do
                 -- a state of its own: the agent starts from an empty one, and
                 -- the calls and logical coverage of the campaign must stay
                 shrinkRef <- newIORef initialWorkerState
@@ -305,6 +327,14 @@ ui vm dict initialCorpus cliSelectedContract = do
   -- | Get a snapshot of all worker states
   workerStates workers =
     forM workers $ \(_, stateRef) -> readIORef stateRef
+
+-- | When the program is stopped: say where the failures are that hevm has not seen.
+noteWaiting :: Env -> IO ()
+noteWaiting env = do
+  unsure <- length <$> unsureTests env
+  when (unsure > 0) $ pushCampaignEvent env $ Failure $
+    "stopped before hevm could confirm " <> show unsure <> " failures of evm2, "
+      <> maybe "and there is no corpusDir to keep them in" (\dir -> "they are in " <> dir <> "/" <> waitingFolder <> " and run again at the next start") env.cfg.campaignConf.corpusDir
 
  -- | Order the workers to stop immediately
 stopWorkers :: MonadIO m => [(ThreadId, IORef WorkerState)] -> m ()
@@ -481,6 +511,7 @@ statusLine env states lastUpdateRef = do
   clusterPart <- maybe (pure "") (fmap (", " <>) . clusterStatus) env.cluster
   breaksPart <- maybe (pure "") (fmap ((", " <>) . unpack) . atomically . breakSummary) env.breakCollector
 
+  unsure <- length <$> unsureTests env
   troubles <- ppTroubles env states
 
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)
@@ -489,6 +520,7 @@ statusLine env states lastUpdateRef = do
     <> ", cov: " <> show points
     <> ", corpus: " <> corpusSizes
     <> maybe "" (", " <>) (ppFoundryCores env states)
+    <> (if unsure == 0 then "" else ", hevm has to confirm: " <> show unsure)
     <> shrinkingPart
     <> ", gas/s: " <> show gasPerSecond
     <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)
