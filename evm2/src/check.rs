@@ -1,8 +1,11 @@
-//! Checks after a call: questions to the state as it is now, of which nothing stays.
+//! Checks after a call: questions to the state as it is now, of which nothing stays. One that would
+//! repeat its last answer is not made again, see `passed.rs`.
 use crate::{
     Block, Machine, Tx, Unsupported,
     ffi::{Reader, Writer, give, not_done, read_block, reader, replace, write_logs},
+    passed::Inputs,
 };
+use alloy_primitives::{Address, U256};
 use evm2::interpreter::InstrStop;
 use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::atomic::Ordering};
 
@@ -42,17 +45,36 @@ pub unsafe extern "C" fn evm2_machine_check(
 fn check(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
     let block = read_block(&mut input);
     let (sender, target, gas, gas_price) = (input.address(), input.address(), input.u64(), input.word());
+    let mut passed = std::mem::take(&mut machine.passed);
+    passed.start(Inputs { block, sender, target, gas, gas_price });
+
     let count = input.u64();
     let mut out = Writer(vec![0, count]);
     for _ in 0..count {
-        let tx = Tx { sender, target, gas, gas_price, input: input.bytes(), value: Default::default() };
-        write_check(&mut out, machine, block, tx);
+        let input = input.bytes();
+        if let Some(answer) = passed.repeated(machine, &input) {
+            out.0.extend(answer);
+            continue;
+        }
+        let start = out.0.len();
+        let tx = Tx { sender, target, gas, gas_price, input: input.clone(), value: Default::default() };
+        let loaded = write_check(&mut out, machine, block, tx);
+        passed.record(machine, input, loaded, &out.0[start..]);
     }
+    machine.passed = passed;
     out
 }
 
-fn write_check(out: &mut Writer, machine: &mut Machine, block: Block, tx: Tx) {
-    match machine.call(block, tx, true) {
+/// Gives the keys of what the check loaded if it returned and its answer depends on nothing else.
+fn write_check(out: &mut Writer, machine: &mut Machine, block: Block, tx: Tx) -> Option<Vec<(Address, Vec<U256>)>> {
+    assert!(!machine.waiting, "keep or discard the last call first");
+    let result = machine.attempt(block, &tx, true, &|| None);
+    let returned = result.as_ref().is_ok_and(|done| done.stop.is_success());
+    let repeatable = returned && !machine.watcher().creates;
+    let state = machine.evm.state_mut();
+    let loaded = repeatable.then(|| state.loaded_accounts().map(|(a, keys)| (*a, keys.copied().collect())).collect());
+    state.clear_transaction_state();
+    match result {
         Ok(done) => {
             out.u64((done.stop == InstrStop::Revert) as u64);
             out.bytes(&done.output);
@@ -67,13 +89,14 @@ fn write_check(out: &mut Writer, machine: &mut Machine, block: Block, tx: Tx) {
             out.0.extend(not_done(why).0);
         }
     }
+    loaded
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Account, Base, ffi::*};
-    use alloy_primitives::{Address, Bytes, U256, hex};
+    use alloy_primitives::{Bytes, hex};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use std::sync::Arc;
 

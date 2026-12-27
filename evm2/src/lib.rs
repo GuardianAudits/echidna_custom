@@ -9,6 +9,7 @@ mod exchange;
 mod ffi;
 #[cfg(feature = "foundry")]
 pub mod observed;
+mod passed;
 pub mod probe;
 #[cfg(feature = "referee")]
 pub mod referee;
@@ -190,6 +191,8 @@ struct Watcher {
     abort: Option<Unsupported>,
     /// Only the answer matters. Then nobody looks at the coverage, which takes a third of the time.
     asking: bool,
+    /// The call created a contract or tried to.
+    creates: bool,
     /// Frames started in this run.
     started: u32,
     /// Frames of this run that stopped with an error at an instruction that
@@ -238,7 +241,7 @@ impl Watcher {
 
     /// Before a run of a call.
     fn begin(&mut self) {
-        (self.started, self.stepping) = (0, false);
+        (self.started, self.stepping, self.creates) = (0, false, false);
         self.lost.clear();
         // a run that was given up leaves frames that never ended
         self.frames.iter_mut().for_each(|frame| frame.running = false);
@@ -554,6 +557,7 @@ impl Inspector<T> for Watcher {
     }
 
     fn create(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
+        self.creates = true;
         let sender = (message.depth > 0).then(|| self.take_prank(message.depth - 1)).flatten()?;
         let address = if message.kind == MessageKind::Create2 {
             let hash = keccak256(interp.host().message_input(message));
@@ -649,7 +653,7 @@ fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
 }
 
 /// The block as the contracts see it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Block {
     pub number: U256,
     pub timestamp: U256,
@@ -689,6 +693,8 @@ pub struct Machine {
     /// Watches the call beside `watcher`, see `Machine::call_probed`.
     probe: Option<Box<dyn probe::Probe>>,
     isolated: probe::Isolated,
+    /// The checks that need not be made again.
+    passed: passed::PassedChecks,
     /// What `evm` reads from.
     db: Db,
     /// A call is running.
@@ -721,6 +727,7 @@ impl Machine {
             accesses: None,
             abort: None,
             asking: false,
+            creates: false,
             started: 0,
             lost: Vec::new(),
             find: Vec::new(),
@@ -740,6 +747,7 @@ impl Machine {
             waiting: false,
             probe: None,
             isolated: Default::default(),
+            passed: Default::default(),
             db,
             busy: Default::default(),
             stack: stack::Stack::new(),
