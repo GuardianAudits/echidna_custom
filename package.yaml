@@ -172,6 +172,7 @@ tests:
     source-dirs: src/test
     dependencies:
       - async
+      - base16-bytestring
       - bytestring
       - data-dword
       - echidna

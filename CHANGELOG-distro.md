@@ -20,7 +20,8 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Fixed
 
-* A call that hevm cannot run, for example one to the precompiled contracts 0x0b to 0x11, no longer ends the worker, of any kind and with both engines. It counts as reverted. The log tells it at the 1st, 10th, 100th... time and the status line has their number: `calls hevm cannot run`. A failure that hevm cannot confirm for that reason is kept in the folder `unconfirmed`. In the constructor and `setUp` it is an error as before
+* hevm runs calls to the precompiled contracts 0x0a to 0x11 (blobs and BLS12-381), with the code that evm2 has for them, also with `engine: hevm`. Before, such a call ended the worker or counted as reverted, and no failure behind one could be confirmed. They cost as much as in evm2 now. A build without evm2 still cannot run them: there the call counts as reverted, as in the next line
+* A call that hevm cannot run no longer ends the worker, of any kind and with both engines. It counts as reverted. The log tells it at the 1st, 10th, 100th... time and the status line has their number: `calls hevm cannot run`. A failure that hevm cannot confirm for that reason is kept in the folder `unconfirmed`. In the constructor and `setUp` it is an error as before
 * A coverage report at the end that does not fit into the memory is left out with a message, and the program goes on. Before, it ended there. The corpus is saved before the reports
 * A worker that ended with an error is named at the end of the status line, with the error: `DEAD WORKERS: 3 (...)`. `--cluster-status` shows it beside the state of the shard
 * A failure that only hevm sees is reported with evm2 too, when the sequence is one of those that run in hevm as well. Before, it was at most a line about the difference

@@ -10,6 +10,7 @@ mod ffi;
 #[cfg(feature = "foundry")]
 pub mod observed;
 mod passed;
+mod precompiles;
 pub mod probe;
 #[cfg(feature = "referee")]
 pub mod referee;

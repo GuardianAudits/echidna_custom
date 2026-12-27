@@ -164,14 +164,21 @@ contract Divides {
     function invariant_share() external { require(1 / sum <= 1); }
 }
 
+// hevm cannot replace the code of a contract that is just being made.
+contract Etches {
+    constructor(address vm) {
+        vm.call(abi.encodeWithSignature("etch(address,bytes)", address(this), hex"00"));
+    }
+}
+
 // Calls that no engine here can run: evm2 leaves them to hevm because it does not
-// know the cheatcode, and hevm lacks some of the precompiled contracts.
-contract Precompiled {
+// know the cheatcode, and most of them stop hevm.
+contract Impossible {
     address constant vm = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
     uint256 count;
 
     function ask(uint8 n) external {
-        address(uint160(n % 0x11 + 1)).call("");
+        if (n % 8 != 0) new Etches(vm);
         vm.call(abi.encodeWithSignature("noSuchCheatcode()"));
     }
     function plain() external { count++; }

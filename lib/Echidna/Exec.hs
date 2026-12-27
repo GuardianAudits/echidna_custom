@@ -42,7 +42,6 @@ import UnliftIO.Exception (tryAny)
 import EVM (bytecode, replaceCodeOfSelf, loadContract, exec1, clearTStorages, currentContract)
 import EVM.ABI
 import EVM.Dapp (DappInfo(..))
-import EVM.Effects (defaultConfig)
 import EVM.Exec (exec, vmForEthrunCreation)
 import EVM.Fetch qualified
 import EVM.Format (hexText, showTraceTree)
@@ -53,6 +52,7 @@ import EVM.Types hiding (Env, Gas)
 import Echidna.ABI (abiCalldata, encodeSig)
 import Echidna.Events (emptyEvents)
 import Echidna.Evm2 (askAll, askEvm2, callEvm2, callName, countsIn, judgeIn, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
+import Echidna.Evm2.Precompiles (hevmSettings)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom, showError)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeProgram, codeTypeOf, lookupUsingCodehashOrInsert)
@@ -291,7 +291,7 @@ execTxOrThrow
   -> Tx
   -> m (VMResult Concrete, VM Concrete)
 execTxOrThrow vm tx = do
-  (res, vm') <- runStateT (execTxWith (fromEVM (exec defaultConfig)) tx) (resetTxTransientState vm)
+  (res, vm') <- runStateT (execTxWith (fromEVM (exec hevmSettings)) tx) (resetTxTransientState vm)
   pure (res, clearTxBookkeeping vm')
 
 resetTxTransientState :: VM Concrete -> VM Concrete
@@ -519,7 +519,7 @@ execTxInHevm observe slot tx = do
 
       -- | Execute one instruction on the EVM
       stepVM :: VM Concrete -> IO (VM Concrete)
-      stepVM = stToIO . execStateT (exec1 defaultConfig)
+      stepVM = stToIO . execStateT (exec1 hevmSettings)
 
 -- | Add current location to the CoverageMap
 addCoverage

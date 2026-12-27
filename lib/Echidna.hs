@@ -23,12 +23,13 @@ import System.IO (stderr, stdout, hPutStrLn)
 import EVM (cheatCode)
 import EVM.ABI (AbiValue(AbiAddress))
 import EVM.Dapp (DappInfo(..), dappInfo)
-import EVM.Effects (TTY(..), ReadConfig(..), defaultConfig)
+import EVM.Effects (TTY(..), ReadConfig(..))
 import EVM.Fetch qualified
 import EVM.Solidity (BuildOutput(..), Contracts(Contracts), Method(..), Mutability(..), SolcContract(..))
 import EVM.Types hiding (Env)
 
 import Echidna.Evm2 (newEvm2)
+import Echidna.Evm2.Precompiles (hevmSettings)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.ABI
 import Echidna.Cluster.Breaks (newCollector)
@@ -165,7 +166,7 @@ instance TTY IO where
   writeErr = liftIO . hPutStrLn stderr . T.unpack
 
 instance ReadConfig IO where
-  readConfig = pure defaultConfig
+  readConfig = pure hevmSettings
 
 mkEnv :: EConfig -> BuildOutput -> [EchidnaTest] -> World -> Maybe SlitherInfo -> IO Env
 mkEnv cfg buildOutput tests world slitherInfo = do

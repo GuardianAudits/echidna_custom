@@ -88,6 +88,7 @@
               ./nix/patches/hevm-memory-geometric-growth.patch
               ./nix/patches/hevm-no-concrete-keccak-set.patch
               ./nix/patches/hevm-touched-accounts-set.patch
+              ./nix/patches/hevm-more-precompiles.patch
             ] ++ extraPatches;
           }) { secp256k1 = pkgs.secp256k1; })
           ([

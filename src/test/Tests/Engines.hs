@@ -3,7 +3,10 @@ module Tests.Engines (engineTests) where
 
 import Control.Concurrent.STM (readTVarIO)
 import Control.Monad (forM, forM_, unless)
-import Data.Aeson (eitherDecodeFileStrict)
+import Data.Aeson (FromJSON(..), eitherDecodeFileStrict, withObject, (.:))
+import Data.Aeson.Types (Parser)
+import Data.ByteString (ByteString)
+import Data.ByteString.Base16 qualified as BS16
 import Data.Foldable (toList)
 import Data.IORef (readIORef)
 import Data.List (isInfixOf, isPrefixOf)
@@ -13,6 +16,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, listToMaybe)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Text (Text)
+import Data.Text.Encoding (encodeUtf8)
 import Data.Vector.Unboxed qualified as VU
 import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, (</>), (<.>))
@@ -23,7 +27,7 @@ import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import EVM.ABI (AbiValue(..))
 import EVM.Dapp (DappInfo(..))
 import EVM.Solidity (CodeType)
-import EVM.Types (W256)
+import EVM.Types (Addr, W256)
 
 import Common (overrideQuiet, passed, runContract, runContractOn, solcV, solved, testConfig, testContractNamed, withSolcVersion)
 import Echidna (loadInitialCorpus)
@@ -238,6 +242,18 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
         -- metadata and without the argument
         (show engine, Map.size known, (.len) <$> Map.elems unknown) @?= (show engine, 2, [81, 81])
   , sameInBoth "constructor arguments, hevm and evm2 the same" "basic/engines-arguments.sol" "Arguments" $ \_ _ -> pure ()
+  , testCase "known answers of the precompiles that hevm asks evm2 for" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+      known <- either assertFailure pure =<< eitherDecodeFileStrict "basic/precompiles.json"
+      conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/engines-compare.yaml"
+      let calls = concatMap precompileCalls known
+          with engine = conf { campaignConf = conf.campaignConf { engine, testLimit = 0 } } :: EConfig
+      List.nub (map (.address) known) @?= [0x0a .. 0x11]
+      forM_ [Hevm, CompareEngines] $ \engine -> do
+        (env, _) <- runContractOn [("", calls <> [call "all_finished" (fromIntegral $ length calls)])] "basic/precompiles.sol" (Just "Precompiles") (with engine) FuzzWorker
+        failures <- failed env
+        assertBool (show engine <> ": " <> show failures) $ null failures
+        different <- noted "DIFFERENT" (env, error "not used")
+        assertBool "the engines differ" $ not different
   , run "constructor arguments, both engines" "basic/engines-arguments.sol" "Arguments" "basic/engines-compare.yaml"
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
@@ -248,6 +264,43 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
     testContractNamed name file (Just contract) (Just (>= solcV (0,8,25))) (Just config) False FuzzWorker
   call0 name = basicTx name [] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
   call name n = basicTx name [AbiUInt 256 n] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
+
+-- | An answer that a precompile must give: a failure when there is no output.
+data KnownAnswer = KnownAnswer
+  { name :: String
+  , address :: Addr
+  , input :: ByteString
+  , output :: Maybe ByteString
+  , gas :: W256
+  }
+
+instance FromJSON KnownAnswer where
+  parseJSON = withObject "KnownAnswer" $ \o -> KnownAnswer
+    <$> o .: "name"
+    <*> (fromIntegral <$> (o .: "address" :: Parser Int))
+    <*> (hex <$> o .: "input")
+    <*> (fmap hex <$> o .: "output")
+    <*> (fromIntegral <$> (o .: "gas" :: Parser Int))
+    where hex = either error id . BS16.decode . encodeUtf8
+
+-- | The calls of precompiles.sol that check an answer: with more than enough gas;
+-- and when it works, with just enough, with one too few, and with too much room
+-- for the output. A call that fails takes all the gas it got.
+precompileCalls :: KnownAnswer -> [Tx]
+precompileCalls known = case known.output of
+  Nothing -> [ask 200000 "" False 200000]
+  Just output ->
+    [ ask 1000000 output True known.gas
+    , ask known.gas output True known.gas
+    , ask (known.gas - 1) "" False (known.gas - 1)
+    , call "askShort" [AbiAddress known.address, AbiBytesDynamic known.input]
+    ]
+  where
+  ask :: W256 -> ByteString -> Bool -> W256 -> Tx
+  ask given output works cost = call "ask"
+    [ AbiAddress known.address, number given, AbiBytesDynamic known.input, AbiBool works, AbiBytesDynamic output, number cost ]
+  call name args = basicTx name args 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)
+  number = AbiUInt 256 . fromIntegral
 
 -- | The contract with failures that only one engine sees, for one mode of tests.
 failuresConf :: String -> IO EConfig

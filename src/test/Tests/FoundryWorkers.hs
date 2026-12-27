@@ -244,7 +244,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       failures env >>= (@?= [])
   , withCores "a call that hevm cannot run ends no worker" $
       forM_ [(FastEvm, [Foundry]), (FastEvm, []), (Hevm, [])] $ \(engine, cores) -> do
-        (env, vm, dict) <- prepare "cores/Foundry.sol" "Precompiled" engine $ \conf -> (alone Foundry conf) { cores, shrinkLimit = 0 }
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "Impossible" engine $ \conf -> (alone Foundry conf) { cores, shrinkLimit = 0 }
         state <- agent env vm dict { defSeed = 1 } [] 5000
         stopped <- readIORef env.hevmStopped
         assertBool ("only " <> show stopped <> " calls") $ stopped > 100
