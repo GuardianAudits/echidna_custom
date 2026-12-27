@@ -53,7 +53,7 @@ import Echidna.Transaction (changeTx, genTx)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
-import Echidna.Types.Cluster (SequenceOrigin(Generated))
+import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), Keep(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
@@ -327,6 +327,21 @@ coreTests = testGroup "Kinds of workers"
         Map.keys <$> failures "Waits" engine Echidna >>= (@?= [])
         others <- Map.keys <$> failures "Properties" engine Echidna
         filter (/= "invariant_asserts") others @?= []
+  , testCase "a sequence ends when a test fails that had not failed" $ when Evm2.available $ do
+      let adds = replicate 8 (call "add" 1) { call = SolCall ("add", [AbiUInt 8 1]) }
+          callsOf rules origin = do
+            campaign@(_, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" FastEvm $ \conf -> conf { cores = [Medusish], workers = Just 1 }
+            asWorker rules campaign $ replicateM 4 $ do
+              before <- gets (.ncalls)
+              void $ callseqFrom origin (pure ()) vm adds
+              after <- gets (.ncalls)
+              pure $ after - before - 1 -- the state before the first call counts too
+          medusish = rulesOf Medusish
+      -- one property fails after three calls, one after four and one after five
+      callsOf medusish Generated >>= (@?= [3, 4, 5, 8])
+      callsOf medusish { endAtFailure = False } Generated >>= (@?= [8, 8, 8, 8])
+      -- the corpus is there to reach again what it reached before
+      callsOf medusish StartupCorpus >>= (@?= [8, 8, 8, 8])
   , testCase "what the dictionary has at the start" $ do
       -- the constants of the source: a number, itself and negated, and no neighbours
       let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"

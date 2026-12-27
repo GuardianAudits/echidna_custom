@@ -98,6 +98,9 @@ data Rules = Rules
   , invariants  :: !(Maybe Int)
     -- ^ With a number the invariants, see 'failsOn', are asked after every
     -- so many calls of a sequence and after its last one. With 0 only then.
+  , endAtFailure :: !Bool
+    -- ^ Whether a sequence ends with the call after which a test failed that
+    -- had not failed before
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -113,6 +116,7 @@ rulesOf Echidna = Rules
   , build = EchidnaMutators
   , choose = AllAlike
   , invariants = Nothing
+  , endAtFailure = False
   }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
@@ -126,6 +130,7 @@ rulesOf Medusish = Rules
   , build = MedusaStrategies  -- fuzzing/fuzzer_worker_sequence_generator.go:376-480
   , choose = MedusaChoice     -- fuzzing/fuzzer_worker_sequence_generator.go:282-304
   , invariants = Just 1       -- fuzzing/test_case_property_provider.go:265-298
+  , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
   }
 
 -- | The names for `switchesOff`. Each sets one rule back to that of an
@@ -143,6 +148,7 @@ switches =
   , ("medusaStrategies", \rules -> rules { build = echidna.build })
     -- together, for a function has to be either chosen or asked
   , ("medusaFunctions",  \rules -> rules { choose = echidna.choose, invariants = echidna.invariants })
+  , ("endAtFailure",     \rules -> rules { endAtFailure = echidna.endAtFailure })
   ]
   where echidna = rulesOf Echidna
 

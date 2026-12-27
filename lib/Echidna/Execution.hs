@@ -5,7 +5,7 @@ module Echidna.Execution where
 
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
-import Control.Monad (when, unless, forM, forM_, foldM, join, zipWithM)
+import Control.Monad (when, unless, forM, forM_, foldM, join, void, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
 import Control.Monad.Reader (MonadReader, asks, liftIO, ask, local, runReaderT)
@@ -194,7 +194,9 @@ callseqDeciding origin publishState vm choices = do
       pure r
   disputed <- liftIO $ newIORef mempty
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
-  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (if isJust checked then kept else run) choices
+  -- a sequence of the corpus runs whole: what it reached before, it has to reach again
+  let endAtFailure = rules.endAtFailure && not isReplaying
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState endAtFailure vm0 (if isJust checked then kept else run) choices
   let ran = fst <$> results
   disputes <- liftIO $ readIORef disputed
   forM_ env.evm2 $ \evm2 -> if
@@ -462,26 +464,28 @@ execTxOptCObserving observe vm tx = do
 evalSeq
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -- ^ Publish the current worker state
+  -> Bool -- ^ Whether the sequence ends where a test fails that was open
   -> VM Concrete -- ^ Initial VM
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
   -> [m Tx]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState vm0 execFunc = go 0 vm0 [] Map.empty where
+evalSeq publishState endAtFailure vm0 execFunc = go 0 vm0 [] Map.empty where
   go made vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
-    updateTests $ \test ->
+    failedInCall <- updateAndSeeFailures $ \test ->
       if otherFunction lastCall test then pure Nothing else updateOpenTest vm0 vm (reverse executedSoFar) test
     interval <- gets (.rules.invariants)
     let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
     -- before the next call is chosen: a core that chose one waits for its end
-    when due $ askInvariants vm0 vm executedSoFar
+    failedWhenAsked <- if due then askInvariants vm0 vm executedSoFar else pure False
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
-    case choices of
+    let ends = endAtFailure && (failedInCall || failedWhenAsked)
+    case if ends then [] else choices of
       [] -> do
-        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
+        when (isJust interval && not due) $ void $ askInvariants vm0 vm executedSoFar
         pure ([], resetTxTransientState vm, eventDiffs)
       (choose : remainingChoices) -> do
         tx <- choose
@@ -503,17 +507,18 @@ evalSeq publishState vm0 execFunc = go 0 vm0 [] Map.empty where
 -- | See if one of the invariants fails in this state, for a worker with the rule
 -- 'invariants'. The call changes nothing and nobody counts it, but it is the
 -- last one of the failing sequence. Those that failed before are not asked.
+-- Says whether one failed.
 askInvariants
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => VM Concrete -- ^ after setUp
   -> VM Concrete
   -> [Tx] -- ^ the calls that led there, the last one first
-  -> m ()
+  -> m Bool
 askInvariants vm0 vm soFar = do
   env <- ask
   slot <- gets (.covSlot)
   core <- gets (.core)
-  updateTests $ \test -> case (test.testType, test.state) of
+  updateAndSeeFailures $ \test -> case (test.testType, test.state) of
     (AssertionTest OnAssertion signature@(name, _) addr, Open) | Just how <- failsOn env.world core signature -> do
       let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
           whole = reverse $ question : soFar
@@ -544,13 +549,22 @@ updateTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => (EchidnaTest -> m (Maybe EchidnaTest))
   -> m ()
-updateTests f = do
+updateTests = void . updateAndSeeFailures
+
+-- | 'updateTests', and whether a test that was open is not any more.
+updateAndSeeFailures
+  :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
+  => (EchidnaTest -> m (Maybe EchidnaTest))
+  -> m Bool
+updateAndSeeFailures f = do
   testRefs <- asks (.testRefs)
-  forM_ testRefs $ \testRef -> do
+  foldM (\failed testRef -> do
     test <- liftIO $ readIORef testRef
     f test >>= \case
-      Just test' -> liftIO $ writeIORef testRef test'
-      Nothing -> pure ()
+      Just test' -> do
+        liftIO $ writeIORef testRef test'
+        pure $! failed || isOpen test && not (isOpen test')
+      Nothing -> pure failed) False testRefs
 
 findFailedTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)

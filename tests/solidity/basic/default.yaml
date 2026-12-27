@@ -44,7 +44,8 @@ coverageEdges: true
 cores: []
 #switchesOff names rules of the medusish workers that go back to those of an
 #echidna worker, to measure what each is worth: callByCall, upToFinding, medusaNew,
-#oneSequence, noEvents, medusaValues, arithmetic, freshShare, medusaStrategies
+#oneSequence, noEvents, medusaValues, arithmetic, freshShare, medusaStrategies,
+#medusaFunctions, endAtFailure
 switchesOff: []
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
