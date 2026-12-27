@@ -17,7 +17,8 @@ pub enum Step {
 }
 
 /// Steps count for a code at an address (:151, :268). Clones of one
-/// implementation have one key, but each its address. What was made after the
+/// implementation have one key, and so have contracts of one source with other
+/// constructor arguments or immutables, but each its address. What was made after the
 /// starting state is all at the address zero (:131-142): otherwise each new
 /// contract would make everything new again.
 pub type Place = (Address, CodeKey);

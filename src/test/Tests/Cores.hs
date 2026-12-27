@@ -50,7 +50,7 @@ import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Transaction (changeTx)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
-import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
 import Echidna.Types.Cluster (SequenceOrigin(Generated))
 import Echidna.Types.Core (CoreKind(..), Keep(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
@@ -334,6 +334,15 @@ coreTests = testGroup "Kinds of workers"
         tests <- traverse readIORef env.testRefs
         let failed = [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]
         assertEqual ("seed " <> show seed) ["guess", "narrow", "top"] $ sort failed
+  , testCase "a contract made with other arguments and immutables is nothing new" $ when Evm2.available $ do
+      let entries cores = do
+            campaign@(env, _, _) <- prepareFile "cores/Maker.sol" 7 "Maker" FastEvm $ \conf ->
+              conf { cores, seqLen = 100, testLimit = 20000 }
+            fuzzAs 0 campaign
+            length <$> readIORef (corpusFor env $ coreOf cores 0)
+      echidna <- entries []
+      medusish <- entries [Medusish]
+      assertBool (show (echidna, medusish)) $ medusish > 1 && medusish <= 2 * echidna
   , testCase "a failure that hevm does not confirm is kept with the calls that were chosen" $
       when Evm2.available $ withSolcVersion (Just (>= solcV (0,8,25))) $
         -- one of the two also compares the whole sequence with hevm

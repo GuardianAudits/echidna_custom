@@ -993,6 +993,17 @@ mod tests {
         machine.call(block, tx, false)
     }
 
+    /// A code in fuzzing/coverage/coverage_maps.go:93-108, written apart from
+    /// `Seen::unit`. A creation code is here without its arguments already.
+    fn medusa_key(creation: bool, code: &[u8]) -> coverage::CodeKey {
+        let text = code.iter().map(|&byte| byte as char).collect::<String>();
+        match text.rfind("ipfsX\"").filter(|_| !creation) {
+            // after the name two bytes that say what kind of hash it is
+            Some(at) => (false, B256::from_slice(&text.chars().skip(text[..at].chars().count() + 8).take(32).map(|c| c as u8).collect::<Vec<_>>())),
+            None => (creation, keccak256(code)),
+        }
+    }
+
     /// The steps of a call as Medusa's tracer takes them from every instruction,
     /// fuzzing/coverage/coverage_tracer.go:171-273.
     fn steps(machine: &mut Machine, trace: &[Traced]) -> HashSet<(history::Place, Step)> {
@@ -1002,7 +1013,10 @@ mod tests {
         for traced in trace {
             match *traced {
                 Traced::Instruction { unit, depth, address, pc } => {
-                    let place = (machine.base.place(address), machine.seen().units[unit as usize].key);
+                    // only the contracts of the start keep their address
+                    let known = (1..=machine.base.accounts.len() as u8).any(|n| address == Address::with_last_byte(FIRST + n));
+                    let code = &machine.seen().units[unit as usize].code;
+                    let place = (if known { address } else { Address::ZERO }, medusa_key(code.creation, &code.bytes));
                     // The STOP behind the end of a code, which Medusa takes for an instruction.
                     let Some(&opcode) = machine.seen().units[unit as usize].code.bytes.get(pc as usize) else { continue };
                     match frames.get(&depth) {
@@ -1314,6 +1328,57 @@ mod tests {
             assert!(!call(&mut machine, 0).unwrap().new);
         }
         assert_eq!(machine.base.history(1).len(), steps);
+    }
+
+    /// A code that makes a contract with the input as constructor argument, and
+    /// calls it. The new contract has the last byte of it as an immutable.
+    fn maker_with_argument(metadata: &dyn Fn(u8) -> Vec<u8>) -> Vec<u8> {
+        let runtime = [&[op::PUSH1, 0, op::POP, op::STOP], &metadata(1)[..]].concat();
+        let len = runtime.len() as u8;
+        // copies the runtime to 0 and the argument behind it, puts the last
+        // byte of that into the PUSH1, and returns the runtime
+        let init = |argument: u8| {
+            let mut init = vec![op::PUSH1, len, op::PUSH1, 21, op::PUSH0, op::CODECOPY];
+            init.extend([op::PUSH1, 32, op::PUSH1, argument, op::PUSH1, len, op::CODECOPY]);
+            init.extend([op::PUSH1, len, op::MLOAD, op::PUSH1, 1, op::MSTORE8, op::PUSH1, len, op::PUSH0, op::RETURN]);
+            init
+        };
+        let head = init(0).len() as u8;
+        let mut creation = init(head + len + metadata(2).len() as u8);
+        creation[3] = head;
+        creation.extend(runtime);
+        creation.extend(metadata(2));
+        let len = creation.len() as u8;
+        let mut maker = vec![op::PUSH1, len, op::PUSH1, 40, op::PUSH0, op::CODECOPY];
+        maker.extend([op::PUSH0, op::CALLDATALOAD, op::PUSH1, len, op::MSTORE]);
+        maker.extend([op::PUSH1, len + 32, op::PUSH0, op::PUSH0, op::CREATE]);
+        maker.extend([op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::DUP6, op::GAS, op::CALL, op::POP, op::STOP]);
+        maker.resize(40, op::STOP);
+        maker.extend(creation);
+        maker
+    }
+
+    #[test]
+    fn contracts_made_later_with_other_arguments_are_one_code() {
+        let metadata = |source: u8| {
+            let map = [&b"\xa2\x64ipfs\x58\x22\x12\x20"[..], &[source; 32], b"\x64solc\x43\x00\x08\x1c"].concat();
+            [&map[..], &(map.len() as u16).to_be_bytes()].concat()
+        };
+        let maker = maker_with_argument(&metadata);
+        let [mut machine] = judged(&[maker.clone()]);
+        assert!(call(&mut machine, 0).unwrap().new);
+        // the maker, the creation and the new contract: a start and an end each
+        assert_eq!(machine.base.history(1).len(), 6);
+        assert!((1..100).all(|input| !call(&mut machine, input).unwrap().new));
+        assert_eq!(machine.base.history(1).len(), 6);
+        // Coverage has the maker, one creation code, and each new contract.
+        assert_eq!(machine.seen().units.len(), 2 + 100);
+        same_as_watching_all(&[maker], true, 0..100);
+        // without metadata nothing says that they are of one source
+        let maker = maker_with_argument(&|_| Vec::new());
+        let [mut machine] = judged(&[maker.clone()]);
+        assert!((0..100).all(|input| call(&mut machine, input).unwrap().new));
+        same_as_watching_all(&[maker], true, 0..100);
     }
 
     #[test]

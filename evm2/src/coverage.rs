@@ -99,12 +99,13 @@ struct Mark {
     reverted: u64,
 }
 
-/// Whether it creates a contract, and the hash of the code. For clones it is
-/// the hash of their common program, see `clone_program`.
+/// Whether it creates a contract, and a hash: that of the code, or of what
+/// `code_program` leaves of it.
 pub type CodeKey = (bool, B256);
 
 /// What one worker has seen of a code.
 pub struct Unit {
+    /// For Medusa's rule for what is new, see `source_hash`.
     pub key: CodeKey,
     pub code: Arc<Code>,
     /// Echidna knows the bytes behind this number.
@@ -223,6 +224,20 @@ pub fn code_program(creation: bool, bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
     (end < bytes.len()).then(|| bytes[..end].into())
 }
 
+/// The hash of the sources and settings in the metadata of a runtime code, as
+/// Medusa finds it (compilation/types/contract_metadata.go:14-19, :32-51,
+/// :75-86). Contracts of one source that differ in their immutables have it in
+/// common. `None` without such metadata.
+fn source_hash(runtime: &[u8]) -> Option<B256> {
+    const HASHES: [&[u8]; 4] =
+        [b"\xa1\x65bzzr0\x58\x20", b"\xa2\x65bzzr0\x58\x20", b"\xa2\x65bzzr1\x58\x20", b"\xa2\x64ipfs\x58\x22"];
+    HASHES.into_iter().find_map(|name| {
+        let start = runtime.windows(name.len()).rposition(|part| part == name)? + name.len();
+        let hash = runtime.get(start..start + name[name.len() - 1] as usize)?;
+        Some(B256::from_slice(&hash[hash.len() - 32..]))
+    })
+}
+
 impl Seen {
     pub fn unit(&mut self, codes: &Codes, creation: bool, hash: B256, bytes: &[u8]) -> u32 {
         // All clones of one implementation are one unit, with one table, and so
@@ -230,11 +245,13 @@ impl Seen {
         let program = code_program(creation, bytes);
         let (hash, bytes) = program.as_ref().map_or((hash, bytes), |program| (keccak256(program), &program[..]));
         let next = self.units.len() as u32;
-        let key = (creation, hash);
-        let number = *self.numbers.entry(key).or_insert(next);
+        let number = *self.numbers.entry((creation, hash)).or_insert(next);
         if number == next {
             let code = codes.get(creation, hash, bytes);
             let marks = vec![Mark::default(); code.blocks.len()];
+            // fuzzing/coverage/coverage_maps.go:93-108
+            let source = if creation { None } else { source_hash(bytes) };
+            let key = (creation, source.unwrap_or(hash));
             self.units.push(Unit { key, code, sent: false, marks, edges: vec![0; 1024] });
             self.unsent.push(number);
         }
