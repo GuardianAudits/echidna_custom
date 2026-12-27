@@ -45,7 +45,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (Keep(..), Rules(..))
+import Echidna.Types.Core (Decide(..), Keep(..), Rules(..), ValuesLive(..))
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -154,6 +154,7 @@ callseqDeciding origin publishState vm choices = do
   -- with 'UpToFinding' the calls up to the last one that found something
   keptRef <- liftIO $ newIORef []
   rules <- gets (.rules)
+  dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
   let
@@ -179,6 +180,7 @@ callseqDeciding origin publishState vm choices = do
     run vmi tx = do
       liftIO $ modifyIORef' ranRef (tx :)
       (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
+      when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
       when (rules.keep == UpToFinding && new) $ do
         calls <- liftIO $ reverse <$> readIORef ranRef
         keepSequence calls
@@ -248,65 +250,88 @@ callseqDeciding origin publishState vm choices = do
     workerId <- gets (.workerId)
     liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points saved isReplaying)))
 
+  -- Unless it was done after each call, we now try to parse the return values as
+  -- solidity constants, and add them to 'GenDict', together with the new addresses
+  when (rules.decide == SequenceFirst) $
+    learn $ Map.unionsWith Set.union
+      [returnValues results dictBefore.rTypes, eventDiffs, newAddresses vm vm']
+  when (rules.valuesLive == OneSequence) $
+    modify' $ \workerState -> workerState { genDict = dictBefore }
+
   modify' $ \workerState ->
-
-    let
-      -- compute the addresses not present in the old VM via set difference
-      newAddrs = Map.keys $ vm'.env.contracts \\ vm.env.contracts
-      -- and construct a set to union to the constants table
-      diffs = Map.fromList [(AbiAddressType, Set.fromList $ AbiAddress . forceAddr <$> newAddrs)]
-      -- Now we try to parse the return values as solidity constants, and add them to 'GenDict'
-      resultMap = returnValues results workerState.genDict.rTypes
-      -- union the return results with the new addresses
-      !additions = force $ Map.unionsWith Set.union [resultMap, eventDiffs, diffs]
-      -- append to the constants dictionary
-      !updatedDict = learnValues additions workerState.genDict
-
     -- Update the worker state
-    in workerState
-      { genDict = updatedDict
-        -- Reset the new coverage flag
-      , newCoverage = False
+    workerState
+      { -- Reset the new coverage flag
+        newCoverage = False
         -- Keep track of the number of calls to `callseq`
       , ncallseqs = workerState.ncallseqs + 1
       }
 
   pure (resetTxTransientState vm', newCoverage)
 
-  where
-  -- Given a list of transactions and a return typing rule, checks whether we
-  -- know the return type for each function called. If yes, try to parse the
-  -- return value as a value of that type. Returns a 'GenDict' style Map.
-  returnValues
-    :: [(Tx, VMResult Concrete)]
-    -> (FunctionName -> Maybe AbiType)
-    -> Map AbiType (Set AbiValue)
-  returnValues txResults returnTypeOf =
-    Map.unionsWith Set.union . mapMaybe extractValues $ txResults
-    where
-      extractValues (tx, result) = case result of
-        VMSuccess (ConcreteBuf buf) -> do
-          fname <- case tx.call of
-            SolCall (fname, _) -> Just fname
-            _ -> Nothing
-          type' <- returnTypeOf fname
-          case runGetOrFail (getAbi type') (LBS.fromStrict buf) of
-            Right (_, _, abiValue) ->
-              if isTuple type'
-                then Just $ Map.fromListWith Set.union
-                      [ (abiValueType val, Set.singleton val)
-                      | val <- filter (/= AbiAddress (forceAddr cheatCode)) $ V.toList $ getTupleVector abiValue
-                      ]
-                else if abiValue /= AbiAddress (forceAddr cheatCode)
-                  then Just $ Map.singleton type' (Set.singleton abiValue)
-                  else Nothing
-            _ -> Nothing
-        _ -> Nothing
+-- | Append values to the dictionary of the worker
+learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
+learn values = do
+  let !additions = force values
+  modify' $ \workerState ->
+    let !updatedDict = learnValues additions workerState.genDict
+    in workerState { genDict = updatedDict }
 
-      isTuple (AbiTupleType _) = True
-      isTuple _ = False
-      getTupleVector (AbiTuple ts) = ts
-      getTupleVector _ = error "Not a tuple!"
+-- | What a worker that learns after every call takes from one: the values it
+-- returned, the contracts it made, and with 'learnEvents' those of its events.
+valuesOfCall
+  :: Env -> Rules -> GenDict -> VM Concrete -> Tx -> (VMResult Concrete, VM Concrete)
+  -> Map AbiType (Set AbiValue)
+valuesOfCall env rules dict vm tx (result, vm') = Map.unionsWith Set.union $
+  [returnValues [(tx, result)] dict.rTypes]
+  <> [newAddresses vm vm' | Map.size vm'.env.contracts > Map.size vm.env.contracts]
+  <> [eventValues env dict vm vm' | rules.learnEvents]
+
+-- | The addresses that are not present in the old VM
+newAddresses :: VM Concrete -> VM Concrete -> Map AbiType (Set AbiValue)
+newAddresses vm vm' =
+  Map.singleton AbiAddressType $ Set.fromList $ AbiAddress . forceAddr <$> Map.keys (vm'.env.contracts \\ vm.env.contracts)
+
+-- | Values from the events of a call. Those of a reverted call stay out of the
+-- dictionary.
+eventValues :: Env -> GenDict -> VM Concrete -> VM Concrete -> Map AbiType (Set AbiValue)
+eventValues env dict vm vm' = case vm'.result of
+  Just (VMFailure _) -> Map.empty
+  _ -> extractEventValues env.dapp (isUseful dict) (vm { logs = [] }) vm'
+
+-- | Given a list of transactions and a return typing rule, checks whether we
+-- know the return type for each function called. If yes, try to parse the
+-- return value as a value of that type. Returns a 'GenDict' style Map.
+returnValues
+  :: [(Tx, VMResult Concrete)]
+  -> (FunctionName -> Maybe AbiType)
+  -> Map AbiType (Set AbiValue)
+returnValues txResults returnTypeOf =
+  Map.unionsWith Set.union . mapMaybe extractValues $ txResults
+  where
+    extractValues (tx, result) = case result of
+      VMSuccess (ConcreteBuf buf) -> do
+        fname <- case tx.call of
+          SolCall (fname, _) -> Just fname
+          _ -> Nothing
+        type' <- returnTypeOf fname
+        case runGetOrFail (getAbi type') (LBS.fromStrict buf) of
+          Right (_, _, abiValue) ->
+            if isTuple type'
+              then Just $ Map.fromListWith Set.union
+                    [ (abiValueType val, Set.singleton val)
+                    | val <- filter (/= AbiAddress (forceAddr cheatCode)) $ V.toList $ getTupleVector abiValue
+                    ]
+              else if abiValue /= AbiAddress (forceAddr cheatCode)
+                then Just $ Map.singleton type' (Set.singleton abiValue)
+                else Nothing
+          _ -> Nothing
+      _ -> Nothing
+
+    isTuple (AbiTupleType _) = True
+    isTuple _ = False
+    getTupleVector (AbiTuple ts) = ts
+    getTupleVector _ = error "Not a tuple!"
 
 -- | Run something and say whether it found new coverage. Afterwards the
 -- worker's flag also stands for what was found before.
@@ -457,12 +482,11 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
         tx <- choose
         (result, vm') <- execFunc vm tx
         env <- ask
-        useful <- gets (isUseful . (.genDict))
+        dict <- gets (.genDict)
+        rules <- gets (.rules)
         let
-          -- Values from the events of a reverted call stay out of the dictionary.
-          !txEventDiffs = case vm'.result of
-            Just (VMFailure _) -> Map.empty
-            _ -> force $ extractEventValues env.dapp useful (vm { logs = [] }) vm'
+          atEnd = rules.learnEvents && rules.decide == SequenceFirst
+          !txEventDiffs = if atEnd then force $ eventValues env dict vm vm' else Map.empty
           !eventDiffs' = MapStrict.unionWith Set.union txEventDiffs eventDiffs
         modify' $ \workerState -> workerState { totalGas = workerState.totalGas + fromIntegral (vm'.burned - vm.burned) }
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of

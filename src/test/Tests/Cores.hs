@@ -8,12 +8,13 @@ import Control.Monad (forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom, Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
 import Control.Monad.Reader (ReaderT, runReaderT)
-import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, state)
+import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, state)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
 import Data.List (genericLength, isInfixOf)
 import Data.List.NonEmpty (NonEmpty(..))
+import Data.Map qualified as Map
 import Data.Maybe (isNothing)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
@@ -26,16 +27,16 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
-import EVM.ABI (AbiValue(..))
+import EVM.ABI (AbiType(..), AbiValue(..))
 import EVM.Types (VM, VMType(Concrete), W256, keccak')
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
 import Echidna (prepareContract)
-import Echidna.ABI (GenDict)
+import Echidna.ABI (GenDict(..))
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
-import Echidna.Execution (callseqFrom)
+import Echidna.Execution (callseqDeciding, callseqFrom)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
@@ -176,6 +177,24 @@ coreTests = testGroup "Kinds of workers"
       share (const True) @?= 1
       -- without a corpus everything is fresh
       evalRand (medusishBase 0 5 mempty) (mkStdGen 1) @?= (replicate 5 Fresh, False)
+  , testCase "a returned value is there for the next call and gone after the sequence" $ do
+      let both engine = do
+            (before, during, after) <- learnedBy (rulesOf Medusish) { keep = AllCalls } engine
+            -- before the first call, before the second and before the third
+            during @?= [(False, False, 0), (True, False, 0), (True, False, 1)]
+            after @?= before
+      both Hevm
+      when Evm2.available $ both FastEvm
+  , testCase "an echidna worker learns at the end, from events too, and keeps it" $ do
+      (before, during, (values, wholeCalls)) <- learnedBy (rulesOf Echidna) Hevm
+      during @?= [(False, False, 0), (False, False, 0), (False, False, 0)]
+      let new = Set.map toInteger $ values `Set.difference` fst before
+      new @?= Set.fromList [1111111116, 2222222227]
+      assertBool "no whole call was kept" $ wholeCalls > snd before
+  , testCase "with noEvents switched off a medusish worker learns from events" $ do
+      (before, during, after) <- learnedBy (rulesOf Medusish) { keep = AllCalls, learnEvents = True } Hevm
+      during @?= [(False, False, 0), (True, True, 0), (True, True, 1)]
+      after @?= before
   , testCase "a medusish worker fuzzes with its corpus" $ do
       campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
       fuzzAs 0 campaign
@@ -236,6 +255,28 @@ call name x = Tx
 flushTChan :: TChan a -> STM [a]
 flushTChan channel = tryReadTChan channel >>= maybe (pure []) (\first -> (first :) <$> flushTChan channel)
 
+-- | Run three calls that return a value, tell one and make a contract. Gives
+-- the numbers and the count of whole calls in the dictionary before and
+-- after, and before each call: whether the returned value is there, whether
+-- the one of the event is, and how many addresses more than at the start.
+learnedBy :: Rules -> Engine -> IO ((Set.Set W256, Int), [(Bool, Bool, Int)], (Set.Set W256, Int))
+learnedBy rules engine = do
+  campaign@(_, vm, dict) <- prepare "Tells" engine id
+  duringRef <- newIORef []
+  let look known = (known.dictValues, sum $ length <$> known.wholeCalls)
+      addresses known = maybe 0 length $ Map.lookup AbiAddressType known.constants
+      looking next = do
+        known <- gets (.genDict)
+        let has x = x `Set.member` known.dictValues
+              && maybe False (AbiUInt 256 (fromIntegral x) `Set.member`) (Map.lookup (AbiUIntType 256) known.constants)
+        liftIO $ modifyIORef duringRef ((has 2222222227, has 1111111116, addresses known - addresses dict) :)
+        pure next
+  after <- asWorker rules campaign $ do
+    void $ callseqDeciding Generated (pure ()) vm $ looking <$> [call "tell" 5, call "make" 0, call "make" 0]
+    gets (.genDict)
+  during <- readIORef duringRef
+  pure (look dict, reverse during, look after)
+
 -- | The places of a sequence that is made of these entries, by the names of
 -- the calls, and a point for a fresh call.
 layOut :: Strategy -> Int -> [[Text]] -> Rand StdGen [Text]
@@ -254,12 +295,12 @@ layOut strategy seqLen = evalStateT $ map name <$> arrange strategy seqLen nextE
 -- test are those from before there were kinds of workers.
 fingerprint :: Engine -> IO W256
 fingerprint engine = do
-  (env, state) <- runContract "cores/Cores.sol" (Just "Steps") conf FuzzWorker
+  (env, end) <- runContract "cores/Cores.sol" (Just "Steps") conf FuzzWorker
   corpus <- readIORef env.corpusRef
   tests <- traverse readIORef env.testRefs
   points <- readPrimVar env.coveragePoints
   edges <- readPrimVar env.coverageEdgePoints
-  assertBool "too few sequences" $ state.ncallseqs >= 300
+  assertBool "too few sequences" $ end.ncallseqs >= 300
   assertBool "no sequence was kept" $ length corpus > 3
   assertBool "no test failed" $ any (not . null . (.reproducer)) tests
   pure $ keccak' $ encodeUtf8 $ T.pack $ show (toList corpus, (.reproducer) <$> tests, points, edges)

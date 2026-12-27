@@ -19,3 +19,11 @@ contract Finds {
     function plain(uint256 x) external { unchecked { seen += x; } }
     function branch(uint256 x) external { if (x == 7) seen = 5; if (x == 9) seen = 6; }
 }
+
+// Values that a call returns, tells in an event, and the address of a contract it makes.
+contract Tells {
+    event Told(uint256 value);
+    function tell(uint256 x) external returns (uint256) { unchecked { emit Told(x + 1111111111); return x + 2222222222; } }
+    function make(uint256) external { new Finds(); }
+    function take(uint256 x, address who) external {}
+}
