@@ -76,6 +76,11 @@ data ValueRule = EchidnaValues | MedusaValues
 data Build = EchidnaMutators | MedusaStrategies
   deriving (Eq, Show)
 
+-- | Which function a fresh call is of: any with the same chance, or by the
+-- groups of 'MedusaFunctions'.
+data Choose = AllAlike | MedusaChoice
+  deriving (Eq, Show)
+
 data Rules = Rules
   { decide      :: !Decide
   , keep        :: !Keep
@@ -89,6 +94,10 @@ data Rules = Rules
   , freshShare  :: !Double
     -- ^ The share of sequences that take no call from the corpus
   , build       :: !Build
+  , choose      :: !Choose
+  , invariants  :: !(Maybe Int)
+    -- ^ With a number the invariants, see 'failsOn', are asked after every
+    -- so many calls of a sequence and after its last one. With 0 only then.
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -102,6 +111,8 @@ rulesOf Echidna = Rules
   , arithmetic = False
   , freshShare = 0
   , build = EchidnaMutators
+  , choose = AllAlike
+  , invariants = Nothing
   }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
@@ -113,6 +124,8 @@ rulesOf Medusish = Rules
   , arithmetic = True         -- fuzzing/valuegeneration/generator_mutational.go:116-145
   , freshShare = 0.3          -- fuzzing/fuzzer.go:916
   , build = MedusaStrategies  -- fuzzing/fuzzer_worker_sequence_generator.go:376-480
+  , choose = MedusaChoice     -- fuzzing/fuzzer_worker_sequence_generator.go:282-304
+  , invariants = Just 1       -- fuzzing/test_case_property_provider.go:265-298
   }
 
 -- | The names for `switchesOff`. Each sets one rule back to that of an
@@ -128,6 +141,8 @@ switches =
   , ("arithmetic",       \rules -> rules { arithmetic = echidna.arithmetic })
   , ("freshShare",       \rules -> rules { freshShare = echidna.freshShare })
   , ("medusaStrategies", \rules -> rules { build = echidna.build })
+    -- together, for a function has to be either chosen or asked
+  , ("medusaFunctions",  \rules -> rules { choose = echidna.choose, invariants = echidna.invariants })
   ]
   where echidna = rulesOf Echidna
 

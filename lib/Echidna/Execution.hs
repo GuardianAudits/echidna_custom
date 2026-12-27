@@ -45,16 +45,17 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (Decide(..), Keep(..), Rules(..), ValuesLive(..))
+import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..))
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.Signature (FunctionName)
+import Echidna.Types.Signature (FunctionName, SolSignature)
 import Echidna.Types.Test
 import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFromVM)
 import Echidna.Types.Test qualified as Test
-import Echidna.Types.Tx (TxCall(..), Tx(..), getResult)
+import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent)
 
@@ -465,17 +466,23 @@ evalSeq
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
   -> [m Tx]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
-  go vm executedSoFar eventDiffs choices = do
+evalSeq publishState vm0 execFunc = go 0 vm0 [] Map.empty where
+  go made vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
     updateTests $ \test ->
       if otherFunction lastCall test then pure Nothing else updateOpenTest vm0 vm (reverse executedSoFar) test
+    interval <- gets (.rules.invariants)
+    let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
+    -- before the next call is chosen: a core that chose one waits for its end
+    when due $ askInvariants vm0 vm executedSoFar
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     case choices of
-      [] -> pure ([], resetTxTransientState vm, eventDiffs)
+      [] -> do
+        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
+        pure ([], resetTxTransientState vm, eventDiffs)
       (choose : remainingChoices) -> do
         tx <- choose
         (result, vm') <- execFunc vm tx
@@ -490,8 +497,37 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
         -- the intermediate VMs are needed, they can be put next to the result
         -- of each transaction - `m ([(Tx, result, VM)])`
-        (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' remainingChoices
+        (remaining, vm'', eventDiffs'') <- go (made + 1 :: Int) vm' (tx:executedSoFar) eventDiffs' remainingChoices
         pure ((tx, result) : remaining, vm'', eventDiffs'')
+
+-- | See if one of the invariants fails in this state, for a worker with the rule
+-- 'invariants'. The call changes nothing and nobody counts it, but it is the
+-- last one of the failing sequence. Those that failed before are not asked.
+askInvariants
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => VM Concrete -- ^ after setUp
+  -> VM Concrete
+  -> [Tx] -- ^ the calls that led there, the last one first
+  -> m ()
+askInvariants vm0 vm soFar = do
+  env <- ask
+  slot <- gets (.covSlot)
+  core <- gets (.core)
+  updateTests $ \test -> case (test.testType, test.state) of
+    (AssertionTest OnAssertion signature@(name, _) addr, Open) | Just how <- failsOn env.world core signature -> do
+      let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
+          whole = reverse $ question : soFar
+      (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
+      updated <- updateOpenTest vm0 after whole test { testType = AssertionTest how signature addr }
+      forM_ env.breakCollector $ \collector -> collectBreak collector vm0 after.logs whole question after
+      pure updated
+    _ -> pure Nothing
+
+-- | If this function is an invariant for a worker of this kind, what of it is a failure.
+failsOn :: World -> CoreKind -> SolSignature -> Maybe FailsOn
+failsOn world core signature = case core of
+  Medusish | Set.member signature world.medusaFunctions.properties -> Just OnRevertOrFalse
+  _ -> Nothing
 
 -- | The test for the assertions of one function cannot fail after a call of a
 -- function with another name. Saying so here saves every such test a hash of
@@ -499,7 +535,7 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
 -- in a contract with many functions.
 otherFunction :: Maybe TxCall -> EchidnaTest -> Bool
 otherFunction (Just (SolCall (called, _))) test
-  | AssertionTest False (name, _) _ <- test.testType = called /= name
+  | AssertionTest OnAssertion (name, _) _ <- test.testType = called /= name
 otherFunction _ _ = False
 
 -- | Update tests based on the return value from the given function.

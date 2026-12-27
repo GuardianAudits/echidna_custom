@@ -5,7 +5,7 @@ import Data.Set (Set)
 import EVM.Types (Addr, FunctionSelector)
 
 import Echidna.Events (EventMap)
-import Echidna.Types.Signature (SignatureMap)
+import Echidna.Types.Signature (SignatureMap, SolSignature)
 
 -- | The world is composed by:
 --    * A list of "human" addresses
@@ -13,13 +13,27 @@ import Echidna.Types.Signature (SignatureMap)
 --    * A low-priority map of signatures from every contract
 --    * A list of function hashes from payable functions, which only Slither gives
 --    * The same from the interfaces of the contracts, for 'MedusaValues'
+--    * The functions in groups, for 'MedusaChoice'
 data World = World
   { senders          :: Set Addr
   , highSignatureMap :: SignatureMap
   , lowSignatureMap  :: Maybe SignatureMap
   , payableSigs      :: [FunctionSelector]
   , payableInAbi     :: Set FunctionSelector
+  , medusaFunctions  :: MedusaFunctions
   , assertSigs       :: [FunctionSelector]
   , eventMap         :: EventMap
+  }
+  deriving Show
+
+-- | The functions as Medusa divides them, fuzzing/utils/fuzz_method_utils.go:51-81
+-- and fuzzing/fuzzer_worker.go:244-282.
+data MedusaFunctions = MedusaFunctions
+  { changing   :: SignatureMap
+  , views      :: SignatureMap
+    -- ^ Also the pure ones
+  , fallbacks  :: SignatureMap
+  , properties :: Set SolSignature
+    -- ^ In none of the groups: they are not chosen but asked after every call
   }
   deriving Show

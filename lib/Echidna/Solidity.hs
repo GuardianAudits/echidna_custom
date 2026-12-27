@@ -53,11 +53,11 @@ import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Signature
   (ContractName, SolSignature, SignatureMap, FunctionName)
 import Echidna.Types.Solidity
-import Echidna.Types.Test (EchidnaTest(..))
+import Echidna.Types.Test (TestMode, EchidnaTest(..))
 import Echidna.Types.Tx
   ( basicTx, createTxWithValue, unlimitedGasPerBlock, initialTimestamp
   , initialBlockNumber )
-import Echidna.Types.World (World(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Utility (applyAnsiColor, measureIO)
 
 -- | Read the crytic-compile exports in a directory, one per compilation unit.
@@ -460,12 +460,13 @@ chooseContract cs (Just n) =
 -- for running a 'Campaign' against the tests found.
 mkWorld
   :: SolConf
+  -> SolcContract -- ^ the one that has the tests
   -> SignatureMap
   -> Maybe ContractName
   -> SlitherInfo
   -> [SolcContract]
   -> World
-mkWorld SolConf{sender, testMode} sigMap maybeContract slitherInfo contracts =
+mkWorld SolConf{sender, testMode} mainContract sigMap maybeContract slitherInfo contracts =
   let
     eventMap = Map.unions $ map (.eventMap) contracts
     payableSigs = filterResults maybeContract slitherInfo.payableFunctions
@@ -474,16 +475,39 @@ mkWorld SolConf{sender, testMode} sigMap maybeContract slitherInfo contracts =
     assertSigs = filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts)
     as = if isAssertionMode testMode then filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts) else []
     cs = if isFoundryMode testMode then [] else filterResults maybeContract slitherInfo.constantFunctions \\ as
-    (highSignatureMap, lowSignatureMap) = prepareHashMaps cs as $
-      filterFallbacks slitherInfo.fallbackDefined slitherInfo.receiveDefined contracts sigMap
+    callable = filterFallbacks slitherInfo.fallbackDefined slitherInfo.receiveDefined contracts sigMap
+    (highSignatureMap, lowSignatureMap) = prepareHashMaps cs as callable
   in World { senders = sender
            , highSignatureMap
            , lowSignatureMap
            , payableSigs
            , payableInAbi
+           , medusaFunctions = groupFunctions testMode mainContract contracts callable
            , assertSigs
            , eventMap
            }
+
+-- | Who is in which group. Only in assertion mode a property is a test of its own
+-- and can be asked, see 'Echidna.Types.Test.AssertionTest'.
+groupFunctions :: TestMode -> SolcContract -> [SolcContract] -> SignatureMap -> MedusaFunctions
+groupFunctions testMode mainContract contracts callable = MedusaFunctions
+  { changing = those (\hash sig -> sig /= fallback && not (isView hash sig) && not (isProperty hash sig))
+  , views = those (\hash sig -> isView hash sig && not (isProperty hash sig))
+  , fallbacks = those (\_ sig -> sig == fallback)
+  , properties
+  }
+  where
+  those wanted = Map.mapMaybeWithKey (\hash -> NE.nonEmpty . NE.filter (wanted hash)) callable
+  isView hash sig = any (Set.member sig) (Map.lookup hash viewsOf)
+  viewsOf = Map.fromList
+    [ (contract.runtimeCodehash, Set.fromList [ signatureOf m | m <- Map.elems contract.abiMap, m.mutability `elem` [View, Pure] ])
+    | contract <- contracts ]
+  isProperty hash sig = hash == mainContract.runtimeCodehash && Set.member sig properties
+  -- fuzzing/utils/fuzz_method_utils.go:33-49, with the prefix that its users set
+  properties = Set.fromList
+    [ signatureOf m | isAssertionMode testMode, m <- Map.elems mainContract.abiMap
+    , "invariant_" `T.isPrefixOf` m.name, null m.inputs, (snd <$> m.output) == [AbiBoolType] ]
+  signatureOf m = (m.name, snd <$> m.inputs)
 
 -- | This function is used to filter the lists of function names according to the supplied
 -- contract name (if any) and returns a list of hashes

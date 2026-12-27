@@ -32,12 +32,12 @@ import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.SymExec.Symbolic (forceWord, forceAddr)
 import Echidna.Types (ExecException(..), fromEVM, Gas)
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Core (ValueRule(..))
+import Echidna.Types.Core (Choose(..), Rules(..), ValueRule(..))
 import Echidna.Types.Random
 import Echidna.Types.Signature
   (SignatureMap, SolCall, ContractA)
 import Echidna.Types.Tx
-import Echidna.Types.World (World(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Types.Campaign
 
 hasSelfdestructed :: VM Concrete -> Addr -> Bool
@@ -59,6 +59,18 @@ getSignatures hmm (Just lmm) =
   -- once in a while, this will use the low-priority signature for the input generation
   usuallyVeryRarely hmm lmm
 
+-- | One of the groups of functions, and those to take when nothing in it can be
+-- called. fuzzing/fuzzer_worker_sequence_generator.go:288-304: a view or the
+-- fallback function has one of 1,000 calls.
+medusaGroups :: MonadRandom m => World -> m [SignatureMap]
+medusaGroups world = getRandomR (0, 999 :: Int) <&> \case
+  0 -> groups.fallbacks : others
+  1 -> groups.views : others
+  _ -> others
+  where
+  groups = world.medusaFunctions
+  others = [groups.changing, groups.views, groups.fallbacks, world.highSignatureMap]
+
 -- | Generate a random 'Transaction' with either synthesis or mutation of dictionary entries.
 genTx
   :: (MonadIO m, MonadRandom m, MonadState WorkerState m, MonadReader Env m)
@@ -69,9 +81,11 @@ genTx world deployedContracts = do
   env <- ask
   let txConf = env.cfg.txConf
   genDict <- gets (.genDict)
-  sigMap <- getSignatures world.highSignatureMap world.lowSignatureMap
+  sigMaps <- gets (.rules.choose) >>= \case
+    AllAlike -> pure <$> getSignatures world.highSignatureMap world.lowSignatureMap
+    MedusaChoice -> medusaGroups world
   sender <- rElem' world.senders
-  allContracts <- callableContracts env sigMap deployedContracts
+  allContracts <- firstCallable env sigMaps deployedContracts
 
   (addr, sigs) <- rElem' $ Set.fromList allContracts
   solCall <- genInteractionsM genDict sigs
@@ -140,13 +154,18 @@ genTxFromPrototype world deployedContracts (pName, pArgs) = do
 -- "Set.elemAt: index out of range".
 callableContracts
   :: MonadIO m => Env -> SignatureMap -> Map (Expr EAddr) Contract -> m [ContractA]
-callableContracts env sigMap deployedContracts = do
-  matched <- liftIO $ catMaybes <$> mapM toContractA (toList deployedContracts)
-  when (null matched) $
-    liftIO $ throwIO $ NoCallableContracts (length deployedContracts)
-  pure matched
+callableContracts env sigMap = firstCallable env [sigMap]
+
+-- | The same with the first of these maps for which there are any.
+firstCallable
+  :: MonadIO m => Env -> [SignatureMap] -> Map (Expr EAddr) Contract -> m [ContractA]
+firstCallable env sigMaps deployedContracts = go sigMaps
   where
-    toContractA (addr, c) =
+    go [] = liftIO $ throwIO $ NoCallableContracts (length deployedContracts)
+    go (sigMap : others) = do
+      matched <- liftIO $ catMaybes <$> mapM (toContractA sigMap) (toList deployedContracts)
+      if null matched then go others else pure matched
+    toContractA sigMap (addr, c) =
       fmap (forceAddr addr,) . snd <$> lookupUsingCodehash env.codehashMap c env.dapp sigMap
 
 -- | The time and the blocks to wait before a call, by the rule of the worker.

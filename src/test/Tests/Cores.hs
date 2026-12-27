@@ -60,6 +60,7 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (WorkerType(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.UI.Report (ppCampaign)
 
 coreTests :: TestTree
@@ -287,6 +288,44 @@ coreTests = testGroup "Kinds of workers"
       near 0.5 $ share (< env.cfg.txConf.maxTimeDelay `div` 2) ofRandom
       assertBool "more blocks than seconds" $ and $ zipWith (<=) blocks times
       assertBool "over the limit" $ all (<= env.cfg.txConf.maxTimeDelay) times && all (<= env.cfg.txConf.maxBlockDelay) blocks
+  , testCase "functions are chosen as Medusa does" $ do
+      campaign@(env, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" Hevm id
+      let chosenBy rules = asWorker rules campaign $
+            map nameIn <$> replicateM 40000 (genTx env.world vm.env.contracts)
+          nameIn tx = case tx.call of { SolCall (name, _) -> name; other -> error $ show other }
+          changing = Set.fromList ["add", "take", "invariant_returnsNothing", "invariant_takes"]
+          views = Set.fromList ["look", "same"]
+          properties = Set.fromList ["invariant_true", "invariant_false", "invariant_reverts", "invariant_asserts"]
+      chosen <- chosenBy $ rulesOf Medusish
+      Set.fromList chosen @?= changing <> views
+      -- 40 are expected
+      let ofViews = length $ filter (`Set.member` views) chosen
+      assertBool (show ofViews <> " calls of views") $ ofViews > 15 && ofViews < 75
+      Set.fromList <$> chosenBy (rulesOf Echidna) >>= (@?= changing <> views <> properties)
+      -- a contract that has only views is fuzzed with these
+      let onlyViews = env.world { medusaFunctions = env.world.medusaFunctions { changing = mempty } }
+      few <- asWorker (rulesOf Medusish) campaign $ replicateM 100 $ genTx onlyViews vm.env.contracts
+      Set.fromList (nameIn <$> few) @?= views
+  , testCase "properties are asked after every call" $ do
+      let failures contract engine kind = do
+            campaign@(env, _, _) <- prepareFile "cores/Properties.sol" 7 contract engine $ \conf ->
+              conf { cores = [kind], workers = Just 1, testLimit = 3000, shrinkLimit = 0 }
+            fuzzAs 0 campaign
+            tests <- filter didFail <$> mapM readIORef env.testRefs
+            pure $ Map.fromList [ (name, reproducer) | EchidnaTest { testType = AssertionTest _ (name, _) _, reproducer } <- tests ]
+          -- how many calls of add count at the end, and the last call
+          ending reproducer =
+            let names = reverse [ name | Tx { call = SolCall (name, _) } <- reproducer ]
+            in (length $ filter (== "add") $ takeWhile (/= "take") names, take 1 names)
+      forM_ (Hevm : [FastEvm | Evm2.available]) $ \engine -> do
+        -- what the property that never fails writes is gone after each question
+        Map.map ending <$> failures "Properties" engine Medusish >>= (@?= Map.fromList
+          [("invariant_asserts", (5, ["invariant_asserts"])), ("invariant_false", (3, ["invariant_false"])), ("invariant_reverts", (4, ["invariant_reverts"]))])
+        Map.keys <$> failures "Waits" engine Medusish >>= (@?= ["invariant_early"])
+        -- for an echidna worker they are functions with assertions, as always
+        Map.keys <$> failures "Waits" engine Echidna >>= (@?= [])
+        others <- Map.keys <$> failures "Properties" engine Echidna
+        filter (/= "invariant_asserts") others @?= []
   , testCase "what the dictionary has at the start" $ do
       -- the constants of the source: a number, itself and negated, and no neighbours
       let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"

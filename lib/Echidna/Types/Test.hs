@@ -52,10 +52,19 @@ instance Show TestValue where
   show (IntValue x)  = show x
   show NoValue       = ""
 
+-- | What of the function of an 'AssertionTest' is a failure
+data FailsOn
+  = OnAssertion
+  | OnRevert
+    -- ^ As in Foundry
+  | OnRevertOrFalse
+    -- ^ As a property test of Medusa. All that is a failure 'OnAssertion' is one too
+  deriving (Eq, Show)
+
 data TestType
   = PropertyTest Text Addr
   | OptimizationTest Text Addr
-  | AssertionTest Bool SolSignature Addr
+  | AssertionTest FailsOn SolSignature Addr
   | CallTest Text (DappInfo -> VM Concrete -> TestValue)
   | Exploration
 
