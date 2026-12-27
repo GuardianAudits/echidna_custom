@@ -1,9 +1,11 @@
 module Echidna where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (forM, when)
+import Control.Monad (forM, unless, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (liftIO)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.IORef (newIORef)
 import Data.Foldable (toList)
 import Data.List (find, nub)
@@ -43,10 +45,11 @@ import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
+import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
-import Echidna.Types.Signature (ContractName)
+import Echidna.Types.Signature (ContractName, knownBzzrPrefixes)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (EchidnaTest)
 import Echidna.Types.Tx
@@ -92,6 +95,9 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     Just version                              -> throwM $ OutdatedSolcVersion version
     Nothing -> pure ()
 
+  unless solConf.quiet $ mapM_ (hPutStrLn stderr) $
+    withoutSourceHash campaignConf.cores $ (.runtimeCode) <$> contracts
+
   let world = mkWorld cfg.solConf signatureMap selectedContract slitherInfo contracts
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
@@ -134,6 +140,16 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
                      (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap))
            { medusaStart }
   pure (vm, env, dict)
+
+-- | What to say when no contract has the hash of its sources in its metadata. A
+-- medusish worker knows a contract by it, see `source_hash` in coverage.rs.
+withoutSourceHash :: [CoreKind] -> [ByteString] -> Maybe String
+withoutSourceHash cores codes
+  | Medusish `elem` cores && not (any hasHash codes) = Just $
+      "WARNING: no contract has a hash of its sources in its metadata (bytecode_hash = \"none\"?). For a medusish worker"
+      <> " a contract with other immutables or constructor arguments is then a new one each time, and its corpus fills with copies."
+  | otherwise = Nothing
+  where hasHash code = any (`BS.isInfixOf` code) knownBzzrPrefixes
 
 -- | The corpus of earlier runs. Its sequences are read one by one, when a
 -- worker replays them.

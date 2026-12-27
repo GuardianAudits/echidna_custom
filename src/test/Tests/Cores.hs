@@ -16,7 +16,7 @@ import Data.IORef (modifyIORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (genericLength, isInfixOf, isPrefixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map qualified as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -31,11 +31,12 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=)
 
 import EVM (cheatCode)
 import EVM.ABI (AbiType(..), AbiValue(..))
+import EVM.Solidity (BuildOutput(..), Contracts(..), SolcContract(..))
 import EVM.Types (VM(..), VMType(Concrete), W256, keccak')
 import EVM.Types qualified as EVM (Env(..))
 
 import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
-import Echidna (prepareContract)
+import Echidna (prepareContract, withoutSourceHash)
 import Echidna.ABI (GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt, medusaLiterals)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
@@ -395,6 +396,15 @@ coreTests = testGroup "Kinds of workers"
       echidna <- entries []
       medusish <- entries [Medusish]
       assertBool (show (echidna, medusish)) $ medusish > 1 && medusish <= 2 * echidna
+  , testCase "a build without the hash of the sources gives a warning" $ do
+      build <- compileContracts defaultConfig.solConf { quiet = True } ("cores/Maker.sol" :| [])
+      let Contracts contracts = build.contracts
+          codes = (.runtimeCode) <$> Map.elems contracts
+          -- all that is before the name of the hash
+          stripped = fst . BS8.breakSubstring "\xa2\x64ipfs" <$> codes
+      withoutSourceHash [Echidna, Medusish] codes @?= Nothing
+      withoutSourceHash [Echidna] stripped @?= Nothing
+      assertBool "no warning" $ isJust $ withoutSourceHash [Echidna, Medusish] stripped
   , testCase "two contracts that carry the same old bytecode are two" $ when Evm2.available $ do
       campaign@(env, _, _) <- prepareFile "cores/Carrier.sol" 7 "Carrier" FastEvm $ \conf ->
         conf { cores = [Medusish], seqLen = 10, testLimit = 20000 }
