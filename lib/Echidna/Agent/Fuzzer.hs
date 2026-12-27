@@ -20,6 +20,7 @@ import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
+import Data.Functor ((<&>))
 import Data.Map (Map)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
@@ -43,8 +44,9 @@ import Echidna.Exec (execTx)
 import Echidna.Execution (replayCorpus, callseqDeciding, updateTests)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.Mutator.Medusish (Slot(..), medusishBase)
 import Echidna.Shrink (shrinkTest)
-import Echidna.Transaction (genTx, genTxFromPrototype)
+import Echidna.Transaction (genTx, genTxFromPrototype, mutateTx)
 import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
@@ -52,7 +54,7 @@ import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(Generated))
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (coreOf)
+import Echidna.Types.Core (Build(..), Decide(..), Rules(..), coreOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
@@ -346,7 +348,9 @@ randseq deployedContracts = do
 
   case mbSeq of
     Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
-    Nothing -> map pure <$> genStandardSeq deployedContracts
+    Nothing -> gets (.rules.build) >>= \case
+      EchidnaMutators -> genStandardSeq deployedContracts
+      MedusaStrategies -> genMedusishSeq deployedContracts
 
 -- | The corpus of this worker's kind
 ownCorpus :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Corpus
@@ -416,22 +420,43 @@ genPrioritizedSeq deployedContracts seqPrototype = do
 genStandardSeq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
   => Map (Expr 'EAddr) Contract
-  -> m [Tx]
+  -> m [m Tx]
 genStandardSeq deployedContracts = do
        env <- ask
+       rules <- gets (.rules)
        let world = env.world
            mutConsts = env.cfg.campaignConf.mutConsts
            seqLen = env.cfg.campaignConf.seqLen
 
        -- 3. Standard fuzzing behavior (no prioritized sequence selected)
        -- Generate new random transactions
-       randTxs <- replicateM seqLen (genTx world deployedContracts)
+       randTxs <- decideBy rules.decide $ replicate seqLen (genTx world deployedContracts)
        -- Generate a random mutator
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
        let mut = getCorpusMutation cmut
        corpus <- ownCorpus
-       if null corpus
+       onlyFresh <- if rules.freshShare > 0 then (<= rules.freshShare) <$> getRandom else pure False
+       if null corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
-         else mut seqLen corpus randTxs -- Apply the mutator
+         else mut pure seqLen corpus randTxs -- Apply the mutator
+
+-- | Generate a sequence of transactions as Medusa does
+genMedusishSeq
+  :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
+  => Map (Expr 'EAddr) Contract
+  -> m [m Tx]
+genMedusishSeq deployedContracts = do
+  env <- ask
+  rules <- gets (.rules)
+  corpus <- ownCorpus
+  (slots, changed) <- medusishBase rules.freshShare env.cfg.campaignConf.seqLen corpus
+  decideBy rules.decide $ slots <&> \case
+    Fresh -> genTx env.world deployedContracts
+    Kept tx -> if changed then mutateTx tx else pure tx
+
+-- | Choose all calls now, or leave each until its turn.
+decideBy :: Monad m => Decide -> [m Tx] -> m [m Tx]
+decideBy SequenceFirst choices = map pure <$> sequence choices
+decideBy CallByCall choices = pure choices

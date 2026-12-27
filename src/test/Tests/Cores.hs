@@ -4,17 +4,19 @@
 module Tests.Cores (coreTests) where
 
 import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
-import Control.Monad (void, when)
+import Control.Monad (forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
-import Control.Monad.Random.Strict (MonadRandom, RandT, StdGen, evalRandT, mkStdGen)
+import Control.Monad.Random.Strict (MonadRandom, Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
 import Control.Monad.Reader (ReaderT, runReaderT)
-import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT)
+import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, state)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf)
+import Data.List (genericLength, isInfixOf)
 import Data.List.NonEmpty (NonEmpty(..))
+import Data.Maybe (isNothing)
 import Data.Primitive.PrimVar (readPrimVar)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -34,6 +36,7 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Execution (callseqFrom)
+import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
@@ -142,6 +145,42 @@ coreTests = testGroup "Kinds of workers"
         readIORef env.medusishCorpusRef >>= (@?= [(2, take 2 calls), (2, take 4 calls)]) . toList
         atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
         map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 4 calls])
+  , testCase "the four ways to use the corpus" $ do
+      let short = ["a1", "a2", "a3", "a4"]
+          long = ["b1", "b2", "b3", "b4", "b5", "b6"]
+          free n = replicate n "."
+          padded names = names <> free (10 - length names)
+          -- everything that 5,000 draws give, for a first entry and a second one
+          shapes strategy seqLen first second = Set.fromList
+            [ evalRand (layOut strategy seqLen [first, second]) (mkStdGen seed) | seed <- [1 .. 5000] ]
+      shapes Head 10 short long @?= Set.fromList [padded short]
+      shapes Tail 10 short long @?= Set.fromList [free (10 - n) <> drop (4 - n) short | n <- [1 .. 4]]
+      shapes Splice 10 short long @?= Set.fromList
+        [padded $ take n short <> drop (6 - m) long | n <- [1 .. 4], m <- [0 .. 6]]
+      shapes Interleave 10 short long @?= Set.fromList
+        [ padded $ concat [take 1 (drop i (take n short)) <> take 1 (drop i (take m long)) | i <- [0 .. 5]]
+        | n <- [1 .. 4], m <- [0 .. 6] ]
+      -- entries that do not fit are cut
+      shapes Head 3 short long @?= Set.fromList [["a1", "a2", "a3"]]
+      shapes Tail 3 short long @?= Set.fromList [free (3 - n) <> drop (4 - n) short | n <- [1 .. 3]]
+      shapes Splice 3 short long @?= Set.fromList
+        [take 3 $ take n short <> drop (6 - m) long <> free 3 | n <- [1 .. 3], m <- [0 .. 3 - n]]
+  , testCase "how often each way is taken" $ do
+      let draws = evalRand (replicateM 100000 $ pickStrategy 0.3) (mkStdGen 1)
+          share picked = genericLength (filter picked draws) / 100000 :: Double
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.01
+      near 0.3 $ share isNothing
+      let total = sum $ snd <$> strategies
+      forM_ strategies $ \(strategy, weight) ->
+        near (0.7 * fromRational (weight / total)) $ share (== Just strategy)
+      share (const True) @?= 1
+      -- without a corpus everything is fresh
+      evalRand (medusishBase 0 5 mempty) (mkStdGen 1) @?= (replicate 5 Fresh, False)
+  , testCase "a medusish worker fuzzes with its corpus" $ do
+      campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
+      fuzzAs 0 campaign
+      tests <- traverse readIORef env.testRefs
+      assertBool "no test failed" $ any (not . null . (.reproducer)) tests
   ]
   where
   parse yaml = (\(EConfigWithUsage conf _ _) -> conf) <$> Y.decodeEither' (BS8.pack yaml)
@@ -175,8 +214,8 @@ fuzzAs number (env, vm, dict) = do
 asWorker :: Rules -> Campaign -> Worker a -> IO a
 asWorker rules (env, _, dict) action = evalRandT unwrapped (mkStdGen 1)
   where
-  state = initialWorkerState { genDict = dict, core = Medusish, rules } :: WorkerState
-  Random unwrapped = runReaderT (evalStateT action state) env
+  start = initialWorkerState { genDict = dict, core = Medusish, rules } :: WorkerState
+  Random unwrapped = runReaderT (evalStateT action start) env
 
 type Worker = StateT WorkerState (ReaderT Env Random)
 
@@ -196,6 +235,19 @@ call name x = Tx
 
 flushTChan :: TChan a -> STM [a]
 flushTChan channel = tryReadTChan channel >>= maybe (pure []) (\first -> (first :) <$> flushTChan channel)
+
+-- | The places of a sequence that is made of these entries, by the names of
+-- the calls, and a point for a fresh call.
+layOut :: Strategy -> Int -> [[Text]] -> Rand StdGen [Text]
+layOut strategy seqLen = evalStateT $ map name <$> arrange strategy seqLen nextEntry
+  where
+  nextEntry = state $ \case
+    entry : others -> (map (`call` 0) entry, others)
+    [] -> error "more than two entries"
+  name = \case
+    Kept Tx { call = SolCall (function, _) } -> function
+    Kept _ -> "?"
+    Fresh -> "."
 
 -- | A hash of everything that some 300 sequences leave behind: the corpus, the
 -- failed tests with their calls, and how much was covered. The numbers in the
