@@ -101,6 +101,8 @@ data FoundryCore = FoundryCore
   , works     :: IORef Bool
     -- ^ Until it fails
   , saved     :: IORef (IntMap SavedState)
+  , begunAt   :: IORef (IntMap Int)
+    -- ^ How many runs began at each saved state, also at the forgotten ones
     -- ^ The states that the core may begin a run at, by its numbers
   , sofar     :: IORef ([Tx], (W256, W256))
     -- ^ The calls that led to where the run is now, as in 'SavedState', and
@@ -140,6 +142,7 @@ newCore env number vm seed = do
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
+  begunAt <- newIORef mempty
   works <- newIORef True
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
@@ -153,7 +156,7 @@ newCore env number vm seed = do
     unless (null targets.leftOut) $ report $ "Foundry workers do not call, as in forge: " <> names targets.leftOut
     report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
   pure FoundryCore
-    { core, worker, works, saved, sofar
+    { core, worker, works, saved, begunAt, sofar
     , functions = functionsOf targets.callable
     , targets = functionsOf [contract | (contract, _) <- targets.chosen]
     , place
@@ -317,6 +320,7 @@ beginRun foundry = do
   states <- readIORef foundry.saved
   forM begun $ \(number, file) -> do
     let from = (states IntMap.!) <$> number
+    forM_ number $ \n -> modifyIORef' foundry.begunAt $ IntMap.insertWith (+) n 1
     writeIORef foundry.sofar (foldMap (.calls) from, (0, 0))
     pure Start { from, file }
 
@@ -354,8 +358,11 @@ endRun :: FoundryCore -> IO ()
 endRun foundry = void $ fromCore foundry (c_coreEnd foundry.core 1) (const $ pure ())
 
 numbersOf :: FoundryCore -> IO (Maybe CoreNumbers)
-numbersOf foundry = fromCore foundry (c_coreStats foundry.core) $ const $
-  CoreNumbers <$> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int
+numbersOf foundry = do
+  begun <- readIORef foundry.begunAt
+  fromCore foundry (c_coreStats foundry.core) $ const $
+    CoreNumbers <$> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int
+      <*> pure (sum begun) <*> pure (IntMap.size begun)
 
 -- | Give the core a sequence of the corpus folder. The workers replay them all
 -- together, before their own runs. The text says why the core cannot take it.

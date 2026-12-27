@@ -208,7 +208,7 @@ ppFoundryCores :: Env -> [WorkerState] -> Maybe String
 ppFoundryCores env workerStates
   | workers == 0 = Nothing
   | otherwise = Just $ "foundry cores: " <> show (length cores) <> "/" <> show workers <> " work"
-      <> ", runs " <> total (.runs) <> ", calls " <> total (.calls)
+      <> ", runs " <> total (.runs) <> " (" <> total (.laterStarts) <> " from " <> total (.usedStates) <> " saved states), calls " <> total (.calls)
       <> ", sequences " <> total (.sequences) <> " (" <> total (.favored) <> " favored), jumps " <> most (.jumps)
       <> ", dictionary " <> most (.inDictionary) <> " + " <> most (.addresses) <> " addresses"
       <> ", passed on " <> total (.passedOn) <> ", received " <> total (.received)

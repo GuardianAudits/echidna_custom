@@ -227,6 +227,10 @@ data CoreNumbers = CoreNumbers
   , filesLeft   :: !Int
     -- ^ files of the start corpus that this core does not know yet
   , files       :: !Int
+  , laterStarts :: !Int
+    -- ^ runs that began at a saved state and not after setUp
+  , usedStates  :: !Int
+    -- ^ saved states that at least one run began at
   } deriving (Eq, Show)
 
 -- | The state of a fuzzing campaign.
