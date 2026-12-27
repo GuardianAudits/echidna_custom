@@ -20,6 +20,7 @@ module Echidna.Foundry
   , numbersOf
   -- * For the tests
   , functionsOf
+  , Targets(..)
   , targetsOf
   , decodeCall
   , calldataOf
@@ -35,7 +36,7 @@ import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Foldable (fold, toList)
+import Data.Foldable (find, fold, toList)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -70,9 +71,9 @@ import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), coreOf)
+import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn)
 import Echidna.Types.Evm2 (Advice(..), Core, Shared(..), Worker(..), noAdvice)
-import Echidna.Types.Signature (ContractA, SolSignature)
+import Echidna.Types.Signature (ContractA, SolSignature, isInvariant)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.Types.World (World(..))
@@ -83,6 +84,9 @@ data FoundryCore = FoundryCore
   , worker    :: Worker
     -- ^ The machine in which the calls run
   , functions :: Functions
+    -- ^ All that echidna workers call, for the start files have calls of these too
+  , targets   :: Functions
+    -- ^ Those that the core may choose
   , place     :: (Int, Int)
     -- ^ Its number among the foundry workers, and how many these are
   , senders   :: Set Addr
@@ -123,9 +127,11 @@ newCore :: Env -> Int -> VM Concrete -> Int -> IO FoundryCore
 newCore env number vm seed = do
   (shared, worker) <- startWorker env (env.coverageSlots V.! number) vm
   targets <- targetsOf env vm
+  let place = placeOf env number
+      report = pushCampaignEvent env . WorkerEvent number FuzzWorker . Log
   let start = settings env number seed
         . list address (toList env.world.senders)
-        . list target targets
+        . list target targets.chosen
         . literals env.literals
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
@@ -133,16 +139,19 @@ newCore env number vm seed = do
   works <- newIORef True
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
-  whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst . fst) targets
+  whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst) targets.callable
+  when (fst place == 0 && not (null targets.leftOut)) $ report $
+    "Foundry workers do not call, as in forge: " <> T.unpack (T.intercalate ", " targets.leftOut)
   pure FoundryCore
     { core, worker, works, saved, sofar
-    , functions = functionsOf [contract | (contract, _) <- targets]
-    , place = placeOf env number
+    , functions = functionsOf targets.callable
+    , targets = functionsOf [contract | (contract, _) <- targets.chosen]
+    , place
     , senders = env.world.senders
     , gone = \tx -> maybe False (Set.notMember $ selectorOf $ calldataOf tx.call) (Map.lookup tx.dst whole)
         && BS.length (calldataOf tx.call) >= 4
     , gasOfCall = env.cfg.txConf.txGas
-    , report = pushCampaignEvent env . WorkerEvent number FuzzWorker . Log
+    , report
     }
 
 -- | After this no call is told to the core any more, not even one that it chose
@@ -200,15 +209,56 @@ placeOf env number = (length $ takeWhile (< number) ofKind, length ofKind)
     ofKind = [w | w <- [0 .. getNFuzzWorkers conf - 1], coreOf conf.cores w == Foundry]
     conf = env.cfg.campaignConf
 
--- | The contracts that an echidna worker would call too, each with its functions
--- and events as Solidity writes them. The fallback function has no signature.
-targetsOf :: Env -> VM Concrete -> IO [(ContractA, [Text])]
+-- | What there is to call.
+data Targets = Targets
+  { callable :: [ContractA]
+    -- ^ What an echidna worker calls, without the fallback function: it has no signature
+  , chosen   :: [(ContractA, [Text])]
+    -- ^ What a foundry worker calls of it, with its functions and events as Solidity writes them
+  , leftOut  :: [Text]
+    -- ^ The names of the others
+  }
+
+targetsOf :: Env -> VM Concrete -> IO Targets
 targetsOf env vm = do
-  callable <- callableContracts env env.world.highSignatureMap vm.env.contracts
-  forM [ (addr, NE.fromList rest) | (addr, signatures) <- callable, let rest = NE.filter (/= fallback) signatures, not (null rest) ] $
-    \contract@(addr, signatures) -> do
-      (_, source) <- lookupUsingCodehash env.codehashMap (vm.env.contracts Map.! LitAddr addr) env.dapp (snd <$> env.dapp.solcByHash)
-      pure (contract, declarations source $ toList signatures)
+  all' <- callableContracts env env.world.highSignatureMap vm.env.contracts
+  let callable = [ (addr, NE.fromList rest) | (addr, signatures) <- all', let rest = NE.filter (/= fallback) signatures, not (null rest) ]
+  contracts <- forM callable $ \(addr, signatures) -> do
+    (_, source) <- lookupUsingCodehash env.codehashMap (vm.env.contracts Map.! LitAddr addr) env.dapp (snd <$> env.dapp.solcByHash)
+    pure (addr, source, NE.partition (isTarget besideEchidna source) signatures)
+  -- a contract that has nothing else is fuzzed with what it has
+  let few = [ (addr, source, some) | (addr, source, (some, _)) <- contracts, not (null some) ]
+      used = if null few then [ (addr, source, some <> others) | (addr, source, (some, others)) <- contracts ] else few
+  pure Targets
+    { callable
+    , chosen = [ ((addr, NE.fromList signatures), declarations source signatures) | (addr, source, signatures) <- used ]
+    , leftOut = if null few then [] else [ name | (_, _, (_, others)) <- contracts, (name, _) <- others ]
+    }
+  where besideEchidna = Echidna `elem` kindsIn env.cfg.campaignConf.cores
+
+-- | Whether Foundry would call it in a test contract: not what it reserves for
+-- itself, and no function that cannot change the state (in Foundry:
+-- crates/evm/evm/src/executors/invariant/mod.rs, @select_selectors@, and
+-- crates/common/src/traits.rs, @is_reserved@). Here an assertion may stand in any
+-- function. So with foundry workers alone they do call views and what is named
+-- like a test, except what has nothing to find.
+isTarget :: Bool -> Maybe SolcContract -> SolSignature -> Bool
+isTarget besideEchidna source signature@(name, inputs) = not $
+  isInvariant signature || lower `elem` ["beforetestsetup", "afterinvariant"] || (lower == "setup" && null inputs)
+  || begins ["fixture"] || (null inputs && name `elem` forgeStd)
+  || besideEchidna && (onlyReads || begins ["test", "table", "invariant", "statefulFuzz"])
+  where
+  lower = T.toLower name
+  begins = any (`T.isPrefixOf` name)
+  onlyReads = any ((`elem` [Pure, View]) . (.mutability)) $ methodOf source signature
+  -- the getters of its Test contract
+  forgeStd =
+    [ "IS_TEST", "failed", "excludeArtifacts", "excludeContracts", "excludeSelectors", "excludeSenders", "targetArtifacts"
+    , "targetArtifactSelectors", "targetContracts", "targetInterfaces", "targetSelectors", "targetSenders" ]
+
+-- | Not by the selector: hevm's is wrong when an argument is a struct.
+methodOf :: Maybe SolcContract -> SolSignature -> Maybe Method
+methodOf source signature = find (\m -> (m.name, snd <$> m.inputs) == signature) $ foldMap (Map.elems . (.abiMap)) source
 
 -- | These functions and the events of the contract. The core learns values from
 -- results and events, and needs their types for that. Without the source only
@@ -216,10 +266,7 @@ targetsOf env vm = do
 declarations :: Maybe SolcContract -> [SolSignature] -> [Text]
 declarations source signatures = (function <$> signatures) <> foldMap (map event . Map.elems . (.eventMap)) source
   where
-    function signature = "function " <> encodeSig signature <> foldMap end (method signature)
-    -- not by the selector: hevm's is wrong when an argument is a struct
-    method signature = Map.lookup signature methods
-    methods = Map.fromList [((m.name, snd <$> m.inputs), m) | m <- foldMap (Map.elems . (.abiMap)) source]
+    function signature = "function " <> encodeSig signature <> foldMap end (methodOf source signature)
     end m = (if m.mutability == Payable then " payable" else "")
       <> (if null m.output then "" else " returns " <> inBrackets (abiTypeSolidity . snd <$> m.output))
     event (Event name anonymity arguments) = "event " <> name <> inBrackets (argument <$> arguments)
@@ -323,7 +370,7 @@ importSequence foundry txs = do
     (_, Just some) -> case filter (not . possible) some of
       tx : _ -> "of a call that is not one of its own: " <> nameOf tx.call <> " from " <> T.pack (show tx.src)
       [] -> "it has " <> T.pack (show $ length some) <> " calls"
-  possible tx = Set.member tx.src foundry.senders && Map.member (tx.dst, selectorOf $ calldataOf tx.call) foundry.functions
+  possible tx = Set.member tx.src foundry.senders && Map.member (tx.dst, selectorOf $ calldataOf tx.call) foundry.targets
   nameOf = \case
     SolCall (name, args) -> encodeSig (name, abiValueType <$> args)
     other -> "calldata " <> T.pack (show $ ByteStringS $ BS.take 4 $ calldataOf other)

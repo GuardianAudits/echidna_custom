@@ -75,9 +75,9 @@ foundryWorkerTests = testGroup "Foundry workers"
         beginRun core >>= assertBool "the core failed" . isJust
         nextCall core >>= \case { Just first -> first.delay @?= (1, 1); _ -> assertFailure "no call" }
   , testCase "functions and events as the core gets them" $ do
-      (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm id
+      (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm $ alone Foundry
       targets <- targetsOf env vm
-      sort (foldMap snd targets) @?=
+      sort (foldMap snd targets.chosen) @?=
         [ "event Moved(address indexed,uint256)"
         , "event Raw(bytes32) anonymous"
         , "function look() returns (uint256)"
@@ -166,6 +166,12 @@ foundryWorkerTests = testGroup "Foundry workers"
       assertBool "a failure without the calls before the saved state" $ all ((> 110) . length) long
       -- both kinds of workers replay such a sequence whole when they start
       forM_ [Foundry, Echidna] $ \kind -> replayed kind "Deep" long >>= failures . fst >>= (@?= ["deep"])
+  , testCase "what Foundry does not call is left out, views only beside an echidna worker" $
+      forM_ [([Foundry], []), ([Echidna, Foundry], ["testLook", "look"])] $ \(cores, more) -> do
+        (env, vm, _) <- prepare "cores/Foundry.sol" "Reserved" Hevm $ \conf -> conf { cores }
+        targets <- targetsOf env vm
+        sort targets.leftOut @?= sort (["setUp", "IS_TEST", "fixtureAmount", "invariant_small", "invariant_view"] <> more)
+        length (concat [ toList signatures | (_, signatures) <- targets.callable ]) @?= 8
   , withCores "invariants are asked after every call, and are the last one of the failing sequence" $
       finds "assertion" "Reserved" 1 callsOf [("invariant_small", ["add", "invariant_small"]), ("invariant_view", ["add", "invariant_view"])]
   , withCores "an interval of 0 asks them only after the last call" $ do
