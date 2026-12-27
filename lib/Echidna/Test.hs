@@ -16,7 +16,7 @@ import EVM.Dapp (DappInfo)
 import EVM.Types hiding (Env)
 
 import Echidna.ABI
-import Echidna.Events (Events, extractEvents)
+import Echidna.Events (Events, extractEvents, mayHaveFailed)
 import Echidna.Exec
 import Echidna.SymExec.Symbolic (forceBuf)
 import Echidna.Types.Config
@@ -282,13 +282,14 @@ checkStatefulAssertion failsOn vm sig addr = do
     -- Test always passes if it doesn't target the last executed contract and function.
     -- Otherwise it passes if it doesn't cause an assertion failure.
     events = extractEvents False dappInfo vm
-    eventFailure = not (null events) && (checkAssertionEvent events || checkPanicEvent "1" events)
+    eventFailure = mayHaveFailed dappInfo vm && (checkAssertionEvent events || checkPanicEvent "1" events)
     reverted = case vm.result of
       Just (VMFailure AssumeCheatFailed) -> False
       Just (VMFailure _) -> True
       _ -> False
-    isFailure = isCorrectTarget
-      && (eventFailure || isAssertionFailure || (failsOn == OnAssertionOrRevert && reverted))
+    -- The target comes last, it takes a hash.
+    isFailure = (eventFailure || isAssertionFailure || (failsOn == OnAssertionOrRevert && reverted))
+      && isCorrectTarget
   pure (BoolValue (not isFailure), vm)
 
 checkFoundryAssertion

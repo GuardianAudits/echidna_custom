@@ -7,7 +7,7 @@ import Data.Binary.Get
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy (fromStrict)
-import Data.Foldable (foldl', length)
+import Data.Foldable (elem, foldl', length)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromJust, catMaybes, maybeToList)
@@ -79,6 +79,20 @@ extractEvents decodeErrors dappInfo vm =
       ("\x4e\x48\x7b\x71", d) ->
         Just $ humanPanic $ decodePanic d
       _ -> Nothing
+
+-- | Whether 'extractEvents' has the text of a failed assertion, which begins with
+-- @AssertionFailed(@ or @Panic(@. This looks only at names and is for every call:
+-- to turn all events into text takes longer than many calls run.
+mayHaveFailed :: DappInfo -> VM Concrete -> Bool
+mayHaveFailed dappInfo vm = panicked || any named vm.logs
+  where
+  panicked = case vm.result of
+    Just (VMFailure (Revert (ConcreteBuf output))) -> "\x4e\x48\x7b\x71" `BS.isPrefixOf` output
+    _ -> False
+  named = \case
+    LogEntry _ _ (topic : _) | Just (Event name _ _) <- Map.lookup (forceWord topic) dappInfo.eventMap ->
+      name `elem` ["AssertionFailed", "Panic"]
+    _ -> False
 
 -- | Extract the non-indexed event values emitted between two VM states, of the
 -- types that are asked for.
