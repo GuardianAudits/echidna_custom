@@ -34,7 +34,7 @@ import EVM.ABI (AbiType(..), AbiValue(..))
 import EVM.Types (VM(..), VMType(Concrete), W256, keccak')
 import EVM.Types qualified as EVM (Env(..))
 
-import Common (overrideQuiet, runContract, solcV, withSolcVersion)
+import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
 import Echidna (prepareContract)
 import Echidna.ABI (GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt, medusaLiterals)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
@@ -42,7 +42,7 @@ import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Exec (execTxWithCov)
 import Echidna.Execution (callseqDeciding, callseqFrom, keepSequence)
-import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
+import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
 import Echidna.SourceAnalysis.Literals (Literals(..))
@@ -179,11 +179,15 @@ coreTests = testGroup "Kinds of workers"
   , testCase "how often each way is taken" $ do
       let draws = evalRand (replicateM 100000 $ pickStrategy 0.3) (mkStdGen 1)
           share picked = genericLength (filter picked draws) / 100000 :: Double
-          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.01
+          -- as a part of what is expected, so that the rare ones count too:
+          -- of the rarest there are some 530
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.15 * expected
+          weightsOfMedusa = -- fuzzing/fuzzer.go:917-924
+            [ (Head, False, 800), (Tail, False, 100), (Splice, False, 200), (Interleave, False, 100)
+            , (Head, True, 80), (Tail, True, 10), (Splice, True, 20), (Interleave, True, 10) ]
       near 0.3 $ share isNothing
-      let total = sum $ snd <$> strategies
-      forM_ strategies $ \(strategy, weight) ->
-        near (0.7 * fromRational (weight / total)) $ share (== Just strategy)
+      forM_ weightsOfMedusa $ \(strategy, changed, weight) ->
+        near (0.7 * weight / 1320) $ share (== Just (strategy, changed))
       share (const True) @?= 1
       -- without a corpus everything is fresh
       evalRand (medusishBase 0 5 mempty) (mkStdGen 1) @?= (replicate 5 Fresh, False)
@@ -412,6 +416,11 @@ coreTests = testGroup "Kinds of workers"
           kept <- map snd <$> loadTxs (dir </> "unconfirmed")
           assertBool "nothing was kept" $ not (null kept)
           forM_ kept (@?= expected)
+  , testGroup "from a config file, without Slither"
+      [ testContract' "cores/Planted.sol" (Just "Planted") Nothing (Just "cores/medusish.yaml") False FuzzWorker
+          [ ("the sum of two numbers of the source is not found", solved "narrow")
+          , ("not all workers are medusish", \(env, _) -> null <$> readIORef env.corpusRef) ]
+      | Evm2.available ]
   , testCase "without Slither the sum of two numbers of the source is found" $ when Evm2.available $
       forM_ [1, 2, 3] $ \seed -> do
         campaign@(env, _, _) <- prepareFile "cores/Planted.sol" seed "Planted" FastEvm $ \conf ->
