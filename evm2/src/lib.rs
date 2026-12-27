@@ -1382,6 +1382,29 @@ mod tests {
     }
 
     #[test]
+    fn the_metadata_at_the_end_of_a_code_comes_first() {
+        // the starts that compilers write, each with the bytes before the hash
+        let ends: [&[u8]; 4] = [b"\xa1ebzzr0X ", b"\xa2ebzzr0X ", b"\xa2ebzzr1X ", b"\xa2dipfsX\"\x12 "];
+        let metadata = |start: &[u8], hash: u8| {
+            let map = [start, &[hash; 32]].concat();
+            [&map[..], &(map.len() as u16).to_be_bytes()].concat()
+        };
+        for own in ends {
+            let hash = Some(B256::repeat_byte(1));
+            let code = [&[op::PUSH0, op::STOP][..], &metadata(own, 1)].concat();
+            assert_eq!(coverage::source_hash(&code), hash);
+            // data behind it, whose last bytes are no length
+            assert_eq!(coverage::source_hash(&[&code[..], &[0xff; 7]].concat()), hash);
+            for old in ends {
+                let carrier = [&[op::STOP][..], &metadata(old, 2), &metadata(own, 1)].concat();
+                assert_eq!(coverage::source_hash(&carrier), hash);
+            }
+        }
+        assert_eq!(coverage::source_hash(&[op::STOP; 40]), None);
+        assert_eq!(coverage::source_hash(&[]), None);
+    }
+
+    #[test]
     fn a_clone_has_its_address_and_the_code_of_all() {
         // clones of the last code, each with other data behind its program
         let count = 5;

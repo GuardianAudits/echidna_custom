@@ -224,16 +224,29 @@ pub fn code_program(creation: bool, bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
     (end < bytes.len()).then(|| bytes[..end].into())
 }
 
-/// The hash of the sources and settings in the metadata of a runtime code, as
-/// Medusa finds it (compilation/types/contract_metadata.go:14-19, :32-51,
-/// :75-86). Contracts of one source that differ in their immutables have it in
-/// common. `None` without such metadata.
-fn source_hash(runtime: &[u8]) -> Option<B256> {
+/// The hash of the sources and settings in the metadata of a runtime code.
+/// Contracts of one source that differ in their immutables have it in common.
+/// `None` without such metadata.
+///
+/// The metadata at the very end of the code comes first. Medusa only searches
+/// (compilation/types/contract_metadata.go:14-19, :32-51, :75-86), so for it all
+/// contracts that carry the same old bytecode as a constant are one.
+pub fn source_hash(runtime: &[u8]) -> Option<B256> {
+    // the last two bytes are the length of the metadata before them
+    let own = runtime.split_last_chunk::<2>().and_then(|(code, length)| {
+        code.get(code.len().checked_sub(u16::from_be_bytes(*length) as usize)?..)
+    });
+    // which starts with a map in CBOR
+    let own = own.filter(|own| matches!(own.first(), Some(0xa0..=0xbf)));
+    own.and_then(find_hash).or_else(|| find_hash(runtime))
+}
+
+fn find_hash(code: &[u8]) -> Option<B256> {
     const HASHES: [&[u8]; 4] =
         [b"\xa1\x65bzzr0\x58\x20", b"\xa2\x65bzzr0\x58\x20", b"\xa2\x65bzzr1\x58\x20", b"\xa2\x64ipfs\x58\x22"];
     HASHES.into_iter().find_map(|name| {
-        let start = runtime.windows(name.len()).rposition(|part| part == name)? + name.len();
-        let hash = runtime.get(start..start + name[name.len() - 1] as usize)?;
+        let start = code.windows(name.len()).rposition(|part| part == name)? + name.len();
+        let hash = code.get(start..start + name[name.len() - 1] as usize)?;
         Some(B256::from_slice(&hash[hash.len() - 32..]))
     })
 }
@@ -249,7 +262,7 @@ impl Seen {
         if number == next {
             let code = codes.get(creation, hash, bytes);
             let marks = vec![Mark::default(); code.blocks.len()];
-            // fuzzing/coverage/coverage_maps.go:93-108
+            // fuzzing/coverage/coverage_maps.go:93-108, but see `source_hash`
             let source = if creation { None } else { source_hash(bytes) };
             let key = (creation, source.unwrap_or(hash));
             self.units.push(Unit { key, code, sent: false, marks, edges: vec![0; 1024] });

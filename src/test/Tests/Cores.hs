@@ -395,6 +395,14 @@ coreTests = testGroup "Kinds of workers"
       echidna <- entries []
       medusish <- entries [Medusish]
       assertBool (show (echidna, medusish)) $ medusish > 1 && medusish <= 2 * echidna
+  , testCase "two contracts that carry the same old bytecode are two" $ when Evm2.available $ do
+      campaign@(env, _, _) <- prepareFile "cores/Carrier.sol" 7 "Carrier" FastEvm $ \conf ->
+        conf { cores = [Medusish], seqLen = 10, testLimit = 20000 }
+      fuzzAs 0 campaign
+      kept <- map snd . toList <$> readIORef (corpusFor env Medusish)
+      -- only the contract that is made has a branch for 7
+      let found = Set.fromList [ (function, x == 7) | txs <- kept, SolCall (function, [AbiUInt 8 x]) <- [(last txs).call] ]
+      found @?= Set.fromList [(function, seven) | function <- ["makeC", "makeD"], seven <- [False, True]]
   , testCase "a failure that hevm does not confirm is kept with the calls that were chosen" $
       when Evm2.available $ withSolcVersion (Just (>= solcV (0,8,25))) $
         -- one of the two also compares the whole sequence with hevm
