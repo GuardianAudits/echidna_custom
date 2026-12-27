@@ -483,6 +483,7 @@ statusLine env states lastUpdateRef = do
     <> ", values: " <> show ((.value) <$> filter isOptimizationTest tests)
     <> ", cov: " <> show points
     <> ", corpus: " <> corpusSizes
+    <> maybe "" (", " <>) (ppFoundryCores env states)
     <> shrinkingPart
     <> ", gas/s: " <> show gasPerSecond
     <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)

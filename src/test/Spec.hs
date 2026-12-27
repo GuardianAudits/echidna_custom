@@ -16,6 +16,7 @@ import Tests.Engines (engineTests)
 import Tests.Foundry (foundryTests)
 import Tests.HitCounts (hitCountTests)
 import Tests.FoundryTestGen (foundryTestGenTests)
+import Tests.FoundryWorkers (foundryWorkerTests)
 import Tests.Integration (integrationTests)
 import Tests.Launch (launchTests)
 import Tests.LogicalCoverage (logicalCoverageTests)
@@ -42,6 +43,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , integrationTests
            , valuesTests
            , coreTests
+           , foundryWorkerTests
            , literalTests
            , coverageTests
            , logicalCoverageTests

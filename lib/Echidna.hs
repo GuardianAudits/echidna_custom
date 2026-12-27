@@ -36,6 +36,7 @@ import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
+import Echidna.SourceAnalysis.Literals (literalsIn)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -179,7 +180,8 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   let dapp = dappInfo "/" buildOutput
       sourceCache = buildOutput.sources
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
-  pure $ Env { cfg, dapp, sourceCache, runnableLines, codehashMap, fetchSession, forkContracts, contractNameCache
+      literals = literalsIn sourceCache
+  pure $ Env { cfg, dapp, sourceCache, runnableLines, literals, codehashMap, fetchSession, forkContracts, contractNameCache
              , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot

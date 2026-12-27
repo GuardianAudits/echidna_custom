@@ -2,10 +2,11 @@ module Echidna.UI.Report where
 
 import Control.Monad (forM)
 import Control.Monad.Reader (MonadReader, MonadIO (liftIO), asks, ask)
+import Data.Foldable (toList)
 import Data.IORef (readIORef, atomicModifyIORef')
 import Data.List (intercalate, nub)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, fromJust, fromMaybe)
+import Data.Maybe (catMaybes, fromJust, fromMaybe, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
 import Data.Text (Text, unpack)
 import Data.Text qualified as T
@@ -23,10 +24,10 @@ import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
 import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (kindsIn, nameOf)
+import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..))
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult)
 import Echidna.Types.Worker
 import Echidna.Utility (applyAnsiColor, timePrefix)
@@ -65,21 +66,43 @@ ppSeed (campaign:_) = show campaign.genDict.defSeed
 
 ppCampaign :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
 ppCampaign workerStates = do
-  tests <- liftIO . traverse readIORef =<< asks (.testRefs)
+  env <- ask
+  tests <- liftIO $ traverse readIORef env.testRefs
   testsPrinted <- ppTests tests
   coveragePrinted <- ppCoverage
   let seedPrinted = "Seed: " <> ppSeed workerStates
   corpusPrinted <- ppCorpus
   let callsPrinted = ppTotalCalls workerStates
+  kindsPrinted <- ppKinds workerStates tests
   logicalCoveragePrinted <- ppLogicalCoverage workerStates
-  pure $ unlines
+  pure $ unlines $
     [ testsPrinted
     , coveragePrinted
     , corpusPrinted
     , seedPrinted
     , callsPrinted
-    , logicalCoveragePrinted
-    ]
+    ] ++ kindsPrinted ++ toList (ppFoundryCores env workerStates) ++
+    [ logicalCoveragePrinted ]
+
+-- | A line for each kind of fuzz worker, when there are several.
+ppKinds :: (MonadIO m, MonadReader Env m) => [WorkerState] -> [EchidnaTest] -> m [String]
+ppKinds workerStates tests = do
+  env <- ask
+  let conf = env.cfg.campaignConf
+      isFuzzer worker = worker < getNFuzzWorkers conf
+      kindOf = coreOf conf.cores
+      kinds = kindsIn conf.cores
+  forM (if length kinds > 1 then kinds else []) $ \kind -> do
+    entries <- liftIO $ corpusSize <$> readIORef (corpusFor env kind)
+    let states = [ state | state <- workerStates, isFuzzer state.workerId, kindOf state.workerId == kind ]
+        failedFirst = [ () | Just worker <- (.workerId) <$> filter didFail tests, isFuzzer worker, kindOf worker == kind ]
+    pure $ nameOf kind <> ": " <> intercalate ", "
+      [ "workers " <> show (length states)
+      , "calls " <> show (sum $ (.ncalls) <$> states)
+      , "sequences " <> show (sum $ (.ncallseqs) <$> states)
+      , "corpus entries " <> show entries
+      , "tests failed first " <> show (length failedFirst)
+      ]
 
 ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
 ppLogicalCoverage workerStates = do
@@ -168,6 +191,25 @@ ppCorpusSizes env = case kindsIn env.cfg.campaignConf.cores of
   [kind] -> show <$> size kind
   kinds -> intercalate " + " <$> traverse (\kind -> (<> " " <> nameOf kind) . show <$> size kind) kinds
   where size = fmap corpusSize . readIORef . corpusFor env
+
+-- | What the cores of the foundry workers say, all together, if there are any.
+-- Their corpus is the one they fuzz with, not the files.
+ppFoundryCores :: Env -> [WorkerState] -> Maybe String
+ppFoundryCores env workerStates
+  | workers == 0 = Nothing
+  | otherwise = Just $ "foundry cores: " <> show (length cores) <> "/" <> show workers <> " work"
+      <> ", runs " <> total (.runs) <> ", calls " <> total (.calls)
+      <> ", sequences " <> total (.sequences) <> " (" <> total (.favored) <> " favored), jumps " <> most (.jumps)
+      <> ", dictionary " <> most (.inDictionary) <> " + " <> most (.addresses) <> " addresses"
+      <> concat [ ", foundry worker " <> show state.workerId <> ": " <> show done <> " of " <> show count <> " start sequences"
+                | state <- workerStates, Just (done, count) <- [state.replaying] ]
+  where
+    conf = env.cfg.campaignConf
+    workers = length $ filter ((== Foundry) . coreOf conf.cores) [0 .. getNFuzzWorkers conf - 1]
+    cores = mapMaybe (.coreNumbers) workerStates
+    total field = show $ sum $ field <$> cores
+    -- each has its own, with much the same in it
+    most field = show $ maximum $ 0 : (field <$> cores)
 
 -- | Pretty-print the status of a solved test.
 ppFail :: (MonadReader Env m, MonadIO m) => Maybe (Int, Int) -> TxResult -> VM Concrete -> [Tx] -> m String

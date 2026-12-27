@@ -19,6 +19,8 @@ import Echidna.Types.Coverage (CovEntry, CovSlot)
 
 data Base
 data Machine
+-- | What chooses the calls of a foundry worker, see "Echidna.Foundry"
+data Core
 
 data Evm2 = Evm2
   { shared  :: MVar (Maybe Shared)
@@ -68,6 +70,9 @@ data Worker = Worker
     -- ^ Where its hit counts go; without a slot the machine does not count
   , judge   :: Maybe Judge
     -- ^ When a call is new; without one, if it is new to the coverage of all
+  , asked   :: IORef (Maybe (Ptr Core))
+    -- ^ Between the choice of a call and its end: the core that chose it and has
+    -- to hear what it did. Always 'Nothing' for other calls and other workers.
   }
 
 -- | When a call is new for a worker that is compared with its own kind only.

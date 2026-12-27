@@ -1,0 +1,62 @@
+// Contracts for the tests of Tests/Foundry.hs.
+pragma solidity >=0.8.0;
+
+// What a declaration can have.
+contract Declared {
+    struct Pair { uint256 a; address[] b; }
+    enum Color { Red, Green }
+
+    event Moved(address indexed who, uint256 amount);
+    event Raw(bytes32 word) anonymous;
+
+    function plain(uint8 x, int96 y) external {}
+    function pay(Pair[] calldata pairs, Color color) external payable returns (uint256, bytes memory) {
+        emit Moved(msg.sender, msg.value + pairs.length + uint256(color));
+        return (1, "");
+    }
+    function many(bytes4 a, string calldata b, bool[2][] calldata c) external returns (Pair memory pair) { emit Raw(a); }
+    function look() external view returns (uint256) { return address(this).balance; }
+}
+
+// A failure behind three steps: a number of the source, a value of the storage,
+// and a sequence that is kept and changed.
+contract Planted {
+    uint256 stage;
+    bytes32 public secret;
+
+    function open(uint256 key) external { if (key == 271828182845904523 && stage == 0) stage = 1; }
+
+    function choose(address who, uint96 amount) external {
+        require(stage == 1);
+        if (amount > 1 ether && amount % 7 == 3) {
+            secret = keccak256(abi.encode(who, amount));
+            stage = 2;
+        }
+    }
+
+    function tell(bytes32 word) external {
+        require(stage == 2);
+        assert(word != secret);
+    }
+
+    function noise(uint256[] calldata words, string calldata name) external returns (uint256 sum) {
+        for (uint256 i; i < words.length && i < 20; i++) sum ^= words[i];
+        if (bytes(name).length > 30) stage = 0;
+    }
+}
+
+interface Cheats {
+    function assume(bool ok) external pure;
+    function toString(uint256 n) external pure returns (string memory);
+}
+
+// Many of its calls cannot run in evm2.
+contract ForHevm {
+    Cheats constant vm = Cheats(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    uint256 count;
+
+    function text(uint256 n) external returns (uint256) { count += bytes(vm.toString(n)).length; return count; }
+    function assumed(uint8 n) external { vm.assume(n > 100); count++; }
+    function plain(uint256 n) external { require(n > 5); count++; }
+    function boom(uint256 n) external { vm.toString(n); assert(count < 50); }
+}

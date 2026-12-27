@@ -7,6 +7,7 @@
 module Echidna.Evm2
   ( Evm2
   , newEvm2
+  , startWorker
   , callEvm2
   , withReplayer
   , workerOf
@@ -16,6 +17,7 @@ module Echidna.Evm2
   , judgeIn
   , handInCounts
   , sameOutcome
+  , tellResult
   , noteRefused
   , noteCompared
   , noteGas
@@ -28,16 +30,14 @@ module Echidna.Evm2
 
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
 import Control.Exception (mask_)
-import Control.Monad (forM, forM_, replicateM, replicateM_, unless, void, when)
-import Control.Monad.State.Strict (StateT(..), evalStateT, execStateT, lift)
+import Control.Monad (forM, forM_, replicateM_, unless, void, when)
+import Control.Monad.State.Strict (evalStateT, execStateT, lift)
 import Data.Bits (bit, testBit)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.DoubleWord (Word128(..), Word160(..), Word256(..))
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Foldable (foldl')
-import Data.Functor ((<&>))
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -48,8 +48,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Vector qualified as V
 import Data.Word (Word64)
-import Foreign (Ptr, alloca, castPtr, nullPtr, peek, plusPtr, withArrayLen)
-import Foreign.C.Types (CSize)
+import Foreign (alloca, nullPtr, peek)
 import System.IO (hPutStrLn, stderr)
 import Optics.Core
 
@@ -60,6 +59,7 @@ import EVM.Types hiding (Env)
 import Echidna.Coverage.HitCounts (slotEntryFor)
 import Echidna.Events (emptyEvents)
 import Echidna.Evm2.Foreign
+import Echidna.Evm2.Words
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
 import Echidna.Transaction (hasSelfdestructed, setupTx)
@@ -71,8 +71,7 @@ import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry(..), copyCov
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2
-import Echidna.Types.Solidity (SolConf(..))
-import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult(Stop), getResult)
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
 
 type Contracts = Map (Expr EAddr) Contract
 
@@ -82,22 +81,7 @@ type Contracts = Map (Expr EAddr) Contract
 same :: a -> a -> Bool
 same !a !b = ptrEq a b
 
--- * Writing: numbers are four 64-bit words, lowest first; bytes are a length
--- and then words.
-
-type Words = [Word64] -> [Word64]
-
-num :: W256 -> Words
-num (W256 (Word256 (Word128 a b) (Word128 c d))) = ([d, c, b, a] ++)
-
-address :: Addr -> Words
-address (Addr (Word160 a (Word128 b c))) = ([c, b, fromIntegral a, 0] ++)
-
-bytes :: ByteString -> Words
-bytes bs = (fromIntegral (BS.length bs) :) . go bs
-  where
-    go rest | BS.null rest = id
-            | otherwise = (BS.foldr' (\b w -> w * 256 + fromIntegral b) 0 (BS.take 8 rest) :) . go (BS.drop 8 rest)
+-- * State as words, see "Echidna.Evm2.Words"
 
 -- | An account, whole or as its difference to the one the engine has.
 -- flags: 1 exists, 2 code follows, 4 live contract, 8 slots replace all others
@@ -129,41 +113,6 @@ codeOf c = case c.code of
   RuntimeCode (ConcreteRuntimeCode bs) -> bs
   InitCode bs _ -> bs
   _ -> error "evm2: code is not concrete"
-
-withWords :: Words -> (Ptr Word64 -> CSize -> IO a) -> IO a
-withWords ws act = withArrayLen (ws []) $ \n p -> act p (fromIntegral n)
-
--- * Reading
-
-type Reader = StateT (Ptr Word64) IO
-
-word64 :: Reader Word64
-word64 = StateT $ \p -> do
-  !w <- peek p
-  pure (w, p `plusPtr` 8)
-
-int :: Reader Int
-int = fromIntegral <$> word64
-
-getNum :: Reader W256
-getNum = do
-  d <- word64; c <- word64; b <- word64; a <- word64
-  pure $! W256 (Word256 (Word128 a b) (Word128 c d))
-
-getAddress :: Reader Addr
-getAddress = do
-  c <- word64; b <- word64; a <- word64; _ <- word64
-  pure $! Addr (Word160 (fromIntegral a) (Word128 b c))
-
-getBytes :: Reader ByteString
-getBytes = do
-  len <- int
-  StateT $ \p -> do
-    bs <- BS.packCStringLen (castPtr p, len)
-    pure (bs, p `plusPtr` (8 * ((len + 7) `div` 8)))
-
-times :: Reader a -> Reader [a]
-times one = int >>= (`replicateM` one)
 
 -- * State
 
@@ -207,6 +156,15 @@ coverageByKind env = Map.fromList <$> forM kinds (\kind -> do
     conf = env.cfg.campaignConf
     kinds = [kind | length (kindsIn conf.cores) > 1, kind <- kindsIn conf.cores, (rulesFor conf kind).newRule == EchidnaNew]
 
+-- | The machine of the fuzz worker with this slot, before its first call. The
+-- 'VM' is that after setUp.
+startWorker :: Env -> CovSlot -> VM Concrete -> IO (Shared, Worker)
+startWorker env slot vm = case env.evm2 of
+  Just evm2 | Just ref <- workerOf evm2 slot.slotIx -> do
+    shared <- sharedFor env evm2 vm
+    (shared,) <$> workerFor shared ref (countsIn env slot) (judgeIn env evm2 slot)
+  _ -> error "evm2: no machine for this worker"
+
 -- | The machine, made at the first call. With a slot it also counts how often
 -- each instruction runs, and with a kind a call is new when it is new to that.
 workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> Maybe CoreKind -> IO Worker
@@ -218,9 +176,10 @@ workerFor shared ref counts kind = readIORef ref >>= \case
     units <- newIORef IntMap.empty
     codes <- newIORef IntMap.empty
     alone <- newIORef False
+    asked <- newIORef Nothing
     forM_ counts $ const $ c_machineCount machine
     let judge = ByCoverage . (shared.coverageOf Map.!) <$> kind
-        worker = Worker { machine, holds, units, codes, alone, counts, judge }
+        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked }
     writeIORef ref (Just worker)
     pure worker
 
@@ -297,7 +256,8 @@ withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
 -- the call. The first result is the 'VM' at the end of the call, before a
 -- revert is undone; the last one says whether coverage grew, or with a kind
 -- whether the call is new to that. With a slot, its hit counts grow too, some
--- calls later.
+-- calls later. A call that a core chose is told to it, once, by the run that
+-- ends; if hevm has to do it, by 'tellResult'.
 callEvm2
   :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe CoreKind -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
@@ -315,14 +275,20 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
       hold worker Map.empty
       let run = withWords (input ready forget) $ \p n -> alloca $ \len -> do
             when forget $ writeIORef worker.units IntMap.empty
-            out <- c_machineCall worker.machine p n len
+            asked <- readIORef worker.asked
+            out <- maybe c_machineCall c_coreCall asked worker.machine p n len
             size <- peek len
             answer <- evalStateT (getAnswer env evm2 shared worker entryOf vm ready) out
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
               Left (Refused why) -> pure (Left why) -- its state is that before the call
-              Right done -> pure (Right done)
+              Left CoreFailed -> do
+                writeIORef worker.asked Nothing
+                callEvm2 env evm2 machineOf counts judge entryOf tx vm0
+              Right done -> do
+                forM_ asked $ const $ writeIORef worker.asked Nothing
+                pure (Right done)
       run
   | otherwise = pure (Left "kind of call")
   where
@@ -338,6 +304,7 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
 data NoAnswer
   = Missing (IO ()) -- ^ Do this and run the call again
   | Refused String
+  | CoreFailed -- ^ Run the call without it. The core says why when it is asked for the next call
 
 getAnswer
   :: Env -> Evm2 -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
@@ -392,6 +359,9 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     why <- getBytes
     lift $ hold worker vm.env.contracts
     pure $ Left $ Refused $ T.unpack $ decodeUtf8Lenient why
+  5 -> do
+    lift $ hold worker shared.start
+    pure $ Left CoreFailed
   _ -> do
     -- the machine broke and is a new one
     lift $ hold worker shared.start
@@ -415,6 +385,23 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
           !storage = if null slots then old.storage else ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) (stored old) slots
           !new = old { balance, nonce = Just (fromIntegral nonce), storage } :: Contract
       pure (a, new)
+
+-- | hevm had to run a call. If the core of a foundry worker chose it, tell it how
+-- the call ended. Of the rest that hevm saw it learns nothing.
+tellResult :: Evm2 -> CovSlot -> VMResult Concrete -> IO ()
+tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIORef ref >>= \started ->
+  forM_ started $ \worker -> readIORef worker.asked >>= \asked -> forM_ asked $ \core -> do
+    writeIORef worker.asked Nothing
+    withWords how $ \p n -> alloca $ \len -> do
+      out <- c_coreTellPlain core p n len
+      size <- peek len
+      c_free out size
+  where
+    how = case result of
+      VMSuccess output -> (0 :) . bytes (forceBuf output)
+      VMFailure (Revert output) -> (1 :) . bytes (forceBuf output)
+      VMFailure AssumeCheatFailed -> (2 :) . bytes ""
+      _ -> (1 :) . bytes ""
 
 -- | What the call reached for the first time. Same marks as 'addCoverage':
 -- a call depth per instruction, jumps, and the result at the last instruction.

@@ -39,8 +39,9 @@ coverageEdges: true
 #number w is of kind w modulo the length of the list. An echidna worker mutates
 #sequences of the corpus as Echidna does. For a foundry worker the invariant
 #fuzzer of Foundry chooses each call, with a corpus and a dictionary of its own.
-#It needs engine: evm2 and does not work in a cluster yet. A medusish worker goes
-#by the rules of Medusa; it is not finished. mutConsts is for echidna workers only
+#It needs engine: evm2 and coverage: true. A shard of a cluster needs an echidna
+#worker beside it, which replays what other shards found. A medusish worker goes by
+#the rules of Medusa; it is not finished. mutConsts is for echidna workers only
 cores: []
 #switchesOff names rules of the medusish workers that go back to those of an
 #echidna worker, to measure what each is worth: callByCall, upToFinding, medusaNew,

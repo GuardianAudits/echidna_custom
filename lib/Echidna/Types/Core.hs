@@ -40,10 +40,11 @@ nameOf = map toLower . show
 
 -- | What each worker of these kinds replays at the start. The workers of one
 -- kind have all sequences between them, so every kind makes its corpus from
--- all of them.
+-- all of them. But every foundry worker replays all: a core only learns from
+-- what it runs itself.
 splitAmong :: [CoreKind] -> [a] -> [[a]]
 splitAmong kinds sequences = Map.elems $ Map.fromList $ concat
-  [ zip workers (evenly (length workers) ++ repeat [])
+  [ zip workers $ if kind == Foundry then repeat sequences else evenly (length workers) ++ repeat []
   | kind <- nub kinds
   , let workers = [ worker | (worker, k) <- zip [0 :: Int ..] kinds, k == kind ]
   ]

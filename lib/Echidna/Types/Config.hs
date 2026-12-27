@@ -25,6 +25,7 @@ import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Cache
 import Echidna.Types.Campaign (CampaignConf)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
+import Echidna.SourceAnalysis.Literals (Literals)
 import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
@@ -176,6 +177,9 @@ data Env = Env
   , sourceCache :: SourceCache
   , runnableLines :: RunnableLines
     -- ^ of all contracts; lazy: computed by the first report that needs it
+
+  , literals :: Literals
+    -- ^ of the sources; lazy: only read when a worker asks for them
 
   -- | Whether stdout supports ANSI escape codes. Detected once at startup;
   -- false when output is redirected to a file or pipe so traces can be

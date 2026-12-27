@@ -194,6 +194,23 @@ data CampaignConf = CampaignConf
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
   }
 
+-- | What the core of a foundry worker says about itself.
+data CoreNumbers = CoreNumbers
+  { runs        :: !Int
+  , calls       :: !Int
+    -- ^ that it was told of
+  , sequences   :: !Int
+    -- ^ in its corpus
+  , favored     :: !Int
+    -- ^ those of them that led to new coverage more often than others
+  , jumps       :: !Int
+    -- ^ that it has seen
+  , inDictionary :: !Int
+    -- ^ values, without the addresses
+  , addresses   :: !Int
+  , savedStates :: !Int
+  } deriving (Eq, Show)
+
 -- | The state of a fuzzing campaign.
 data WorkerState = WorkerState
   { workerId    :: !Int
@@ -207,6 +224,11 @@ data WorkerState = WorkerState
     -- worker counts as 'Echidna'.
   , rules       :: !Rules
     -- ^ How this worker chooses calls and what it keeps
+  , coreNumbers :: !(Maybe CoreNumbers)
+    -- ^ Of a foundry worker, after its last run
+  , replaying   :: !(Maybe (Int, Int))
+    -- ^ How many sequences of the start corpus a foundry worker has replayed,
+    -- and of how many. 'Nothing' when it is done.
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -234,6 +256,8 @@ initialWorkerState =
               , genDict = emptyDict
               , core = Echidna
               , rules = rulesOf Echidna
+              , coreNumbers = Nothing
+              , replaying = Nothing
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0
@@ -281,6 +305,11 @@ defaultLogicalCoverageMaxSamples = 20
 
 defaultLogicalCoverageMaxDepth :: Int
 defaultLogicalCoverageMaxDepth = 2
+
+-- | Whether this worker makes calls with the values of its 'genDict'. The core
+-- of a foundry worker has a dictionary of its own.
+fillsDictionary :: WorkerState -> Bool
+fillsDictionary worker = worker.core /= Foundry
 
 -- | The rules of a fuzz worker.
 rulesFor :: CampaignConf -> CoreKind -> Rules

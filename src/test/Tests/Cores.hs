@@ -1,12 +1,13 @@
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
-module Tests.Cores (coreTests) where
+module Tests.Cores (coreTests, Campaign, prepare, fuzzAs) where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
 import Control.Monad (when)
+import Control.Monad.Reader (runReaderT)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Text (Text)
@@ -33,6 +34,7 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Worker (WorkerType(..))
+import Echidna.UI.Report (ppCampaign)
 
 coreTests :: TestTree
 coreTests = testGroup "Kinds of workers"
@@ -63,15 +65,18 @@ coreTests = testGroup "Kinds of workers"
         foundry "" >>= (@?= "nothing")
         foundry "\ncoverage: false" >>= (@?= "foundry workers need coverage: true")
         foundry "\nallEvents: true" >>= (@?= "foundry workers need allEvents: false, with it every call runs in hevm")
-        foundry "\ncluster:\n  isolated: true" >>= (@?= "foundry workers do not work in a cluster yet")
+        foundry "\nworkers: 2\ncluster:\n  isolated: true" >>= (@?= "nothing")
+        refused "cores: [foundry, echidna]\nengine: evm2\nworkers: 1\ncluster:\n  isolated: true"
+          >>= (@?= "a shard with foundry workers needs an echidna worker too, to replay what other shards found")
   , testCase "every kind replays all sequences" $ do
       splitAmong (replicate 3 Echidna) ['a' .. 'g'] @?= ["abc", "de", "fg"]
       splitAmong [Echidna, Medusish, Echidna, Medusish] ['a' .. 'e'] @?= ["abc", "abc", "de", "de"]
       splitAmong [Echidna, Medusish, Medusish] ['a'] @?= ["a", "a", ""]
+      splitAmong [Echidna, Foundry, Echidna, Foundry] ['a' .. 'c'] @?= ["ab", "abc", "c", "abc"]
       splitAmong [] ['a'] @?= []
   , testCase "each kind has a corpus of its own" $ do
       -- by the rules of an echidna worker, so that only the corpus differs
-      campaign@(env, _, _) <- prepare "Steps" Hevm $ \conf ->
+      campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->
         conf { cores = [Echidna, Medusish], medusishRules = rulesOf Echidna, workers = Just 2, testLimit = 2000 }
       let sizes = (,) <$> (length <$> readIORef env.corpusRef) <*> (length <$> readIORef env.medusishCorpusRef)
       fuzzAs 1 campaign
@@ -82,14 +87,26 @@ coreTests = testGroup "Kinds of workers"
       (_, after) <- sizes
       after @?= some
       -- on its own the echidna worker finds what it needs
-      other@(env', _, _) <- prepare "Steps" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 2000 }
+      other@(env', _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 2000 }
       fuzzAs 0 other
       kept <- length <$> readIORef env'.corpusRef
       assertBool "the echidna worker kept nothing" $ kept > 0
       length <$> readIORef env'.medusishCorpusRef >>= (@?= 0)
+  , testCase "the end report has a line for each kind when there are several" $ do
+      let report cores = do
+            (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)
+              { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
+              , campaignConf = defaultConfig.campaignConf { cores, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
+              } FuzzWorker
+            lines <$> runReaderT (ppCampaign [state]) env
+      plain <- report []
+      report [Echidna] >>= (@?= plain)
+      several <- report [Echidna, Medusish]
+      map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
+        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
   , testCase "an echidna worker finds the same beside another kind" $ when Evm2.available $ do
       let corpusOf cores workersBefore = do
-            campaign@(env, _, _) <- prepare "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
+            campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
             mapM_ (`fuzzAs` campaign) workersBefore
             fuzzAs 0 campaign
             points <- readPrimVar env.coveragePoints
@@ -112,10 +129,10 @@ coreTests = testGroup "Kinds of workers"
 
 type Campaign = (Env, VM Concrete, GenDict)
 
--- | A contract of Cores.sol, deployed.
-prepare :: Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepare contract engine change = do
-  let file = "cores/Cores.sol" :| []
+-- | A contract of this file, deployed.
+prepare :: FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
+prepare path contract engine change = do
+  let file = path :| []
       conf = overrideQuiet defaultConfig
         { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
         , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }

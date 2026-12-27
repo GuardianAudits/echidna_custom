@@ -1,0 +1,156 @@
+-- | Workers whose calls the invariant fuzzer of Foundry chooses, see "Echidna.Foundry".
+module Tests.FoundryWorkers (foundryWorkerTests) where
+
+import Control.Concurrent.STM (newBroadcastTChanIO)
+import Control.Monad (forM_, replicateM, when)
+import Data.ByteString qualified as BS
+import Data.Foldable (toList)
+import Data.IORef (newIORef, readIORef)
+import Data.List (isPrefixOf, sort)
+import Data.Map qualified as Map
+import Data.Primitive.PrimVar (readPrimVar)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Vector qualified as V
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
+
+import EVM.ABI (AbiType(..), AbiValue(..))
+import EVM.Types (Addr, Expr(ConcreteBuf), VM, VMResult(VMSuccess), VMType(Concrete))
+
+import Echidna.ABI (GenDict(..))
+import Echidna.Agent.Fuzzer (FuzzerAgent(..))
+import Echidna.Evm2 (tellResult)
+import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Foundry
+import Echidna.Types.Agent (runAgent)
+import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
+import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Engine (Engine(..))
+import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.Test (EchidnaTest(..), TestType(..), didFail)
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
+import Echidna.Types.World (World(..))
+import Tests.Cores (prepare)
+
+foundryWorkerTests :: TestTree
+foundryWorkerTests = testGroup "Foundry workers"
+  [ testCase "calldata becomes a function with its arguments" $ do
+      let functions = functionsOf [(here, pure ("pay", types)), (there, pure ("stop", []))]
+          types = [AbiArrayDynamicType pairType, AbiIntType 96, AbiStringType, AbiBytesType 4]
+          pairType = AbiTupleType $ V.fromList [AbiUIntType 8, AbiArrayDynamicType AbiAddressType]
+          pair n = AbiTuple $ V.fromList [AbiUInt 8 n, AbiArrayDynamic AbiAddressType $ V.fromList [AbiAddress here, AbiAddress 0]]
+          call = SolCall ("pay", [AbiArrayDynamic pairType $ V.fromList [pair 1, pair 255], AbiInt 96 (-7), AbiString "\xff\&a", AbiBytes 4 "1234"])
+          calldata = calldataOf call
+      decodeCall functions here calldata @?= call
+      decodeCall functions there (calldataOf $ SolCall ("stop", [])) @?= SolCall ("stop", [])
+      -- another contract, no such function, cut off, too long, and a number with more bits than its type
+      let kept other = decodeCall functions here other @?= SolCalldata other
+      decodeCall functions there calldata @?= SolCalldata calldata
+      mapM_ kept ["", "abc", BS.replicate 4 0, BS.take 40 calldata, calldata <> "0", BS.take 36 calldata <> BS.replicate 32 1 <> BS.drop 68 calldata]
+  , testCase "a wait goes to the call after it" $ do
+      let call = tx (SolCalldata "a")
+          wait = tx NoCall
+      withoutWaits [call { delay = (1, 2) }, wait { delay = (3, 4) }, wait { delay = (5, 6) }, call { delay = (7, 0) }, wait]
+        @?= Just [call { delay = (1, 2) }, call { delay = (15, 10) }]
+      withoutWaits [call, tx (SolCreate "")] @?= Nothing
+  , testCase "functions and events as the core gets them" $ do
+      (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm id
+      targets <- targetsOf env vm
+      sort (foldMap snd targets) @?=
+        [ "event Moved(address indexed,uint256)"
+        , "event Raw(bytes32) anonymous"
+        , "function look() returns (uint256)"
+        , "function many(bytes4,string,bool[2][]) returns ((uint256,address[]))"
+        , "function pay((uint256,address[])[],uint8) payable returns (uint256,bytes)"
+        , "function plain(uint8,int96)"
+        ]
+  , withCores "calls of the core are functions with arguments" $ do
+      (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" FastEvm $ alone Foundry
+      evm2 <- maybe (assertFailure "no evm2") pure env.evm2
+      made <- withCore env 0 vm 7 $ \core -> replicateM 300 $ do
+        beginRun core >>= assertBool "the core failed"
+        calls <- replicateM env.cfg.campaignConf.seqLen $ do
+          call <- nextCall core >>= \case { Call tx -> pure tx; _ -> assertFailure "no call" }
+          call <$ tellResult evm2 (env.coverageSlots V.! 0) (VMSuccess $ ConcreteBuf "")
+        calls <$ endRun core
+      let calls = concat made
+      [ calldata | Tx { call = SolCalldata calldata } <- calls ] @?= []
+      Set.fromList [ name | Tx { call = SolCall (name, _) } <- calls ] @?= Set.fromList ["plain", "pay", "many", "look"]
+      Set.fromList ((.src) <$> calls) @?= env.world.senders
+      assertBool "no call sends ether" $ any ((> 0) . (.value)) calls
+      assertBool "too much ether" $ all ((<= env.cfg.txConf.maxValue) . (.value)) calls
+      assertBool "too long a wait" $ all (\tx' -> fst tx'.delay <= env.cfg.txConf.maxTimeDelay && snd tx'.delay <= env.cfg.txConf.maxBlockDelay) calls
+      assertBool "always the same waits" $ Set.size (Set.fromList $ (.delay) <$> calls) > 1000
+  , withCores "finds a failure behind a constant, a stored value and a kept sequence" $
+      forM_ [1 .. 5] $ \seed -> do
+        (env, _) <- fuzzed "Planted" seed 40000 $ \conf -> conf { stopOnFail = True }
+        failures env >>= assertEqual ("seed " <> show seed) ["tell"]
+  , withCores "a seed gives the same campaign twice" $ do
+      let campaign = do
+            (env, state) <- fuzzed "Planted" 3 10000 id
+            (state.coreNumbers,,) <$> readIORef env.foundryCorpusRef <*> covered env
+      first <- campaign
+      campaign >>= (@?= first)
+  , withCores "the corpus covers for an echidna worker what it covered for the core" $ do
+      (env, _) <- fuzzed "Planted" 3 10000 id
+      corpus <- map snd . toList <$> readIORef env.foundryCorpusRef
+      assertBool "too few sequences" $ length corpus > 2
+      (again, _) <- replayed Echidna "Planted" corpus
+      covered again >>= \n -> covered env >>= (@?= n)
+  , withCores "a core learns from the corpus of another campaign" $ do
+      (env, _) <- fuzzed "Planted" 3 10000 id
+      corpus <- map snd . toList <$> readIORef env.foundryCorpusRef
+      (again, state) <- replayed Foundry "Planted" corpus
+      covered again >>= \(points, edges) -> covered env >>= \(points', edges') ->
+        assertBool "something is not covered" $ points >= points' && edges >= edges'
+      (.runs) <$> state.coreNumbers @?= Just (length corpus)
+      assertBool "nothing was kept" $ maybe False ((> 1) . (.sequences)) state.coreNumbers
+  , withCores "the core hears of every call once, also of those that hevm runs" $ do
+      (env, state) <- fuzzed "ForHevm" 1 5000 id
+      notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+      let refused = sum [ n | (what, n) <- Map.toList notes, "evm2: call given to hevm" `isPrefixOf` what ]
+      assertBool ("too few calls in hevm: " <> show notes) $ refused > 500
+      -- one more for the state at the start of each sequence
+      (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
+      failures env >>= (@?= ["boom"])
+  ]
+  where
+  withCores name act = testCase name $ when Evm2.available act
+  here = 0x1000000000000000000000000000000000000001 :: Addr
+  there = 2
+  tx call = Tx { call, src = 1, dst = here, gas = 0, gasprice = 0, value = 0, delay = (0, 0) }
+
+alone :: CoreKind -> CampaignConf -> CampaignConf
+alone kind conf = conf { cores = [kind], workers = Just 1, seqLen = 100 }
+
+-- | A campaign of one foundry worker with this seed and so many calls.
+fuzzed :: Text -> Int -> Int -> (CampaignConf -> CampaignConf) -> IO (Env, WorkerState)
+fuzzed contract seed limit change = do
+  (env, vm, dict) <- prepare "cores/Foundry.sol" contract FastEvm $ \conf -> change (alone Foundry conf) { testLimit = limit }
+  (env,) <$> agent env vm dict { defSeed = seed } [] limit
+
+-- | A worker that only replays these sequences.
+replayed :: CoreKind -> Text -> [[Tx]] -> IO (Env, WorkerState)
+replayed kind contract corpus = do
+  (env, vm, dict) <- prepare "cores/Foundry.sol" contract FastEvm $ alone kind
+  -- without a call to make it would only shrink, and have no core
+  (env,) <$> agent env vm dict [ ("", pure $ Just txs) | txs <- corpus ] 1
+
+agent :: Env -> VM Concrete -> GenDict -> [(FilePath, IO (Maybe [Tx]))] -> Int -> IO WorkerState
+agent env vm dict corpus limit = do
+  bus <- newBroadcastTChanIO
+  stateRef <- newIORef initialWorkerState
+  runAgent (FuzzerAgent 0 0 vm dict corpus limit stateRef True) bus env
+  readIORef stateRef
+
+-- | How many instructions and jumps were covered.
+covered :: Env -> IO (Int, Int)
+covered env = (,) <$> readPrimVar env.coveragePoints <*> readPrimVar env.coverageEdgePoints
+
+-- | The functions with a failed assertion.
+failures :: Env -> IO [Text]
+failures env = do
+  tests <- traverse readIORef env.testRefs
+  pure [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]

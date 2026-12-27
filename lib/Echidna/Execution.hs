@@ -5,7 +5,7 @@ module Echidna.Execution where
 
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
-import Control.Monad (when, unless, forM, forM_, foldM, join, zipWithM)
+import Control.Monad (when, unless, forM, forM_, foldM, join, void, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
 import Control.Monad.Reader (MonadReader, asks, liftIO, ask, local, runReaderT)
@@ -66,7 +66,14 @@ replayCorpus
   -> VM Concrete -- ^ VM to start replaying from
   -> [(FilePath, IO (Maybe [Tx]))] -- ^ corpus to replay
   -> m ()
-replayCorpus publishState vm txSeqs =
+replayCorpus publishState vm = replayCorpusWith vm $ \_ txSeq ->
+  void $ callseqWithStateFlush publishState vm txSeq True
+
+-- | 'replayCorpus' with another way to run a sequence, which also gets its number
+replayCorpusWith
+  :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
+  => VM Concrete -> (Int -> [Tx] -> m ()) -> [(FilePath, IO (Maybe [Tx]))] -> m ()
+replayCorpusWith vm replay txSeqs =
   forM_ (zip [1..] txSeqs) $ \(i, (file, readTxs)) -> liftIO readTxs >>= \case
     Nothing -> pushWorkerEvent (Log ("Not a readable transaction sequence, skipped: " <> file))
     Just txSeq -> do
@@ -75,7 +82,7 @@ replayCorpus publishState vm txSeqs =
               List.filter (\case Tx { call = NoCall } -> False; _ -> True) txSeq
       case maybeFaultyTx of
         Nothing -> do
-          _ <- callseqWithStateFlush publishState vm txSeq True
+          replay i txSeq
           pushWorkerEvent (TxSequenceReplayed file i (length txSeqs))
         Just faultyTx ->
           pushWorkerEvent (TxSequenceReplayFailed file faultyTx)
@@ -110,16 +117,16 @@ callseqFrom
   -> VM Concrete
   -> [Tx]
   -> m (VM Concrete, Bool)
-callseqFrom origin publishState vm txSeq = callseqDeciding origin publishState vm (pure <$> txSeq)
+callseqFrom origin publishState vm txSeq = callseqDeciding origin publishState vm (pure . Just <$> txSeq)
 
 -- | 'callseqFrom' for calls that are chosen one by one: each action gives a
--- call, right before that call runs.
+-- call, right before that call runs, or 'Nothing' when the sequence is over.
 callseqDeciding
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => SequenceOrigin
   -> m ()
   -> VM Concrete
-  -> [m Tx]
+  -> [m (Maybe Tx)]
   -> m (VM Concrete, Bool)
 callseqDeciding origin publishState vm choices = do
   env <- ask
@@ -251,7 +258,8 @@ callseqDeciding origin publishState vm choices = do
       -- Now we try to parse the return values as solidity constants, and add them to 'GenDict'
       resultMap = returnValues results workerState.genDict.rTypes
       -- union the return results with the new addresses
-      !additions = force $ Map.unionsWith Set.union [resultMap, eventDiffs, diffs]
+      !additions | fillsDictionary workerState = force $ Map.unionsWith Set.union [resultMap, eventDiffs, diffs]
+                 | otherwise = Map.empty
       -- append to the constants dictionary
       !updatedDict = learnValues additions workerState.genDict
 
@@ -409,7 +417,7 @@ execTxOptCObserving observe vm tx = do
     modify' $ \workerState ->
       let
         dict' = case tx.call of
-          SolCall c -> gaddCalls (Set.singleton c) workerState.genDict
+          SolCall c | fillsDictionary workerState -> gaddCalls (Set.singleton c) workerState.genDict
           _ -> workerState.genDict
       in workerState { newCoverage = True, genDict = dict' }
   pure (res, vm'')
@@ -422,7 +430,7 @@ evalSeq
   => m () -- ^ Publish the current worker state
   -> VM Concrete -- ^ Initial VM
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
-  -> [m Tx]
+  -> [m (Maybe Tx)]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
 evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
   go vm executedSoFar eventDiffs choices = do
@@ -433,24 +441,26 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
       if otherFunction lastCall test then pure Nothing else updateOpenTest vm0 vm (reverse executedSoFar) test
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
-    case choices of
-      [] -> pure ([], resetTxTransientState vm, eventDiffs)
-      (choose : remainingChoices) -> do
-        tx <- choose
+    chosen <- maybe (pure Nothing) fst (List.uncons choices)
+    case chosen of
+      Nothing -> pure ([], resetTxTransientState vm, eventDiffs)
+      Just tx -> do
         (result, vm') <- execFunc vm tx
         env <- ask
         useful <- gets (isUseful . (.genDict))
+        learns <- gets fillsDictionary
         let
           -- Values from the events of a reverted call stay out of the dictionary.
           !txEventDiffs = case vm'.result of
             Just (VMFailure _) -> Map.empty
+            _ | not learns -> Map.empty
             _ -> force $ extractEventValues env.dapp useful (vm { logs = [] }) vm'
           !eventDiffs' = MapStrict.unionWith Set.union txEventDiffs eventDiffs
         modify' $ \workerState -> workerState { totalGas = workerState.totalGas + fromIntegral (vm'.burned - vm.burned) }
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
         -- the intermediate VMs are needed, they can be put next to the result
         -- of each transaction - `m ([(Tx, result, VM)])`
-        (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' remainingChoices
+        (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' (drop 1 choices)
         pure ((tx, result) : remaining, vm'', eventDiffs'')
 
 -- | The test for the assertions of one function cannot fail after a call of a

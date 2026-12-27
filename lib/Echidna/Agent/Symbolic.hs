@@ -97,6 +97,8 @@ instance Agent SymbolicAgent where
           , genDict = effectiveGenDict
           , core = Echidna
           , rules = rulesOf Echidna
+          , coreNumbers = Nothing
+          , replaying = Nothing
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0

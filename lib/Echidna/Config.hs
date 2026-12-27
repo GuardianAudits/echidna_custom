@@ -21,7 +21,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), rulesOf, switchesOff)
+import Echidna.Types.Core (CoreKind(..), coreOf, rulesOf, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -244,9 +244,11 @@ checkCores cfg
   | conf.engine == Hevm = Left "foundry workers need engine: evm2"
   | not conf.coverageEnabled = Left "foundry workers need coverage: true"
   | cfg.allEvents = Left "foundry workers need allEvents: false, with it every call runs in hevm"
-  | isJust cfg.clusterConf = Left "foundry workers do not work in a cluster yet"
+  | isJust cfg.clusterConf && Echidna `notElem` kinds = Left "a shard with foundry workers needs an echidna worker too, to replay what other shards found"
   | otherwise = Right ()
-  where conf = cfg.campaignConf
+  where
+    conf = cfg.campaignConf
+    kinds = coreOf conf.cores <$> [0 .. getNFuzzWorkers conf - 1]
 
 -- | Default address for the property test sender.
 defaultPsender :: Addr

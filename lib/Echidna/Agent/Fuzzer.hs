@@ -40,7 +40,8 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, callseqDeciding, updateTests)
+import Echidna.Execution (replayCorpus, replayCorpusWith, callseqDeciding, callseqWithStateFlush, updateTests)
+import Echidna.Foundry (FoundryCore, Next(..), beginRun, endRun, importSequence, nextCall, numbersOf, withCore)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Shrink (shrinkTest)
@@ -49,10 +50,10 @@ import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
-import Echidna.Types.Cluster (SequenceOrigin(Generated))
+import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (coreOf)
+import Echidna.Types.Core (CoreKind(..), coreOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
@@ -100,6 +101,8 @@ instance Agent FuzzerAgent where
           , genDict = effectiveGenDict
           , core
           , rules = rulesFor env.cfg.campaignConf core
+          , coreNumbers = Nothing
+          , replaying = Nothing
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0
@@ -116,30 +119,37 @@ instance Agent FuzzerAgent where
     -- However the campaign ends, its last hit counts are in before anyone
     -- hears that this worker stopped.
     (reason, _) <- (`finally` handInCounts env agent.covSlot) $
+           withFoundry core $ \foundry ->
            flip evalRandT (mkStdGen effectiveSeed) $
            flip runReaderT env $
              flip runStateT initialState $ do
                liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))
                callback
-               void $ replayCorpus callback vm corpus
+               forM_ foundry noteNumbers
+               maybe (replayCorpus callback vm) (replayAsRuns callback vm) foundry corpus
                unless (null corpus) $
                  liftIO $ markInitialCorpusReplayWorkerComplete env.initialCorpusReplayRef
                workerChan <- liftIO $ atomically $ dupTChan bus
-               fuzzerLoop callback vm limit workerChan
+               fuzzerLoop foundry callback vm limit workerChan
 
     when agent.emitStopEvent $
       liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (WorkerStopped reason))
 
     return ()
+    where
+    -- a worker that only shrinks needs no core
+    withFoundry Foundry | agent.testLimit > 0 = withCore env agent.fuzzerId agent.initialVm agent.initialDict.defSeed . (. Just)
+    withFoundry _ = ($ Nothing)
 
 fuzzerLoop
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
-  => m () -- ^ Callback
+  => Maybe FoundryCore
+  -> m () -- ^ Callback
   -> VM Concrete
   -> Int -- ^ Test limit
   -> Bus
   -> m WorkerStopReason
-fuzzerLoop callback vm testLimit bus = do
+fuzzerLoop foundry callback vm testLimit bus = do
   -- Check for messages
   -- TODO: Properly handle messages. For now we just check if we should stop?
   -- But runAgent doesn't return until done.
@@ -159,14 +169,6 @@ fuzzerLoop callback vm testLimit bus = do
     workerId <- gets (.workerId)
 
     let
-      shrinkable test =
-        case test.state of
-          -- we shrink only tests which were solved on this
-          -- worker
-          Large n | test.workerId == Just workerId ->
-            n < shrinkLimit
-          _       -> False
-
       final test =
         case test.state of
           Solved   -> True
@@ -185,8 +187,8 @@ fuzzerLoop callback vm testLimit bus = do
          callback >> pure FastFailed
 
        -- we shrink first before going back to fuzzing
-       | any shrinkable tests ->
-         shrink >> callback >> run
+       | any (toShrink workerId shrinkLimit) tests ->
+         shrinkTests vm >> callback >> run
 
        -- no shrinking work, fuzz
        | (null tests || any isOpen tests) && ncalls < testLimit ->
@@ -203,18 +205,16 @@ fuzzerLoop callback vm testLimit bus = do
        | otherwise ->
          callback >> pure TestLimitReached
 
-  fuzz = asks (.cluster) >>= \case
-    Nothing -> void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm
-    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
+  fuzz = case foundry of
+    Nothing -> fuzzAsEchidna
+    Just core -> do
+      seqLen <- asks (.cfg.campaignConf.seqLen)
+      ran <- foundryRun callback vm Generated seqLen core
+      unless ran fuzzAsEchidna
 
-  shrink = do
-    wid <- gets (.workerId)
-    updateTests $ \test -> do
-      if test.workerId == Just wid then do
-        asks (.cluster) >>= mapM_ (`countShrink` test)
-        shrinkTest vm test
-      else
-        pure Nothing
+  fuzzAsEchidna = asks (.cluster) >>= \case
+    Nothing -> void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm . map (fmap Just)
+    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
 
   checkMessages = do
      -- Non-blocking read
@@ -265,6 +265,26 @@ fuzzerLoop callback vm testLimit bus = do
           when (tid == workerId) $
              modify' $ \s -> s { sampledFunctions = Map.empty }
        _ -> pure ()
+
+-- | Is it for this worker to shrink the test further? We shrink only tests
+-- which were solved on this worker.
+toShrink :: Int -> Int -> EchidnaTest -> Bool
+toShrink worker shrinkLimit test = case test.state of
+  Large n | test.workerId == Just worker -> n < shrinkLimit
+  _ -> False
+
+-- | One round of shrinking for the tests of this worker
+shrinkTests
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => VM Concrete -> m ()
+shrinkTests vm = do
+  wid <- gets (.workerId)
+  updateTests $ \test -> do
+    if test.workerId == Just wid then do
+      asks (.cluster) >>= mapM_ (`countShrink` test)
+      shrinkTest vm test
+    else
+      pure Nothing
 
 -- | Replay a concrete sequence and return a compact JSON report.
 --   Uses 'execTx' directly so the running fuzzing campaign is not perturbed
@@ -347,6 +367,55 @@ randseq deployedContracts = do
   case mbSeq of
     Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
     Nothing -> map pure <$> genStandardSeq deployedContracts
+
+-- | One run of at most so many calls. The core of the foundry worker chooses each right
+-- before it runs. 'False', and no call, when the core failed before.
+foundryRun
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => m () -> VM Concrete -> SequenceOrigin -> Int -> FoundryCore -> m Bool
+foundryRun callback vm origin len core = liftIO (beginRun core) >>= \case
+  False -> pure False
+  True -> do
+    env <- ask
+    let next = liftIO (nextCall core) >>= \case
+          Call tx -> pure (Just tx)
+          RunOver -> pure Nothing
+          Broken -> Just <$> genTx env.world vm.env.contracts
+    void $ callseqDeciding origin callback vm $ replicate len next
+    liftIO $ endRun core
+    True <$ noteNumbers core
+
+-- | Let the status and the reports see how the core is doing.
+noteNumbers :: (MonadIO m, MonadState WorkerState m) => FoundryCore -> m ()
+noteNumbers core = do
+  numbers <- liftIO $ numbersOf core
+  modify' $ \worker -> worker { coreNumbers = numbers }
+
+-- | Replay the corpus as the first runs of a core. It has to see the calls to
+-- learn from them. What it could not have made itself runs without it.
+replayAsRuns
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => m () -> VM Concrete -> FoundryCore -> [(FilePath, IO (Maybe [Tx]))] -> m ()
+replayAsRuns callback vm core corpus = do
+  progress 0
+  replayCorpusWith vm replay corpus
+  modify' $ \worker -> worker { replaying = Nothing }
+  callback
+  where
+  progress n = modify' $ \worker -> worker { replaying = Just (n, length corpus) }
+  replay n txs = do
+    asRun <- liftIO (importSequence core txs) >>= \case
+      Nothing -> pure False
+      Just len -> foundryRun callback vm StartupCorpus len core
+    unless asRun $ void $ callseqWithStateFlush callback vm txs True
+    progress n
+    -- It can last for hours, too long to leave a failure as it was found.
+    shrinkOwn
+  shrinkOwn = do
+    limit <- asks (.cfg.campaignConf.shrinkLimit)
+    worker <- gets (.workerId)
+    tests <- asks (.testRefs) >>= liftIO . traverse readIORef
+    when (any (toShrink worker limit) tests) $ shrinkTests vm >> callback >> shrinkOwn
 
 -- | The corpus of this worker's kind
 ownCorpus :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Corpus

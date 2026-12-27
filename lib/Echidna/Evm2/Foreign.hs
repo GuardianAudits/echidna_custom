@@ -8,7 +8,7 @@ import Data.Word (Word64)
 import Foreign (Ptr)
 import Foreign.C.Types (CSize(..))
 
-import Echidna.Types.Evm2 (Base, Machine)
+import Echidna.Types.Evm2 (Base, Core, Machine)
 
 -- | Whether this build has the engine.
 available :: Bool
@@ -25,6 +25,17 @@ foreign import ccall safe "evm2_machine_call" c_machineCall :: Ptr Machine -> Pt
 foreign import ccall safe "evm2_machine_count" c_machineCount :: Ptr Machine -> IO ()
 foreign import ccall safe "evm2_machine_counts" c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
+
+-- the core of a foundry worker, evm2/src/cores.rs
+foreign import ccall safe "evm2_core_new" c_coreNew :: Ptr Base -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_import" c_coreImport :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_begin" c_coreBegin :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_next" c_coreNext :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_call" c_coreCall :: Ptr Core -> Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_tell_plain" c_coreTellPlain :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_end" c_coreEnd :: Ptr Core -> Word64 -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_stats" c_coreStats :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_free" c_coreFree :: Ptr Core -> IO ()
 #else
 available = False
 
@@ -47,6 +58,24 @@ c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 c_machineCounts = notBuilt
 c_free :: Ptr Word64 -> CSize -> IO ()
 c_free = notBuilt
+c_coreNew :: Ptr Base -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+c_coreNew = notBuilt
+c_coreImport :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+c_coreImport = notBuilt
+c_coreBegin :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
+c_coreBegin = notBuilt
+c_coreNext :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
+c_coreNext = notBuilt
+c_coreCall :: Ptr Core -> Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+c_coreCall = notBuilt
+c_coreTellPlain :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+c_coreTellPlain = notBuilt
+c_coreEnd :: Ptr Core -> Word64 -> Ptr CSize -> IO (Ptr Word64)
+c_coreEnd = notBuilt
+c_coreStats :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
+c_coreStats = notBuilt
+c_coreFree :: Ptr Core -> IO ()
+c_coreFree = notBuilt
 
 notBuilt :: a
 notBuilt = error "this Echidna was built without the evm2 engine"

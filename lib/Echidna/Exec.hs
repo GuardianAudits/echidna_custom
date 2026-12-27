@@ -46,7 +46,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (askEvm2, callEvm2, countsIn, judgeIn, noteCompared, noteGas, noteRefused, sameOutcome, workerOf)
+import Echidna.Evm2 (askEvm2, callEvm2, countsIn, judgeIn, noteCompared, noteGas, noteRefused, sameOutcome, tellResult, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeProgram, codeTypeOf, lookupUsingCodehashOrInsert)
@@ -360,7 +360,9 @@ execTxWithCovObserving observe slot tx = do
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why
-          execTxInHevm observe slot tx
+          (r, grew) <- execTxInHevm observe slot tx
+          liftIO $ tellResult evm2 slot r
+          pure (r, grew)
         Right (end, r, after, grew)
           | env.cfg.campaignConf.engine == CompareEngines -> do
               (r', grew') <- execTxInHevm observe slot tx
