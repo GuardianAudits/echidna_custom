@@ -184,7 +184,7 @@ describeBreak summary records group full = do
     [ "handler: " <> b.handler
     , "reason: " <> fromMaybe "unknown" b.reason
     , "outcome: " <> b.outcome
-    , "found: " <> T.pack (formatTime defaultTimeLocale "%F %T UTC" (posixSecondsToUTCTime (realToFrac b.foundAt))) <> " by " <> stored.shard
+    , "found: " <> T.pack (formatTime defaultTimeLocale "%F %T UTC" (posixSecondsToUTCTime (realToFrac b.foundAt))) <> " by " <> stored.shard <> maybe "" (\how -> " (" <> how <> ")") b.foundHow
     , "hits: " <> T.pack (show (fromMaybe 0 (field "hits" g) :: Int))
     , "", "events of the failing call:" ] <> map ("  " <>) b.logs <>
     [ "", (if null minimized then "full" else "minimized") <> " sequence, " <> T.pack (show (length calls)) <> " calls, the last one fails:" ] <>

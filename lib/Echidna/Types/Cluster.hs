@@ -221,6 +221,9 @@ data BreakReport = BreakReport
     -- ^ All events of the last call, also those that a revert undid
   , foundAt :: !Double
     -- ^ POSIX seconds
+  , foundHow :: !(Maybe Text)
+    -- ^ The kind of the worker, and whether it replayed a file. A shard with
+    -- one kind, or from before there were kinds, does not say
   , txs :: ![Tx]
     -- ^ The full sequence, not minimized
   } deriving (Eq, Show)

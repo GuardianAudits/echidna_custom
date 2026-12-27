@@ -900,6 +900,7 @@ showBreaks summary =
   block g = line g : history g <> [ "      note by " <> text "by" n <> ": " <> oneLine (text "note" n) | n <- fromMaybe [] (field "notes" g) :: [Value] ]
   line g = "  " <> text "group" g <> "  " <> text "handler" g <> ": " <> oneLine (text "reason" g)
     <> "  (" <> show (fromMaybe 0 (field "hits" g) :: Int) <> " hits on " <> unwords (maybe [] (map T.unpack) (field "found_by" g))
+    <> maybe "" ((", first by a " <>) . T.unpack) (field "first_how" g)
     <> maybe "" (\n -> ", " <> show n <> " calls") (calls "shortest" g)
     <> maybe "" (\n -> ", minimized " <> show n) (calls "minimized" g) <> ")"
   -- only what is not plain

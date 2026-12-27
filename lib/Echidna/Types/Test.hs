@@ -106,6 +106,9 @@ data EchidnaTest = EchidnaTest
   , vm         :: Maybe (VM Concrete)
   -- | Worker which falsified the test will also shrink it.
   , workerId   :: Maybe Int
+  , foundHow   :: Maybe Text
+    -- ^ The kind of the worker and what it ran, see 'WorkerState'. Nothing when
+    -- the config names no kinds
   } deriving (Show)
 
 instance ToJSON EchidnaTest where

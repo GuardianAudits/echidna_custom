@@ -446,4 +446,5 @@ mkMinimalTest = EchidnaTest
   , result = error "result not needed for Foundry output tests"
   , vm = Nothing
   , workerId = Nothing
+  , foundHow = Nothing
   }

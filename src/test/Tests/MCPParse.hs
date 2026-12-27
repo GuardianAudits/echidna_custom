@@ -361,7 +361,7 @@ streamableReliabilityTests = testGroup "streamable MCP reliability"
   , testCase "new coverage events do not retain transaction arrays" $ do
       st <- mkStreamableState 10
       let ts = read "2026-06-06 00:00:00" :: LocalTime
-          event = Worker.WorkerEvent 0 Worker.FuzzWorker (Worker.NewCoverage 7 2 0 3 (error "transactions should not be retained"))
+          event = Worker.WorkerEvent 0 Worker.FuzzWorker (Worker.NewCoverage 7 2 0 3 (error "transactions should not be retained") Nothing)
       recordStreamableEvent defaultMCPConf st ts event
       StreamableEventBuffer _ items <- readIORef st.streamableEventsRef
       case items of
@@ -381,7 +381,7 @@ streamableReliabilityTests = testGroup "streamable MCP reliability"
         _ -> assertFailure "expected computed empty coverage to remain cached"
   , testCase "a find makes the coverage old, only a request computes it again" $ do
       st <- mkStreamableState 10
-      let find = Worker.WorkerEvent 0 Worker.FuzzWorker (Worker.NewCoverage 7 2 0 3 [])
+      let find = Worker.WorkerEvent 0 Worker.FuzzWorker (Worker.NewCoverage 7 2 0 3 [] Nothing)
           state = readIORef st.streamableCoverageRef >>= \case
             StreamableCoverageNotComputed -> pure "not computed"
             StreamableCoverageRefreshing _ -> pure "refreshing"
@@ -458,6 +458,7 @@ mkStreamableTestWithState testState txCount = EchidnaTest
   , result = ReturnFalse
   , vm = Nothing
   , workerId = Just 1
+  , foundHow = Nothing
   }
 
 sampleTx :: Tx

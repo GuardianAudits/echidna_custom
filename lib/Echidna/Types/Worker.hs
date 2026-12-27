@@ -1,5 +1,7 @@
 module Echidna.Types.Worker where
 
+import Data.Text (Text)
+
 import Echidna.Types.Test
 import Echidna.Types.Tx
 
@@ -16,7 +18,7 @@ data CampaignEvent
 data WorkerEvent
   = TestFalsified !EchidnaTest
   | TestOptimized !EchidnaTest
-  | NewCoverage { points :: !Int, numCodehashes :: !Int, edges :: !Int, corpusSize :: !Int, transactions :: [Tx] }
+  | NewCoverage { points :: !Int, numCodehashes :: !Int, edges :: !Int, corpusSize :: !Int, transactions :: [Tx], foundHow :: !(Maybe Text) }
   | SymExecError !String
   | SymExecLog !String
   | Log !String

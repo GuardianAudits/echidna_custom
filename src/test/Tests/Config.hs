@@ -46,9 +46,11 @@ configTests = testGroup "Configuration tests" $
   , testCase "edge coverage enabled by default" $
       assertBool "" defaultConfig.campaignConf.coverageEdges
   , testCase "New coverage log keeps its fields in place and appends edges" $ do
-      let line edges = ppWorkerEvent NewCoverage { points = 120, numCodehashes = 4, edges, corpusSize = 7, transactions = [] }
-      assertEqual "without edges" "New coverage: 120 instr, 4 contracts, 7 seqs in corpus (init)" (line 0)
-      assertEqual "with edges" "New coverage: 120 instr, 4 contracts, 7 seqs in corpus (init), 35 edges" (line 35)
+      let line edges foundHow = ppWorkerEvent NewCoverage { points = 120, numCodehashes = 4, edges, corpusSize = 7, transactions = [], foundHow }
+      assertEqual "without edges" "New coverage: 120 instr, 4 contracts, 7 seqs in corpus (init)" (line 0 Nothing)
+      assertEqual "with edges" "New coverage: 120 instr, 4 contracts, 7 seqs in corpus (init), 35 edges" (line 35 Nothing)
+      assertEqual "with kinds" "New coverage: 120 instr, 4 contracts, 7 seqs in corpus (init), 35 edges (foundry worker, new sequence)" $
+        line 35 (Just "foundry worker, new sequence")
   , testCase "parse corpusDir" $ do
       config <- (.econfig) <$> parseConfig "research/bran_bar.yaml"
       assertBool "" $ config.campaignConf.corpusDir == Just "corpus"

@@ -18,13 +18,15 @@ import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
-import Data.Maybe (catMaybes, isJust, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
 
 import Data.Text (Text)
+import Data.Text qualified as T
+import System.FilePath (takeFileName)
 import UnliftIO.Exception (tryAny)
 
 import EVM (cheatCode)
@@ -45,6 +47,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.Core (nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -74,7 +77,7 @@ replayCorpusWith
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => VM Concrete -> ([Tx] -> m ()) -> [(FilePath, IO (Maybe [Tx]))] -> m ()
 replayCorpusWith vm replay txSeqs =
-  forM_ (zip [1..] txSeqs) $ \(i, (file, readTxs)) -> liftIO readTxs >>= \case
+  forM_ (zip [1..] txSeqs) $ \(i, (path, readTxs)) -> let file = takeFileName path in liftIO readTxs >>= \case
     Nothing -> pushWorkerEvent (Log ("Not a readable transaction sequence, skipped: " <> file))
     Just txSeq -> do
       let maybeFaultyTx =
@@ -82,7 +85,9 @@ replayCorpusWith vm replay txSeqs =
               List.filter (\case Tx { call = NoCall } -> False; _ -> True) txSeq
       case maybeFaultyTx of
         Nothing -> do
+          modify' $ \worker -> worker { startFile = Just path }
           replay txSeq
+          modify' $ \worker -> worker { startFile = Nothing }
           pushWorkerEvent (TxSequenceReplayed file i (length txSeqs))
         Just faultyTx ->
           pushWorkerEvent (TxSequenceReplayFailed file faultyTx)
@@ -107,6 +112,13 @@ callseqWithStateFlush
   -> m (VM Concrete, Bool)
 callseqWithStateFlush publishState vm txSeq isReplaying =
   callseqFrom (if isReplaying then StartupCorpus else Generated) publishState vm txSeq
+
+-- | Who runs a sequence of this origin and what it is, as it stands in the log.
+describeOrigin :: WorkerState -> SequenceOrigin -> Text
+describeOrigin worker origin = T.pack $ nameOf worker.core <> " worker, " <> case origin of
+  StartupCorpus -> "replaying " <> fromMaybe "the start corpus" worker.startFile
+  FromHub _ -> "replaying a sequence of another shard"
+  _ -> "new sequence"
 
 -- | 'callseqWithStateFlush' for a sequence of the given origin. The origin only
 -- matters in a cluster, where it decides who gets credit for new coverage.
@@ -148,6 +160,7 @@ callseqDeciding origin publishState vm choices = do
       _ | coverageEnabled -> optC
         | otherwise -> execTx
     isReplaying = case origin of StartupCorpus -> True; _ -> False
+  unless (null conf.cores) $ modify' $ \worker -> worker { nowRunning = Just $ describeOrigin worker origin }
 
   -- Run each call sequentially. This gives us the result of each call
   -- and the new state
@@ -171,7 +184,9 @@ callseqDeciding origin publishState vm choices = do
       liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, before) : found else found)
       callLogs <- liftIO $ readIORef logsRef
       ran <- liftIO $ readIORef ranRef
-      forM_ env.breakCollector $ \collector -> collectBreak collector vm0 callLogs (reverse ran) tx (snd r)
+      forM_ env.breakCollector $ \collector -> do
+        how <- gets (.nowRunning)
+        collectBreak collector how vm0 callLogs (reverse ran) tx (snd r)
       pure r
   -- With evm2, every so many sequences one is run in hevm as well, and some of
   -- the first worker's early ones, so that a wrong engine shows soon.
@@ -237,11 +252,13 @@ callseqDeciding origin publishState vm choices = do
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
+    foundHow <- gets (.nowRunning)
     pushWorkerEvent NewCoverage { points
                                 , numCodehashes
                                 , edges
                                 , corpusSize = newSize
                                 , transactions = ran
+                                , foundHow
                                 }
 
     -- Broadcast new coverage to other agents (e.g. Symbolic)
@@ -363,7 +380,9 @@ failuresInHevm txs vm = do
           changed <- recordAnswer txs ref now vm value vm'
           pure $ if changed then Just (show test.testType) else Nothing
         _ -> pure Nothing
-  breaks <- forM (if null txs then Nothing else env.breakCollector) $ \collector -> collectMissed collector txs vm
+  breaks <- forM (if null txs then Nothing else env.breakCollector) $ \collector -> do
+    how <- gets (.nowRunning)
+    collectMissed collector how txs vm
   pure [ (name, length txs) | name <- catMaybes (tests <> [join breaks]) ]
 
 -- | Apply a sequence of tx results to the sampling map, updating call
@@ -568,6 +587,7 @@ recordAnswer
   -> VM Concrete -- ^ VM after the check
   -> m Bool
 recordAnswer reproducer testRef test vm testValue vm' = do
+  foundHow <- gets (.nowRunning)
   let
     result = getResultFromVM vm'
     record test' tell = do
@@ -581,6 +601,7 @@ recordAnswer reproducer testRef test vm testValue vm' = do
                        , vm = Just (compactVMForReport vm)
                        , result
                        , workerId
+                       , foundHow
                        }
       record test' $ do
         pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
@@ -591,6 +612,7 @@ recordAnswer reproducer testRef test vm testValue vm' = do
                        , value = IntValue value'
                        , vm = Just (compactVMForReport vm)
                        , result
+                       , foundHow
                        }
       record test' $ pushWorkerEvent (TestOptimized (test' { Test.vm = Nothing }))
       where

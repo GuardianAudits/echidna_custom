@@ -38,6 +38,7 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.World (World(..))
+import Echidna.Config (defaultConfig)
 import Tests.Cores (prepare, prepareFor)
 
 foundryWorkerTests :: TestTree
@@ -68,10 +69,10 @@ foundryWorkerTests = testGroup "Foundry workers"
           renamed = own { call = SolCall ("reopen", [AbiUInt 256 1]) }
           view = own { call = SolCall ("secret", []), src = 0x99 }
       withCore env 0 vm 1 $ \core -> do
-        importSequence core [own, renamed, own] >>= (@?= Right ())
-        importSequence core [renamed] >>= (@?= Left "it has no calls")
-        importSequence core [view] >>= (@?= Left "of a call that is not one of its own: secret() from 0x0000000000000000000000000000000000000099")
-        beginRun core >>= assertBool "the core failed"
+        importSequence core (Just [own, renamed, own]) >>= (@?= Right ())
+        importSequence core (Just [renamed]) >>= (@?= Left "it has no calls")
+        importSequence core (Just [view]) >>= (@?= Left "of a call that is not one of its own: secret() from 0x0000000000000000000000000000000000000099")
+        beginRun core >>= assertBool "the core failed" . isJust
         nextCall core >>= \case { Call first -> first.delay @?= (1, 1); _ -> assertFailure "no call" }
   , testCase "functions and events as the core gets them" $ do
       (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm id
@@ -88,7 +89,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" FastEvm $ alone Foundry
       evm2 <- maybe (assertFailure "no evm2") pure env.evm2
       made <- withCore env 0 vm 7 $ \core -> replicateM 300 $ do
-        beginRun core >>= assertBool "the core failed"
+        beginRun core >>= assertBool "the core failed" . isJust
         calls <- replicateM env.cfg.campaignConf.seqLen $ do
           call <- nextCall core >>= \case { Call chosen -> pure chosen; _ -> assertFailure "no call" }
           call <$ tellResult evm2 (env.coverageSlots V.! 0) (VMSuccess $ ConcreteBuf "")
@@ -138,6 +139,17 @@ foundryWorkerTests = testGroup "Foundry workers"
         [("AssertionFailed(..)", ["first"]), ("first", ["first"]), ("second", ["first", "second"])]
   , withCores "the same as failures of properties" $
       finds "property" "Failures" 1 callsOf [("echidna_first", ["first"]), ("echidna_second", ["first", "second"])]
+  , withCores "a failure says who found it and in which file" $
+      forM_ [([Foundry], Just "foundry worker, "), ([Echidna], Just "echidna worker, "), ([], Nothing)] $ \(cores, who) -> do
+        let foundWith corpus limit = do
+              (env, vm, dict) <- prepare "cores/Foundry.sol" "ForHevm" FastEvm $ \conf -> (alone Foundry conf) { cores }
+              void $ agent env vm dict corpus limit
+              tests <- traverse readIORef env.testRefs
+              pure [ test.foundHow | test <- tests, didFail test, AssertionTest _ ("boom", _) _ <- [test.testType] ]
+            call name n = (tx $ SolCall (name, [AbiUInt 256 n])) { src = 0x10000, dst = defaultConfig.solConf.contractAddr, gas = defaultConfig.txConf.txGas }
+            files = [("broken.txt", Nothing), ("creates.txt", Just [tx $ SolCreate ""]), ("waits.txt", Just [tx NoCall]), ("boom.txt", Just [call "text" (10 ^ (60 :: Int)), call "boom" 1])]
+        foundWith (fmap pure <$> files) 1 >>= (@?= [(<> "replaying boom.txt") <$> who])
+        foundWith [] 5000 >>= (@?= [(<> "new sequence") <$> who])
   , withCores "makes a value large" $ do
       let large env = do
             values <- traverse (fmap (.value) . readIORef) env.testRefs

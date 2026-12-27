@@ -46,7 +46,7 @@ storeRecords dir hubLog logLine records = do
     case record of
       LogBreak { stored } ->
         logLine $ "BREAK " <> T.unpack stored.break'.handler <> ": "
-          <> maybe "reason unknown" T.unpack stored.break'.reason <> " (" <> T.unpack stored.shard <> ")"
+          <> maybe "reason unknown" T.unpack stored.break'.reason <> " (" <> T.unpack stored.shard <> maybe "" ((", " <>) . T.unpack) stored.break'.foundHow <> ")"
       LogMinimized { handler, txs } ->
         logLine $ "minimized a break of " <> T.unpack handler <> " to " <> show (length txs) <> " calls"
       LogMismatch { shard, report } ->

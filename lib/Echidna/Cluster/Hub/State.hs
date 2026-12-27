@@ -101,6 +101,8 @@ data BreakGroup = BreakGroup
     -- ^ How often each process ran into it
   , foundBy :: !(Set ShardName)
   , firstBreak :: !Text
+  , firstHow :: !(Maybe Text)
+    -- ^ Which kind of worker ran into it first, and with what
   , firstAt :: !Double
   , lastAt :: !Double
   , shortest :: !(Int, Text)
@@ -175,12 +177,13 @@ applyRecord record st = case record of
             merge new old = BreakGroup
               { key, reports = old.reports + 1, hits = Map.unionWith max new.hits old.hits
               , foundBy = old.foundBy <> new.foundBy
-              , firstBreak = if new.firstAt < old.firstAt then new.firstBreak else old.firstBreak
+              , firstBreak = (if new.firstAt < old.firstAt then new else old).firstBreak
+              , firstHow = (if new.firstAt < old.firstAt then new else old).firstHow
               , firstAt = min old.firstAt new.firstAt, lastAt = max old.lastAt new.lastAt
               , shortest = min old.shortest new.shortest, minimized = old.minimized }
             group = BreakGroup
               { key, reports = 1, hits = Map.singleton (stored.shard, stored.run) 1
-              , foundBy = Set.singleton stored.shard, firstBreak = b.breakId, firstAt = b.foundAt, lastAt = b.foundAt
+              , foundBy = Set.singleton stored.shard, firstBreak = b.breakId, firstHow = b.foundHow, firstAt = b.foundAt, lastAt = b.foundAt
               , shortest = (length b.txs, b.breakId), minimized = Nothing }
         in setBreaks (Map.insert b.breakId (groupId key) st.breakIds) (Map.insertWith merge (groupId key) group st.breaks)
   LogHits { shard, run, totals } ->
@@ -284,12 +287,12 @@ step conf now input st0 = case input of
 
     Abandon { offer } -> (release session.shard offer, [])
 
-    Break { breakId, handler, cause, outcome, logs, foundAt, txs }
+    Break { breakId, handler, cause, outcome, logs, foundAt, foundHow, txs }
       | breakId `Map.member` st.breakIds -> (st, [acknowledge st breakId])
       | otherwise ->
           let record = LogBreak StoredBreak
                 { shard = session.shard, run = session.runId
-                , break' = BreakReport { breakId, handler, reason = cause, outcome, logs, foundAt, txs } }
+                , break' = BreakReport { breakId, handler, reason = cause, outcome, logs, foundAt, foundHow, txs } }
               st' = applyRecord record st
           in (st', [Persist record, acknowledge st' breakId])
 
@@ -375,7 +378,7 @@ hubStatus now st = object
       [ "group" .= ident, "handler" .= g.key.handler
       , "reason" .= reasonText g.key
       , "reports" .= g.reports, "hits" .= sum g.hits, "found_by" .= g.foundBy
-      , "first_at" .= g.firstAt, "last_at" .= g.lastAt, "first" .= g.firstBreak
+      , "first_at" .= g.firstAt, "last_at" .= g.lastAt, "first" .= g.firstBreak, "first_how" .= g.firstHow
       , "shortest" .= breakLength g.shortest, "minimized" .= (breakLength <$> g.minimized) ]
     breakLength (calls, ident) = object [ "break" .= ident, "calls" .= calls ]
     connected = Set.fromList ((.shard) <$> Map.elems st.sessions)

@@ -67,7 +67,7 @@ data ShardMessage
   | Sequence { offer :: !OfferId, handler :: !Text, points :: !PointSet, txs :: ![Tx], certificate :: !Value }
   | Abandon { offer :: !OfferId, reason :: !Text }
     -- ^ No sequence will come; frees the reservation
-  | Break { breakId :: !Text, handler :: !Text, cause :: !(Maybe Text), outcome :: !Text, logs :: ![Text], foundAt :: !Double, txs :: ![Tx] }
+  | Break { breakId :: !Text, handler :: !Text, cause :: !(Maybe Text), outcome :: !Text, logs :: ![Text], foundAt :: !Double, foundHow :: !(Maybe Text), txs :: ![Tx] }
   | Hits { totals :: ![BreakHits] }
     -- ^ Totals since the process started, so they may be repeated
   | MinimizedBreak { breakId :: !Text, txs :: ![Tx], certificate :: !Value }
@@ -202,11 +202,11 @@ instance ToJSON BreakReport where
 
 instance FromJSON BreakReport where
   parseJSON v = parseJSON v >>= \case
-    Break { breakId, handler, cause, outcome, logs, foundAt, txs } ->
-      pure BreakReport { breakId, handler, reason = cause, outcome, logs, foundAt, txs }
+    Break { breakId, handler, cause, outcome, logs, foundAt, foundHow, txs } ->
+      pure BreakReport { breakId, handler, reason = cause, outcome, logs, foundAt, foundHow, txs }
     _ -> fail "not a break"
 
 breakMessage :: BreakReport -> ShardMessage
 breakMessage b = Break
   { breakId = b.breakId, handler = b.handler, cause = b.reason, outcome = b.outcome
-  , logs = b.logs, foundAt = b.foundAt, txs = b.txs }
+  , logs = b.logs, foundAt = b.foundAt, foundHow = b.foundHow, txs = b.txs }

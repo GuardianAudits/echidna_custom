@@ -98,6 +98,8 @@ instance Agent SymbolicAgent where
           , core = Echidna
           , rules = rulesOf Echidna
           , coreNumbers = Nothing
+          , startFile = Nothing
+          , nowRunning = Nothing
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0

@@ -16,7 +16,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Vector qualified as V
 import System.Console.ANSI (hNowSupportsANSI)
-import System.FilePath ((</>))
+import System.FilePath (takeFileName, (</>))
 import System.IO (stderr, stdout, hPutStrLn)
 
 import EVM (cheatCode)
@@ -127,7 +127,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
   pure (vm, env, dict)
 
 -- | The corpus of earlier runs. Its sequences are read one by one, when a
--- worker replays them.
+-- worker replays them. A name has its folder: @coverage/123.txt@.
 loadInitialCorpus :: Env -> IO [(FilePath, IO (Maybe [Tx]))]
 loadInitialCorpus env = do
   case env.cfg.campaignConf.corpusDir of
@@ -140,7 +140,7 @@ loadInitialCorpus env = do
   find dir = do
     files <- findTxs dir
     putStrLn ("Loaded " ++ show (length files) ++ " transaction sequences from " ++ dir)
-    pure files
+    pure [ (takeFileName dir </> file, readTxs) | (file, readTxs) <- files ]
 
 instance TTY IO where
   writeOutput = liftIO . putStrLn . T.unpack

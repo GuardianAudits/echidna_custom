@@ -69,11 +69,11 @@ ppCampaignEvent = \case
 ppWorkerEvent :: WorkerEvent -> String
 ppWorkerEvent = \case
   TestFalsified test ->
-    "Test " <> unpack (showTest test) <> " falsified!"
+    "Test " <> unpack (showTest test) <> " falsified!" <> how test.foundHow
   TestOptimized test ->
     let name = case test.testType of OptimizationTest n _ -> n; _ -> error "fixme"
-    in "New maximum value of " <> unpack name <> ": " <> show test.value
-  NewCoverage { points, numCodehashes, edges, corpusSize, transactions } ->
+    in "New maximum value of " <> unpack name <> ": " <> show test.value <> how test.foundHow
+  NewCoverage { points, numCodehashes, edges, corpusSize, transactions, foundHow } ->
     let funcName = case reverse transactions of
                      (tx:_) -> case tx.call of
                                  SolCall (name, _) -> unpack name
@@ -85,7 +85,7 @@ ppWorkerEvent = \case
       <> show numCodehashes <> " contracts, "
       <> show corpusSize <> " seqs in corpus (" <> funcName <> ")"
       -- appended last so the fields before it keep their place for log parsers
-      <> (if edges > 0 then ", " <> show edges <> " edges" else "")
+      <> (if edges > 0 then ", " <> show edges <> " edges" else "") <> how foundHow
   SymExecError err ->
     "Symbolic execution failed: " <> err
   SymExecLog msg ->
@@ -115,6 +115,8 @@ ppWorkerEvent = \case
     e <>
     "\n\nPlease report it to https://github.com/crytic/echidna/issues"
   where
+    -- at the end too, and not beside the worker's number, for the same reason
+    how = maybe "" $ \text -> " (" <> unpack text <> ")"
     showTest test = case test.testType of
       PropertyTest n _ -> n
       AssertionTest _ n _ -> encodeSig n

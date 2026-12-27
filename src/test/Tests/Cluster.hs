@@ -111,8 +111,8 @@ protocolTests = testGroup "protocol"
       , Offer { offer = 1, handler = "deposit(uint256)", points = PointSet (pts [1, 2]) }
       , Sequence { offer = 1, handler = "h", points = PointSet (pts [1]), txs = [call "deposit" 5], certificate = targetResult }
       , Abandon { offer = 1, reason = "not deterministic" }
-      , Break { breakId = "id", handler = "h", cause = Just "LIQ-01: ü", outcome = "Panic(1)", logs = ["A(1)", "ü"], foundAt = 1.5, txs = [call "liquidate" 0] }
-      , Break { breakId = "id", handler = "h", cause = Nothing, outcome = "Panic(1)", logs = [], foundAt = 0, txs = [] }
+      , Break { breakId = "id", handler = "h", cause = Just "LIQ-01: ü", outcome = "Panic(1)", logs = ["A(1)", "ü"], foundAt = 1.5, foundHow = Just "foundry worker, replaying coverage/1.txt", txs = [call "liquidate" 0] }
+      , Break { breakId = "id", handler = "h", cause = Nothing, outcome = "Panic(1)", logs = [], foundAt = 0, foundHow = Nothing, txs = [] }
       , Hits { totals = [BreakHits "g" 3 1.5] }, MinimizedBreak { breakId = "id", txs = [call "f" 1], certificate = targetResult }
       , Mismatch { report = MismatchReport { number = 1, missing = 2, promised = 3, detail = "d" } }
       ]
@@ -364,7 +364,7 @@ hubTests = testGroup "hub"
     breaksOf bs = fst $ run twoShards [ (1, Received 1 (breakOf 0 breakId cause [])) | (breakId, cause) <- bs ]
 
 breakOf :: Double -> Text -> Maybe Text -> [Tx] -> ShardMessage
-breakOf foundAt breakId cause txs = Break { breakId, handler = "h", cause, outcome = "Panic(1)", logs = ["Note()"], foundAt, txs }
+breakOf foundAt breakId cause txs = Break { breakId, handler = "h", cause, outcome = "Panic(1)", logs = ["Note()"], foundAt, foundHow = Nothing, txs }
 
 field :: FromJSON a => Text -> Value -> Maybe a
 field name = \case
@@ -827,7 +827,7 @@ shardTests = testGroup "shard"
   , testCase "unsent breaks of another build reach the hub" $ withSystemTempDirectory "state" $ \dir -> do
       [first, second, third] <- mapM (\n -> clusterOf . (\(env, _, _) -> env) <$> (shardConfig n 1 >>= prepare)) ["a", "b", "b"]
       let path = dir </> "state.json"
-          break' = BreakReport { breakId = "id", handler = "h()", reason = Just "why", outcome = "no revert", logs = [], foundAt = 1, txs = opened }
+          break' = BreakReport { breakId = "id", handler = "h()", reason = Just "why", outcome = "no revert", logs = [], foundAt = 1, foundHow = Nothing, txs = opened }
           waiting shard = Map.keys <$> readTVarIO shard.collector.pending
       atomically $ modifyTVar' first.collector.pending (Map.insert "id" break')
       saveState path "old" first
@@ -967,7 +967,7 @@ breakTests = testGroup "breaks"
       ([ sum g.hits | g <- Map.elems before.breaks ], [ sum g.hits | g <- Map.elems after.breaks ]) @?= ([1, 1], [2, 2])
   , testCase "a replay tells whether the check is still reached" $ withBreaks id $ \(env, _, _) _ -> do
       let replay tx reason = replayBreak env (collectorOf env) BreakReport
-            { breakId = "1", handler = handlerOf tx, reason, outcome = "", logs = [], txs = [call "check" 9, tx], foundAt = 0 }
+            { breakId = "1", handler = handlerOf tx, reason, outcome = "", logs = [], txs = [call "check" 9, tx], foundAt = 0, foundHow = Nothing }
           verdict = either (error . T.unpack) (\r -> (r.failure >>= (.reason), r.outcome, r.reachedCheck))
       (\(failing, _, _) -> failing) . verdict <$> replay (call "check" 1) (Just "INV-02: fees") >>= (@?= Just "INV-02: fees")
       verdict <$> replay (call "never" 1) (Just "INV-08: never") >>= (@?= (Nothing, "no revert", Just True))
@@ -996,7 +996,7 @@ breakTests = testGroup "breaks"
       at "something else entirely" @?= Nothing
   , testCase "what becomes of breaks on another build" $ do
       let stored name reason = StoredBreak
-            { break' = BreakReport { breakId = name, handler = "h()", reason = Just reason, outcome = "", logs = [], txs = [call0 "h"], foundAt = 0 }
+            { break' = BreakReport { breakId = name, handler = "h()", reason = Just reason, outcome = "", logs = [], txs = [call0 "h"], foundAt = 0, foundHow = Nothing }
             , shard = "a", run = "r" }
           old = [ LogHub "g1", LogReference build0, LogBreak (stored "1" "A-01: a"), LogBreak (stored "2" "A-01: a")
                 , LogBreak (stored "3" "B-01: b"), LogBreak (stored "4" "C-01: c") , LogBreak (stored "5" "D-01: d") ]
@@ -1111,7 +1111,7 @@ networkTests = testGroup "network"
           eventually "fuzzing after the hub died" $ (> calls1 + 200) <$> callsDone env
           -- a break found in the meantime
           atomically $ modifyTVar' cluster.collector.pending $ Map.insert "b1"
-            C.BreakReport { breakId = "b1", handler = "h", reason = Nothing, outcome = "o", logs = [], foundAt = 0, txs = opened }
+            C.BreakReport { breakId = "b1", handler = "h", reason = Nothing, outcome = "o", logs = [], foundAt = 0, foundHow = Nothing, txs = opened }
           testHub (dir </> "hub") samePort $ \_ -> do
             eventually "connected again" $ (== Connected) <$> status env
             eventually "the break arrived" $ null <$> readTVarIO cluster.collector.pending

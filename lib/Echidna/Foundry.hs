@@ -33,12 +33,12 @@ import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Foldable (toList)
+import Data.Foldable (fold, toList)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -221,10 +221,15 @@ functionsOf contracts = Map.fromList
 
 -- * Runs. One is a sequence that starts from the state after setUp.
 
--- | 'False' when the core failed, now or earlier: then the worker has to find its
--- calls without it.
-beginRun :: FoundryCore -> IO Bool
-beginRun foundry = isJust <$> fromCore foundry (c_coreBegin foundry.core) (const $ pure ())
+-- | 'Nothing' when the core failed, now or earlier: then the worker has to find its
+-- calls without it. A run that replays a file of the start corpus says which one:
+-- how many files the core was given before it.
+beginRun :: FoundryCore -> IO (Maybe (Maybe Int))
+beginRun foundry = fromCore foundry (c_coreBegin foundry.core) $ const $ do
+  -- the saved state to start from and the calls that lead to it: always none
+  _ <- times word64
+  _ <- times $ getCall foundry
+  listToMaybe <$> times int
 
 -- | The next call of the run. It has to run right after this, in the machine of
 -- its worker or in hevm: the core waits to hear what it did. 'Nothing' when the
@@ -257,18 +262,22 @@ numbersOf foundry = fromCore foundry (c_coreStats foundry.core) $ const $
 
 -- | Give the core a sequence of the corpus folder. The workers replay them all
 -- together, before their own runs. The text says why the core cannot take it.
-importSequence :: FoundryCore -> [Tx] -> IO (Either Text ())
-importSequence foundry txs = case onlyCalls foundry.gone txs of
-  Nothing -> pure $ Left "it creates a contract"
-  Just [] -> pure $ Left "it has no calls"
-  Just calls -> do
-    taken <- withWords (list putCall calls) $ \p n ->
-      fromCore foundry (c_coreImport foundry.core p n) (const $ (== 1) <$> word64)
-    pure $ if taken == Just True then Right () else Left $ whyNot calls
+-- 'Nothing' is a file that cannot be read. The core numbers what it is given, so
+-- it gets an empty sequence for each file that is not for it.
+importSequence :: FoundryCore -> Maybe [Tx] -> IO (Either Text ())
+importSequence foundry txs = do
+  taken <- withWords (list putCall $ fold calls) $ \p n ->
+    fromCore foundry (c_coreImport foundry.core p n) (const $ (== 1) <$> word64)
+  pure $ if taken == Just True then Right () else Left whyNot
   where
-  whyNot calls = case filter (not . possible) calls of
-    tx : _ -> "of a call that is not one of its own: " <> nameOf tx.call <> " from " <> T.pack (show tx.src)
-    [] -> "it has " <> T.pack (show $ length calls) <> " calls"
+  calls = onlyCalls foundry.gone =<< txs
+  whyNot = case (txs, calls) of
+    (Nothing, _) -> "it cannot be read"
+    (_, Nothing) -> "it creates a contract"
+    (_, Just []) -> "it has no calls"
+    (_, Just some) -> case filter (not . possible) some of
+      tx : _ -> "of a call that is not one of its own: " <> nameOf tx.call <> " from " <> T.pack (show tx.src)
+      [] -> "it has " <> T.pack (show $ length some) <> " calls"
   possible tx = Set.member tx.src foundry.senders && Map.member (tx.dst, selectorOf $ calldataOf tx.call) foundry.functions
   nameOf = \case
     SolCall (name, args) -> encodeSig (name, abiValueType <$> args)

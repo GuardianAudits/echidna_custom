@@ -103,7 +103,7 @@ launchTests = testGroup "Cluster launcher"
       (decode . encode =<< Just list) @?= Just list
   , testCase "a break for an agent: the minimized sequence, or the full one" $ do
       let call n = Tx { call = SolCall ("set", [AbiUInt 256 n]), src = 0x10000, dst = 1, gas = 1, gasprice = 0, value = 0, delay = (5, 2) }
-          break1 = BreakReport { breakId = "b1", handler = "set(uint256)", reason = Just "too big", outcome = "", logs = ["E(1)"], foundAt = 0, txs = map call [1, 2, 3] }
+          break1 = BreakReport { breakId = "b1", handler = "set(uint256)", reason = Just "too big", outcome = "", logs = ["E(1)"], foundAt = 0, foundHow = Nothing, txs = map call [1, 2, 3] }
           stored = [LogBreak { stored = StoredBreak { shard = "s", run = "r", break' = break1 } }]
           shorter n = LogMinimized { breakId = "b1", handler = "set(uint256)", txs = map call n, certificate = Null }
           group extra = object ["breaks" .= [object (["group" .= ("g" :: Text), "hits" .= (4 :: Int), "shortest" .= object ["break" .= ("b1" :: Text)]] <> extra)]]

@@ -98,13 +98,14 @@ selectorBytes (FunctionSelector w) = BS.pack [ fromIntegral (w `div` (256 ^ i)) 
 collectBreak
   :: (MonadIO m, MonadReader Env m, MonadThrow m)
   => BreakCollector
+  -> Maybe Text  -- ^ Who runs the sequence and what it is, if there are kinds of workers
   -> VM Concrete -- ^ Before the sequence
   -> [Expr Log]  -- ^ Logs of the call from before its revert was undone
   -> [Tx]        -- ^ The sequence up to this call
   -> Tx
   -> VM Concrete -- ^ After the call
   -> m ()
-collectBreak collector vm0 callLogs txs tx vm =
+collectBreak collector how vm0 callLogs txs tx vm =
   failedAssertion collector callLogs tx vm >>= mapM_ (\(handler, failure) -> do
     known <- isKnown collector handler failure
     asks (.evm2) >>= \case
@@ -122,17 +123,17 @@ collectBreak collector vm0 callLogs txs tx vm =
           Right (Just (handler', failure')) -> do
             unless (keyOf handler' failure' == keyOf handler failure) $
               dispute ("the " <> name <> " fails in hevm for another reason") (describeFailure failure')
-            recordBreak collector failure' handler' txs
-      _ -> recordBreak collector failure handler txs)
+            recordBreak collector how failure' handler' txs
+      _ -> recordBreak collector how failure handler txs)
 
 -- | Look at a call that ran in hevm because the engines differ. A break that is
 -- new here is reported, and named.
-collectMissed :: (MonadIO m, MonadReader Env m, MonadThrow m) => BreakCollector -> [Tx] -> VM Concrete -> m (Maybe String)
-collectMissed collector txs vm = failedAssertion collector vm.logs (last txs) vm >>= \case
+collectMissed :: (MonadIO m, MonadReader Env m, MonadThrow m) => BreakCollector -> Maybe Text -> [Tx] -> VM Concrete -> m (Maybe String)
+collectMissed collector how txs vm = failedAssertion collector vm.logs (last txs) vm >>= \case
   Nothing -> pure Nothing
   Just (handler, failure) -> do
     known <- isKnown collector handler failure
-    unless known $ recordBreak collector failure handler txs
+    unless known $ recordBreak collector how failure handler txs
     pure $ if known then Nothing else Just ("break in " <> T.unpack handler)
 
 isKnown :: MonadIO m => BreakCollector -> Text -> FailedCall -> m Bool
@@ -162,8 +163,8 @@ failedAssertion collector callLogs tx vm = case tx.call of
     _ -> handlerOf tx
 
 -- | Count a break, and report it if it is new here.
-recordBreak :: MonadIO m => BreakCollector -> FailedCall -> Text -> [Tx] -> m ()
-recordBreak collector failure handler txs = liftIO $ do
+recordBreak :: MonadIO m => BreakCollector -> Maybe Text -> FailedCall -> Text -> [Tx] -> m ()
+recordBreak collector foundHow failure handler txs = liftIO $ do
   now <- realToFrac <$> getPOSIXTime
   atomically $ do
     let
@@ -172,7 +173,7 @@ recordBreak collector failure handler txs = liftIO $ do
       -- the logs are read from the VM here, so that it can be dropped
       report = BreakReport
         { breakId, handler, reason = failure.reason, outcome = failure.outcome
-        , logs = force failure.logs, foundAt = now, txs }
+        , logs = force failure.logs, foundAt = now, foundHow, txs }
       count k = KnownBreak { report = k.report, hits = k.hits + 1, lastAt = now }
     known <- readTVar collector.known
     if key `Map.member` known
@@ -195,7 +196,7 @@ collectFalsified collector vm test = case test.testType of
   _ -> pure ()
   where
     report name reason =
-      recordBreak collector FailedCall { reason = Just reason, outcome = lastOutcome vm, logs = [] } name test.reproducer
+      recordBreak collector test.foundHow FailedCall { reason = Just reason, outcome = lastOutcome vm, logs = [] } name test.reproducer
 
 -- | What the failure of a call says about its reason.
 --

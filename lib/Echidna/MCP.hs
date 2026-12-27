@@ -1316,7 +1316,7 @@ streamableTestArtifactValue conf idx test artifactTxs countTruncated artifactByt
       shaped = streamableShapeTxs conf test.reproducer
       truncated = countTruncated || artifactBytesTruncated || length artifactTxs < length shaped
       redacted = not conf.includeCallData && not (null artifactTxs)
-  in object
+  in object $
     [ "testKey" .= key
     , "testId" .= streamableRenderTestId test
     , "workerId" .= test.workerId
@@ -1344,7 +1344,7 @@ streamableTestArtifactValue conf idx test artifactTxs countTruncated artifactByt
         [ "status" .= streamableShrinkStatus test.state
         , "fullyShrunk" .= streamableFullyShrunk test.state
         ]
-    ]
+    ] <> [ "foundHow" .= how | Just how <- [test.foundHow] ]
 
 streamableBoundTxsByJsonBytes :: MCPConf -> ([Tx] -> Bool -> Value) -> [Tx] -> ([Tx], Bool)
 streamableBoundTxsByJsonBytes _ _ txs = (txs, False)
@@ -1673,14 +1673,14 @@ streamableWorkerPayload :: MCPConf -> Worker.WorkerEvent -> Value
 streamableWorkerPayload conf = \case
   Worker.TestFalsified test -> streamableEventTestPayload conf test
   Worker.TestOptimized test -> streamableEventTestPayload conf test
-  Worker.NewCoverage points numCodehashes edges corpusSize _transactions -> object
+  Worker.NewCoverage points numCodehashes edges corpusSize _transactions foundHow -> object $
     [ "coverage" .= points
     , "contracts" .= numCodehashes
     , "edges" .= edges
     , "corpus_size" .= corpusSize
     , "transactions" .= ([] :: [Value])
     , "transactionsTruncated" .= True
-    ]
+    ] <> [ "foundHow" .= how | Just how <- [foundHow] ]
   Worker.SymExecError msg -> object ["msg" .= msg]
   Worker.SymExecLog msg -> object ["msg" .= msg]
   Worker.Log msg -> object ["msg" .= msg]

@@ -20,6 +20,7 @@ import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
+import Data.List ((!?))
 import Data.Map (Map)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
@@ -102,6 +103,8 @@ instance Agent FuzzerAgent where
           , core
           , rules = rulesFor env.cfg.campaignConf core
           , coreNumbers = Nothing
+          , startFile = Nothing
+          , nowRunning = Nothing
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0
@@ -208,7 +211,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
     Nothing -> fuzzAsEchidna
     Just core -> do
       seqLen <- asks (.cfg.campaignConf.seqLen)
-      ran <- foundryRun callback vm Generated seqLen core
+      ran <- foundryRun callback vm Generated seqLen core []
       unless ran fuzzAsEchidna
 
   fuzzAsEchidna = asks (.cluster) >>= \case
@@ -371,10 +374,13 @@ randseq deployedContracts = do
 -- before it runs. 'False', and no call, when the core failed before.
 foundryRun
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
-  => m () -> VM Concrete -> SequenceOrigin -> Int -> FoundryCore -> m Bool
-foundryRun callback vm origin len core = liftIO (beginRun core) >>= \case
-  False -> pure False
-  True -> do
+  => m () -> VM Concrete -> SequenceOrigin -> Int -> FoundryCore
+  -> [FilePath] -- ^ the start files, if it can be the replay of one
+  -> m Bool
+foundryRun callback vm origin len core files = liftIO (beginRun core) >>= \case
+  Nothing -> pure False
+  Just replayed -> do
+    modify' $ \worker -> worker { startFile = (files !?) =<< replayed }
     env <- ask
     let next = liftIO (nextCall core) >>= \case
           Call tx -> pure (Just tx)
@@ -382,6 +388,7 @@ foundryRun callback vm origin len core = liftIO (beginRun core) >>= \case
           Broken -> Just <$> genTx env.world vm.env.contracts
     void $ callseqDeciding origin callback vm $ replicate len next
     liftIO $ endRun core
+    modify' $ \worker -> worker { startFile = Nothing }
     True <$ noteNumbers core
 
 -- | Let the status and the reports see how the core is doing.
@@ -397,8 +404,7 @@ replayAsRuns
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -> VM Concrete -> FoundryCore -> [(FilePath, IO (Maybe [Tx]))] -> m ()
 replayAsRuns callback vm core corpus = do
-  given <- forM corpus $ \file@(_, readTxs) -> liftIO $
-    (file,) <$> (readTxs >>= maybe (pure $ Left "it cannot be read") (importSequence core))
+  given <- forM corpus $ \file@(_, readTxs) -> liftIO $ (file,) <$> (readTxs >>= importSequence core)
   let refused = [ (file, why) | (file, Left why) <- given ]
   unless (null corpus) $ pushWorkerEvent $ Worker.Log $ "The Foundry core took " <> show (length corpus - length refused)
     <> " of " <> show (length corpus) <> " start files, refused " <> show (length refused)
@@ -414,7 +420,7 @@ replayAsRuns callback vm core corpus = do
     left <- gets $ maybe 0 (.filesLeft) . (.coreNumbers)
     seqLen <- asks (.cfg.campaignConf.seqLen)
     when (left > 0) $ do
-      ran <- foundryRun callback vm StartupCorpus seqLen core
+      ran <- foundryRun callback vm StartupCorpus seqLen core (fst <$> corpus)
       -- It can last for hours, too long to leave a failure as it was found.
       shrinkOwn
       when ran runFiles

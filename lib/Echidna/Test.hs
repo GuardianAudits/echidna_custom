@@ -72,7 +72,7 @@ compactVMForReport vm =
     SubState [] [] mempty mempty [] mempty
 
 createTest :: TestType -> EchidnaTest
-createTest m = EchidnaTest Open m v [] Stop Nothing Nothing
+createTest m = EchidnaTest Open m v [] Stop Nothing Nothing Nothing
   where v = case m of
               PropertyTest _ _     -> BoolValue True
               OptimizationTest _ _ -> IntValue minBound

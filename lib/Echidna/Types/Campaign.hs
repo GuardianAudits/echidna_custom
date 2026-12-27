@@ -234,6 +234,11 @@ data WorkerState = WorkerState
     -- ^ How this worker chooses calls and what it keeps
   , coreNumbers :: !(Maybe CoreNumbers)
     -- ^ Of a foundry worker, after its last run
+  , startFile   :: !(Maybe FilePath)
+    -- ^ The file of the start corpus that is being replayed
+  , nowRunning  :: !(Maybe Text)
+    -- ^ Who runs the sequence of now and where it is from, for messages about
+    -- what it finds. Nothing when the config names no kinds of workers
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -262,6 +267,8 @@ initialWorkerState =
               , core = Echidna
               , rules = rulesOf Echidna
               , coreNumbers = Nothing
+              , startFile = Nothing
+              , nowRunning = Nothing
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0
