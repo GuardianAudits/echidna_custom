@@ -1,7 +1,7 @@
 -- | The evm2 engine next to hevm. Empty in a build without the engine.
 module Tests.Engines (engineTests) where
 
-import Control.Monad (forM, unless)
+import Control.Monad (forM, forM_, unless)
 import Data.Foldable (toList)
 import Data.IORef (readIORef)
 import Data.List (isInfixOf)
@@ -11,8 +11,9 @@ import Data.Primitive.PrimArray (readPrimArray)
 import Data.Text (Text)
 import Data.Vector.Unboxed qualified as VU
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertFailure, testCase)
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
+import EVM.Dapp (DappInfo(..))
 import EVM.Solidity (CodeType)
 import EVM.Types (W256)
 
@@ -83,6 +84,17 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
   , sameInBoth "inner calls that stop inside a block" "basic/engines-counts-stops.sol" "Stops" $ \twice counts -> do
       assertBool "nothing was in a failed call" $ any (VU.any (> 0) . snd) counts
       assertBool "no call had to run twice" $ twice > 0
+  , testCase "clones with data are one contract for each implementation" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+      conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/engines-counts.yaml"
+      forM_ [Hevm, FastEvm] $ \engine -> do
+        let with = conf { campaignConf = conf.campaignConf { engine, testLimit = 300 } } :: EConfig
+        (env, _) <- runContract "basic/engines-clones.sol" (Just "Clones") with FuzzWorker
+        -- the clones are the only code that the build does not know: two
+        -- implementations, whatever the data and however many clones
+        forM_ [("runtime", env.coverageRefRuntime), ("creation", env.coverageRefInit)] $ \(kind, ref) -> do
+          unknown <- Map.filterWithKey (\key _ -> key `Map.notMember` env.dapp.solcByHash) <$> readIORef ref
+          (show engine, kind :: String, Map.size unknown, (.len) <$> Map.elems unknown)
+            @?= (show engine, kind, 2, if kind == "runtime" then [55, 55] else [65, 65])
   ]
   where
   run name file contract config =

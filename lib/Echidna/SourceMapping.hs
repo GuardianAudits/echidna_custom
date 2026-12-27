@@ -16,7 +16,7 @@ import Data.Word (Word16)
 import EVM.Dapp (Code(..), DappInfo(..), compareCode, findSrc)
 import EVM.Expr (maybeLitByteSimp)
 import EVM.Solidity (CodeType(..), SolcContract(..))
-import EVM.Types (Contract(..), ContractCode(..), RuntimeCode(..), W256)
+import EVM.Types (Contract(..), ContractCode(..), RuntimeCode(..), W256, keccak')
 
 import Echidna.SymExec.Symbolic (forceWord)
 
@@ -51,20 +51,52 @@ codeTypeOf contr = case contr.code of
 -- In the case that it is not found, find the compile-time codehash and add it to the map.
 -- This is done using hevm's `findSrc` function.
 lookupCodehash :: CodehashMap -> W256 -> Contract -> DappInfo -> IO W256
-lookupCodehash chmap codehash contr dapp = do
-  chmapVal <- readIORef chmap
-  let kind = codeTypeOf contr
-  case Map.lookup (kind, codehash) chmapVal of
-    Just val -> pure val
-    Nothing -> do
-      -- hevm's `findSrc` doesn't always work, since `SolcContract.immutableReferences` isn't always populated
-      let solcContract = findSrcForReal dapp contr
-          canonical = case kind of
-            Creation -> (.creationCodehash)
-            Runtime -> (.runtimeCodehash)
-          originalCodehash = maybe codehash canonical solcContract
-      cacheCodehash chmap kind codehash originalCodehash
-      pure originalCodehash
+lookupCodehash chmap codehash contr dapp
+  -- Not kept in the memo: there is no end to the clones, and the memo is
+  -- thrown away when it is full.
+  | Just program <- cloneProgram contr = pure (keccak' program)
+  | otherwise = do
+      chmapVal <- readIORef chmap
+      let kind = codeTypeOf contr
+      case Map.lookup (kind, codehash) chmapVal of
+        Just val -> pure val
+        Nothing -> do
+          -- hevm's `findSrc` doesn't always work, since `SolcContract.immutableReferences` isn't always populated
+          let solcContract = findSrcForReal dapp contr
+              canonical = case kind of
+                Creation -> (.creationCodehash)
+                Runtime -> (.runtimeCodehash)
+              originalCodehash = maybe codehash canonical solcContract
+          cacheCodehash chmap kind codehash originalCodehash
+          pure originalCodehash
+
+-- | Clones made by ClonesWithImmutableArgs carry their data behind their code,
+-- so each has a hash of its own although all clones of one implementation run
+-- the same program. This is that program: the code up to the data, with the
+-- sizes that depend on the data set to zero. Its hash is the key of all of
+-- them. Only this exact layout is a clone, see `findSrcByTemplate`:
+--
+-- > creation  61 [runtime size] 3d 81 60 0a 3d 39 f3, then the runtime
+-- > runtime   3d 3d 3d 3d 36 3d 3d 37 61 [length] 60 37 36 39 36 61 [length] 01 3d
+-- >           73 [implementation] 5a f4 3d 3d 93 80 3e 60 35 57 fd 5b f3, then the data
+--
+-- The engine in `evm2/src/coverage.rs` has the same function.
+cloneProgram :: Contract -> Maybe ByteString
+cloneProgram contr = case contr.code of
+  InitCode bytes _
+    | BS.take 1 bytes == "\x61" && BS.take 7 (BS.drop 3 bytes) == "\x3d\x81\x60\x0a\x3d\x39\xf3" ->
+        ("\x61\0\0\x3d\x81\x60\x0a\x3d\x39\xf3" <>) <$> runtime (BS.drop 10 bytes)
+  RuntimeCode (ConcreteRuntimeCode bytes) -> runtime bytes
+  _ -> Nothing
+  where
+  runtime bytes
+    | BS.length bytes >= 55 && and [part `BS.isPrefixOf` BS.drop at bytes | (at, part) <- [(0, start), (11, middle), (19, push), (42, end)]] =
+        Just $ BS.concat [start, "\0\0", middle, "\0\0", push, BS.take 20 (BS.drop 22 bytes), end]
+    | otherwise = Nothing
+  start = "\x3d\x3d\x3d\x3d\x36\x3d\x3d\x37\x61"
+  middle = "\x60\x37\x36\x39\x36\x61"
+  push = "\x01\x3d\x73"
+  end = "\x5a\xf4\x3d\x3d\x93\x80\x3e\x60\x35\x57\xfd\x5b\xf3"
 
 -- | Given a map from codehash to some values of type `a`, lookup a contract in the map using its codehash.
 -- In current use, the `Map W256 a` will be either a `SignatureMap` or a `CoverageMap`.

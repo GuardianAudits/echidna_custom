@@ -1,6 +1,6 @@
 //! Coverage by pieces of straight code: Echidna marks every instruction and
 //! every jump, here each piece and jump is reported once per worker and depth.
-use alloy_primitives::{B256, map::HashMap};
+use alloy_primitives::{B256, hex, keccak256, map::HashMap};
 use evm2::interpreter::op;
 use std::sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}};
 
@@ -144,8 +144,41 @@ pub struct Seen {
 /// Echidna takes the counts after this many calls.
 const TAKE_EVERY: u32 = 4096;
 
+/// Clones made by ClonesWithImmutableArgs carry their data behind their code,
+/// so each has a hash of its own although all clones of one implementation run
+/// the same program. This is that program: the code up to the data, with the
+/// sizes that depend on the data set to zero. Only this exact layout is one:
+///
+/// creation: 61 [runtime size] 3d 81 60 0a 3d 39 f3, then the runtime
+/// runtime:  3d 3d 3d 3d 36 3d 3d 37 61 [length] 60 37 36 39 36 61 [length] 01 3d
+///           73 [implementation] 5a f4 3d 3d 93 80 3e 60 35 57 fd 5b f3, then the data
+///
+/// `cloneProgram` in SourceMapping.hs is the same function. Echidna hashes
+/// what it is sent, so both get one key.
+pub fn clone_program(creation: bool, bytes: &[u8]) -> Option<Vec<u8>> {
+    const CREATION: [u8; 7] = hex!("3d81600a3d39f3");
+    const RUNTIME: [(usize, &[u8]); 4] =
+        [(0, &hex!("3d3d3d3d363d3d3761")), (11, &hex!("603736393661")), (19, &hex!("013d73")), (42, &hex!("5af43d3d93803e603557fd5bf3"))];
+    let (head, runtime) = if creation { bytes.split_at_checked(10)? } else { bytes.split_at(0) };
+    if creation && (head[0] != 0x61 || head[3..] != CREATION) {
+        return None;
+    }
+    let runtime = runtime.get(..55)?;
+    if !RUNTIME.iter().all(|(at, part)| runtime[*at..].starts_with(part)) {
+        return None;
+    }
+    let mut program = [head, runtime].concat();
+    for size in [1, head.len() + 9, head.len() + 17].into_iter().skip(!creation as usize) {
+        program[size..size + 2].fill(0);
+    }
+    Some(program)
+}
+
 impl Seen {
     pub fn unit(&mut self, codes: &Codes, creation: bool, hash: B256, bytes: &[u8]) -> u32 {
+        // All clones of one implementation are one unit, with one table.
+        let clone = clone_program(creation, bytes);
+        let (hash, bytes) = clone.as_ref().map_or((hash, bytes), |program| (keccak256(program), &program[..]));
         let next = self.units.len() as u32;
         let number = *self.numbers.entry((creation, hash)).or_insert(next);
         if number == next {
@@ -341,6 +374,48 @@ pub const START: u32 = NONE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clones_of_one_implementation_are_one_unit() {
+        let clone = |creation: bool, implementation: u8, data: &[u8]| {
+            let length = (data.len() as u16 + 2).to_be_bytes();
+            let parts: [&[u8]; 9] = [&hex!("3d3d3d3d363d3d3761"), &length, &hex!("603736393661"), &length, &hex!("013d73"), &[implementation; 20],
+                &hex!("5af43d3d93803e603557fd5bf3"), data, &length];
+            let runtime = parts.concat();
+            let size = (runtime.len() as u16).to_be_bytes();
+            let parts: [&[u8]; 4] = [&[0x61], &size, &hex!("3d81600a3d39f3"), &runtime];
+            if creation { parts.concat() } else { runtime }
+        };
+        let (mut seen, codes) = (Seen::default(), Codes::default());
+        let mut unit = |creation, code: &[u8]| seen.unit(&codes, creation, keccak256(code), code);
+        for creation in [false, true] {
+            let first = unit(creation, &clone(creation, 1, b"one"));
+            assert_eq!(unit(creation, &clone(creation, 1, b"another, and longer")), first);
+            assert_eq!(unit(creation, &clone(creation, 1, b"")), first);
+            let other = unit(creation, &clone(creation, 2, b"one"));
+            assert_ne!(other, first);
+            assert_eq!(unit(creation, &clone(creation, 2, b"two")), other);
+            // one other byte anywhere but in the sizes, and it is a code of its own
+            let code = clone(creation, 1, b"one");
+            let sizes: Vec<usize> = if creation { vec![1, 2, 19, 20, 27, 28] } else { vec![9, 10, 17, 18] };
+            let mut own = vec![first, other];
+            for at in 0..code.len() - 5 {
+                let mut changed = code.clone();
+                changed[at] ^= 1;
+                let number = unit(creation, &changed);
+                assert_eq!(number == first, sizes.contains(&at), "byte {at}");
+                assert!(number == first || !own.contains(&number), "byte {at}");
+                own.push(number);
+            }
+        }
+        // the same program for the code as it is sent to Echidna
+        let program = clone_program(false, &clone(false, 1, b"one")).unwrap();
+        assert_eq!(clone_program(false, &program), Some(program.clone()));
+        assert_eq!(program.len(), 55);
+        assert_eq!(clone_program(true, &clone(true, 1, b"one")).unwrap()[10..], program);
+        assert_eq!(clone_program(true, &clone(false, 1, b"one")), None);
+        assert_eq!(clone_program(false, &program[..54]), None);
+    }
 
     #[test]
     fn counts_of_kept_calls_only() {

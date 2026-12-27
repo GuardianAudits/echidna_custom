@@ -11,6 +11,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 * With evm2, an inner call that stops in the middle of a block of code, for example because it runs out of gas, is marked and counted up to the instruction that fails, as with hevm. Before, the whole block was left out: lines that are only reached that way were missing from the coverage, `coverageHitCounts` was too low there, and a block that had run to its end earlier in the same call was lost with it. On a suite where a mock burns the gas of its caller, 11 of 100 calls had such a call inside
 * Most of these stops are seen where they happen. For the others the call runs a second time, and the totals at the end of the log count them: `calls run twice`
+* Clones made by ClonesWithImmutableArgs are one contract in the coverage for each implementation, with both engines. A clone has its data behind its code and so a code hash of its own: every new clone was a new contract with 7 new instructions, its call went to the corpus as new coverage, and a suite that makes clones got slower with every one
 * Code that only runs deeper than 64 calls is counted with evm2 too, and code that starts with `JUMPDEST` no longer counts its first block twice
 
 ## 4.5.2.2

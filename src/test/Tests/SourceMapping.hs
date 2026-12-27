@@ -2,19 +2,21 @@ module Tests.SourceMapping (sourceMappingTests) where
 
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (forM_, replicateM, void)
+import Control.Monad (forM, forM_, replicateM, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (foldl')
 import Data.IORef (newIORef, readIORef)
+import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.Word (Word8)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
 import EVM (initialContract)
 import EVM.Dapp (dappInfo, emptyDapp)
 import EVM.Solidity (BuildOutput(..), CodeType(..), Contracts(..), Reference(..), SolcContract(..))
-import EVM.Types (Contract(..), ContractCode(..), RuntimeCode(..), word256Bytes)
+import EVM.Types (Contract(..), ContractCode(..), RuntimeCode(..), W256, word256Bytes)
 
 import Echidna.Solidity (readSolcBatch)
 import Echidna.Solidity.Foundry (restoreImmutableReferences)
@@ -86,6 +88,42 @@ sourceMappingTests = testGroup "Source mapping"
       findSrcForReal emptyDapp contract @?= Nothing
       findSrcForReal (dappInfo "" build) changedInit @?= Nothing
       findSrcForReal (dappInfo "" build) truncatedInit @?= Nothing
+
+  , testCase "clones with data behind their code have one key for each implementation" $ do
+      let keyIn memo contract = lookupCodehash memo (forceWord contract.codehash) contract emptyDapp
+          -- as ClonesWithImmutableArgs builds them
+          runtime :: Word8 -> BS.ByteString -> BS.ByteString
+          runtime implementation extra = BS.concat
+            [ "\x3d\x3d\x3d\x3d\x36\x3d\x3d\x37\x61", size (BS.length extra + 2), "\x60\x37\x36\x39\x36\x61", size (BS.length extra + 2)
+            , "\x01\x3d\x73", BS.replicate 20 implementation, "\x5a\xf4\x3d\x3d\x93\x80\x3e\x60\x35\x57\xfd\x5b\xf3", extra, size (BS.length extra + 2) ]
+          creation implementation extra = let code = runtime implementation extra in
+            "\x61" <> size (BS.length code) <> "\x3d\x81\x60\x0a\x3d\x39\xf3" <> code
+          size n = BS.pack [fromIntegral (n `div` 256), fromIntegral n]
+          kinds :: [(Word8 -> BS.ByteString -> BS.ByteString, BS.ByteString -> Contract, [Int])]
+          kinds =
+            [ (runtime, initialContract . RuntimeCode . ConcreteRuntimeCode, [9, 10, 17, 18])
+            , (creation, \code -> initialContract (InitCode code mempty), [1, 2, 19, 20, 27, 28]) ]
+      keys <- forM kinds $ \(build, contract, sizes) -> do
+        memo <- newIORef Map.empty
+        let code = build 1 "one"
+            keyOf = keyIn memo
+        first <- keyOf (contract code)
+        keyOf (contract $ build 1 "another, and longer") >>= (@?= first)
+        keyOf (contract $ build 1 "") >>= (@?= first)
+        other <- keyOf (contract $ build 2 "one")
+        assertBool "two implementations have one key" $ other /= first
+        -- clones are not kept in the memo: they would push everything else out
+        readIORef memo >>= (@?= 0) . Map.size
+        -- one other byte anywhere but in the sizes and the data, and the code is on its own
+        forM_ [0 .. BS.length code - 6] $ \at -> do
+          let changed = contract $ BS.take at code <> BS.singleton (BS.index code at + 1) <> BS.drop (at + 1) code
+              inImplementation = at >= BS.length code - 5 - 33 && at < BS.length code - 5 - 13
+          key <- keyOf changed
+          unless (at `elem` sizes) $ assertBool ("a code with another byte " <> show at <> " was merged") $ key /= first
+          unless (at `elem` sizes || inImplementation) $ key @?= forceWord changed.codehash
+          when (at `elem` sizes) $ key @?= first
+        pure (first :: W256)
+      assertBool "creation and runtime have one key" $ keys == nub keys
 
   , testCase "metadata length comes from the final trailer" $ do
       (_, child) <- fixture "solar-ipfs"
