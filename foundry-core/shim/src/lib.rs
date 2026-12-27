@@ -19,6 +19,8 @@ pub mod fuzz;
 pub mod invariant;
 mod stand_ins;
 #[cfg(test)]
+mod immutables_tests;
+#[cfg(test)]
 mod test_machine;
 #[cfg(test)]
 pub use test_machine::evm;

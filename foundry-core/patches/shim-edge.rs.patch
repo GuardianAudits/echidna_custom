@@ -1,0 +1,76 @@
+--- a/shim/src/edge.rs
++++ b/shim/src/edge.rs
+@@ -1,3 +1,4 @@
++// Foundry code, changed for this module: see patches/ in foundry-core.
+ use alloy_primitives::{
+     Address, B256, U256, keccak256,
+     map::{B256HashMap, Entry, HashMap},
+@@ -768,7 +769,7 @@
+ #[derive(Debug, Default)]
+ struct Deployments {
+     /// By the length of the deployed code, the hash and length of each code that a deployment
+-    /// copied, and the starts of the `PUSH32` operands it patched in it.
++    /// copied, and the offsets of the operand bytes it patched in it.
+     copied: HashMap<usize, Vec<(B256, usize, Vec<usize>)>>,
+     /// Number of entries in `copied`.
+     copied_count: usize,
+@@ -777,7 +778,7 @@
+ }
+ 
+ impl Deployments {
+-    /// Records a deployment of `len` bytes that wrote the immutables starting at the given
++    /// Records a deployment of `len` bytes that wrote immutables to the bytes at the given
+     /// offsets into the code with the given hash and length.
+     fn insert(&mut self, entry: (B256, usize, Vec<usize>), len: usize) {
+         let entries = self.copied.entry(len).or_default();
+@@ -802,8 +803,8 @@
+             .flatten()
+             .filter(|(key, copied_len, immutables)| {
+                 let mut prefix = code[..*copied_len].to_vec();
+-                for &start in immutables {
+-                    prefix[start..start + 32].fill(0);
++                for &offset in immutables {
++                    prefix[offset] = 0;
+                 }
+                 keccak256(&prefix) == *key
+             })
+@@ -842,9 +843,9 @@
+     (key, kept)
+ }
+ 
+-/// Returns the start of each `PUSH32` operand that is zero in `copied` and that `deployed`
++/// Returns the offsets of the bytes of each `PUSH` operand that is zero in `copied` and that `deployed`
+ /// changes, if `deployed` is `copied` with immutables written in: with such operands changed, as
+-/// solc writes them, or with data appended, as Vyper does.
++/// solc writes them to `PUSH32` and Solar to a `PUSH` of their size, or with data appended, as Vyper does.
+ fn immutables(copied: &[u8], deployed: &[u8]) -> Option<Vec<usize>> {
+     let (deployed, appended) = deployed.split_at(copied.len());
+     let mut immutables = Vec::new();
+@@ -857,15 +858,14 @@
+         } else {
+             pc + 1
+         };
+-        if op == opcode::PUSH32
+-            && let Some(operand) = copied.get(pc + 1..next)
+-            && operand == [0; 32]
++        if let Some(operand) = copied.get(pc + 1..next)
++            && operand.iter().all(|&byte| byte == 0)
+             && deployed[pc + 1..next] != *operand
+         {
+             if copied[checked..pc + 1] != deployed[checked..pc + 1] {
+                 return None;
+             }
+-            immutables.push(pc + 1);
++            immutables.extend(pc + 1..next);
+             checked = next;
+         }
+         pc = next;
+@@ -1484,7 +1484,7 @@
+         let hash = keccak256(&deployed);
+         let templated = (keccak256(&template), template.len());
+         let deploy = |inspector: &EdgeCovInspector| {
+-            inspector.deployments.write().unwrap().insert((templated.0, templated.1, vec![1]), 34);
++            inspector.deployments.write().unwrap().insert((templated.0, templated.1, (1..33).collect()), 34);
+         };
+ 
+         let mut full =
