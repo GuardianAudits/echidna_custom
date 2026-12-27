@@ -4,6 +4,7 @@
 module Tests.Cores (coreTests) where
 
 import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
+import Control.Exception (ErrorCall(..), try)
 import Control.Monad (forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom(..), Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
@@ -40,7 +41,7 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Exec (execTxWithCov)
-import Echidna.Execution (callseqDeciding, callseqFrom)
+import Echidna.Execution (callseqDeciding, callseqFrom, keepSequence)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy, strategies)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Solidity (compileContracts)
@@ -334,6 +335,17 @@ coreTests = testGroup "Kinds of workers"
         tests <- traverse readIORef env.testRefs
         let failed = [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]
         assertEqual ("seed " <> show seed) ["guess", "narrow", "top"] $ sort failed
+  , testCase "a new entry is evaluated in full, and those of the corpus are left alone" $ do
+      campaign@(env, _, _) <- prepare "Steps" Hevm id
+      let keeps txs = asWorker (rulesOf Medusish) campaign $ keepSequence txs
+          broken = (call "first" 1) { delay = error "evaluated" }
+      -- as a lazy entry, so that only evaluating all of the corpus finds the error
+      writeIORef (corpusFor env Medusish) $ Set.fromDistinctAscList [(0, [call "first" 0, broken])]
+      keeps [call "second" 2]
+      length <$> readIORef (corpusFor env Medusish) >>= (@?= 2)
+      try (keeps [broken]) >>= \case
+        Left (ErrorCall _) -> pure ()
+        Right () -> assertFailure "the new entry was not evaluated"
   , testCase "a contract made with other arguments and immutables is nothing new" $ when Evm2.available $ do
       let entries cores = do
             campaign@(env, _, _) <- prepareFile "cores/Maker.sol" 7 "Maker" FastEvm $ \conf ->

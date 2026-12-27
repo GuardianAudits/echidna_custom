@@ -352,12 +352,10 @@ keepSequence txs = do
   env <- ask
   core <- gets (.core)
   ncallseqs <- gets (.ncallseqs)
-  -- Even if this takes a bit of time, this is okay as finding new coverage
-  -- is expected to be infrequent in the long term
-  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp ->
-    -- Corpus is a bit too lazy, force the evaluation to reduce the memory usage
-    let !corp' = force $ Set.insert (ncallseqs + 1, txs) corp
-    in (corp', ())
+  -- An entry that is not evaluated keeps much more in memory than its calls.
+  -- Only the new one can be, so the time does not grow with the corpus.
+  let !entry = force (ncallseqs + 1, txs)
+  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
