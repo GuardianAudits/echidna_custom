@@ -1,0 +1,514 @@
+//! Tests through the C functions, used as Echidna uses them.
+use super::*;
+use crate::{Account, ffi::*};
+use alloy_json_abi::{Function, StateMutability};
+use alloy_primitives::hex;
+use evm2::{bytecode::Bytecode, evm::AccountInfo};
+
+const TARGET: Address = Address::with_last_byte(0xC0);
+const SENDERS: [Address; 2] = [Address::repeat_byte(1), Address::repeat_byte(2)];
+const SET: &str = "function set(uint256,address)";
+const DEPTH: u64 = 10;
+
+/// An answer as the caller sees it.
+fn take(function: impl FnOnce(*mut usize) -> *mut u64) -> Vec<u64> {
+    let mut len = 0;
+    let out = function(&mut len);
+    let words = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+    unsafe { evm2_free(out, len) };
+    words
+}
+
+/// What the tests change in the input of `evm2_core_new`.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    seed: u64,
+    longest_wait: Option<u64>,
+    max_value: Option<u64>,
+    rejects: bool,
+    items: &'a [&'a str],
+}
+
+const USUAL: Given = Given { seed: 1, longest_wait: None, max_value: None, rejects: false, items: &[SET] };
+
+impl Given<'_> {
+    fn words(&self) -> Writer {
+        let mut out = Writer::default();
+        out.0.extend([0, 1]);
+        out.word(&U256::from(self.seed));
+        out.u64(DEPTH);
+        maybe(&mut out, self.longest_wait);
+        maybe(&mut out, self.longest_wait);
+        out.u64(self.max_value.is_some() as u64);
+        self.max_value.iter().for_each(|most| out.word(&U256::from(*most)));
+        // gas price and the three limits, saved states, inner calls
+        out.0.extend([0; 6]);
+        out.u64(self.rejects as u64);
+        out.u64(0);
+        out.u64(SENDERS.len() as u64);
+        SENDERS.iter().for_each(|sender| out.address(sender));
+        out.u64(1);
+        out.address(&TARGET);
+        out.bytes(b"Target");
+        out.u64(self.items.len() as u64);
+        self.items.iter().for_each(|item| out.bytes(item.as_bytes()));
+        // no literals
+        out.0.extend([0; 3]);
+        out
+    }
+}
+
+/// A base, a machine and a core, as a worker has them.
+struct Worker {
+    base: *const Base,
+    machine: *mut Machine,
+    core: *mut Hosted,
+    block: U256,
+    time: U256,
+}
+
+/// Only for the test that uses it in one thread after the other.
+unsafe impl Send for Worker {}
+
+fn base(code: &[u8]) -> Base {
+    let info = AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code)));
+    let mut base = Base::default();
+    base.accounts.insert(TARGET, Account { info: Some(info), complete: true, ..Default::default() });
+    base
+}
+
+impl Worker {
+    fn new(base: Base, given: Given) -> Self {
+        let base = Arc::into_raw(Arc::new(base));
+        let machine = unsafe { evm2_machine_new(base) };
+        unsafe { evm2_machine_count(machine) };
+        let input = given.words().0;
+        let made = take(|len| unsafe { evm2_core_new(base, input.as_ptr(), input.len(), len) });
+        assert!(made[0] == 0 && made.len() == 2, "{}", error(&made));
+        Self { base, machine, core: made[1] as *mut Hosted, block: U256::ZERO, time: U256::ZERO }
+    }
+
+    fn begin(&mut self) {
+        (self.block, self.time) = (U256::ZERO, U256::ZERO);
+        unsafe { evm2_machine_reset(self.machine, std::ptr::null(), 0) };
+        assert_eq!(take(|len| unsafe { evm2_core_begin(self.core, len) }), [0; 3]);
+    }
+
+    fn next(&mut self) -> Vec<u64> {
+        take(|len| unsafe { evm2_core_next(self.core, len) })
+    }
+
+    /// The input that runs an answer of `next`.
+    fn input(&mut self, next: &[u64]) -> Vec<u64> {
+        let call = read_core_call(&mut reader_of(&next[1..]));
+        self.time += call.wait_seconds.unwrap_or_default();
+        self.block += call.wait_blocks.unwrap_or_default();
+        self.input_of(&call, 0)
+    }
+
+    fn input_of(&self, call: &Call, mode: u64) -> Vec<u64> {
+        let mut out = Writer::default();
+        for number in [self.block, self.time, U256::ZERO, U256::ZERO, U256::ZERO, U256::MAX] {
+            out.word(&number);
+        }
+        out.address(&call.sender);
+        out.address(&call.target);
+        out.word(&call.value.unwrap_or_default());
+        out.u64(1 << 30);
+        out.word(&U256::ZERO);
+        out.bytes(&call.calldata);
+        out.u64(mode);
+        out.0
+    }
+
+    fn run(&mut self, input: &[u64]) -> Vec<u64> {
+        take(|len| unsafe { evm2_core_call(self.core, self.machine, input.as_ptr(), input.len(), len) })
+    }
+
+    fn run_plainly(&mut self, input: &[u64]) -> Vec<u64> {
+        take(|len| unsafe { evm2_machine_call(self.machine, input.as_ptr(), input.len(), len) })
+    }
+
+    fn tell_plain(&mut self, outcome: u64) -> Vec<u64> {
+        take(|len| unsafe { evm2_core_tell_plain(self.core, [outcome, 0].as_ptr(), 2, len) })
+    }
+
+    fn end(&mut self) -> Vec<u64> {
+        take(|len| unsafe { evm2_core_end(self.core, 1, len) })
+    }
+
+    fn stats(&mut self) -> Vec<u64> {
+        take(|len| unsafe { evm2_core_stats(self.core, len) })
+    }
+
+    fn counts(&mut self) -> Vec<u64> {
+        take(|len| unsafe { evm2_machine_counts(self.machine, len) })
+    }
+
+    /// What the last call wrote into slot 0, otherwise 0.
+    fn first_slot(&mut self) -> U256 {
+        let mut slot = None;
+        for change in &unsafe { &*self.machine }.changes {
+            slot = change.slots.iter().find(|(key, _)| key.is_zero()).map(|(_, value)| *value).or(slot);
+        }
+        slot.unwrap_or_default()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        unsafe {
+            evm2_core_free(self.core);
+            drop(Box::from_raw(self.machine));
+            drop(Arc::from_raw(self.base));
+        }
+    }
+}
+
+fn reader_of(words: &[u64]) -> Reader<'_> {
+    unsafe { reader(words.as_ptr(), words.len()) }
+}
+
+fn error(answer: &[u64]) -> String {
+    if answer[0] == 5 { string(&mut reader_of(&answer[1..])) } else { String::new() }
+}
+
+/// Writes 1 into slot 0 if `argument + 0x11223344 == 0x5566778899aabbcc`. Neither number is the
+/// answer, so it takes a second run with a changed argument to find it.
+fn sum() -> Vec<u8> {
+    // PUSH1 4, CALLDATALOAD, PUSH4 .., ADD, PUSH8 .., EQ, PUSH1 26, JUMPI, STOP, 3 x STOP,
+    // JUMPDEST, PUSH1 1, PUSH0, SSTORE, STOP
+    hex!("600435631122334401675566778899aabbcc14601a57000000005b60015f5500").to_vec()
+}
+
+/// `evm2_core_call` answers as `evm2_machine_call`, word for word, also for calls that the core ran
+/// again: these runs must take neither coverage nor counts away.
+#[test]
+fn echidna_gets_the_same_answer_with_a_core() {
+    let mut worker = Worker::new(base(&sum()), USUAL);
+    let mut plain = Worker::new(base(&sum()), USUAL);
+    let mut solved = false;
+    for _ in 0..200 {
+        worker.begin();
+        plain.begin();
+        for _ in 0..DEPTH {
+            let next = worker.next();
+            let input = worker.input(&next);
+            let (answer, wanted) = (worker.run(&input), plain.run_plainly(&input));
+            assert_eq!(answer[0], 0, "{}", error(&answer));
+            assert_eq!(answer[..wanted.len()], wanted);
+            assert_eq!(answer[wanted.len() + 1..], [0, 0], "no states");
+            solved |= worker.first_slot() == U256::ONE;
+        }
+        assert_eq!(worker.next(), [1]);
+        assert_eq!(worker.end()[0], 0);
+    }
+    assert!(solved, "the core did not run calls again");
+    assert_eq!(worker.counts(), plain.counts());
+}
+
+/// After too many codes the numbers of the codes and the counts start again with the next run of a
+/// call. Echidna has to take the counts before that, so the core must not run anything in between.
+#[test]
+fn counts_of_a_call_with_many_codes_are_still_there_after_it() {
+    // PUSH0
+    // JUMPDEST, DUP1, PUSH0, MSTORE, PUSH1 32, PUSH0, PUSH0, CREATE, POP: a code that is the number
+    // PUSH1 1, ADD, DUP1, PUSH2 3200, GT, PUSH1 1, JUMPI
+    // PUSH1 4, CALLDATALOAD, PUSH2 0x1234, EQ, PUSH1 33, JUMPI, STOP, JUMPDEST, STOP
+    let code = hex!("5f5b805f5260205f5ff05060010180610c801160015760043561123414602157005b00");
+    assert_eq!(code[33], 0x5b);
+    let mut worker = Worker::new(base(&code), USUAL);
+    let mut plain = Worker::new(base(&code), USUAL);
+    worker.begin();
+    plain.begin();
+    for _ in 0..2 {
+        let next = worker.next();
+        let input = worker.input(&next);
+        let (answer, wanted) = (worker.run(&input), plain.run_plainly(&input));
+        assert_eq!(wanted.last(), Some(&3), "forget the numbers, and take the counts before");
+        assert_eq!(answer[wanted.len() - 1], 3);
+        assert_eq!(worker.counts(), plain.counts());
+    }
+}
+
+#[test]
+fn a_core_that_breaks_off_leaves_a_machine_that_works() {
+    // PUSH1 1, PUSH0, SSTORE, STOP
+    let mut worker = Worker::new(base(&hex!("60015f5500")), USUAL);
+    worker.begin();
+    let next = worker.next();
+    let input = worker.input(&next);
+    // Without its run the core panics when it is told of the call, which waits in the machine then.
+    let core = unsafe { &mut *worker.core };
+    core.working.as_mut().ok().unwrap().core.end_run(false);
+    let answer = worker.run(&input);
+    assert!(error(&answer).contains("begin_run comes first"), "{answer:?}");
+    // The core stays broken and says why, and the machine goes on from the state after setUp.
+    assert_eq!(worker.next(), answer);
+    assert_eq!(worker.stats(), answer);
+    assert_eq!(worker.run(&input), answer);
+    assert_eq!(worker.run_plainly(&input)[0], 0);
+    assert_eq!(worker.first_slot(), U256::ONE);
+}
+
+#[test]
+fn a_wrong_order_is_an_error_and_not_a_panic() {
+    let wrong = |does: &dyn Fn(&mut Worker) -> Vec<u64>, text: &str| {
+        let mut worker = Worker::new(base(&sum()), USUAL);
+        worker.begin();
+        let answer = does(&mut worker);
+        assert!(error(&answer).contains(text), "{:?}", error(&answer));
+    };
+    wrong(&|worker| (worker.next(), worker.next()).1, "before it was told");
+    wrong(&|worker| (worker.next(), worker.end()).1, "before it was told");
+    wrong(&|worker| worker.tell_plain(0), "did not give");
+    let another = |worker: &mut Worker| {
+        let next = worker.next();
+        let mut input = worker.input(&next);
+        // the first word of the arguments, behind the length of the calldata
+        let at = input.len() - 2;
+        input[at] ^= 1;
+        worker.run(&input)
+    };
+    wrong(&another, "another call");
+}
+
+#[test]
+fn a_function_that_cannot_be_read_is_an_error() {
+    let input = Given { items: &["function set(uint256"], ..USUAL }.words().0;
+    let base = base(&sum());
+    let answer = take(|len| unsafe { evm2_core_new(&base, input.as_ptr(), input.len(), len) });
+    assert!(error(&answer).contains("Target"), "{answer:?}");
+}
+
+/// Whether a thread does all of it or each step has its own, as with the threads of Haskell.
+#[test]
+fn a_worker_may_change_its_thread_between_two_steps() {
+    let step = |mut worker: Worker, at: u64| {
+        if at.is_multiple_of(DEPTH) {
+            if at > 0 {
+                worker.end();
+            }
+            worker.begin();
+        }
+        let next = worker.next();
+        let input = worker.input(&next);
+        let answer = worker.run(&input);
+        (worker, [next, answer])
+    };
+    let given = Given { longest_wait: Some(1000), items: &[SET, "function other(bytes,int8[2])"], ..USUAL };
+    let campaign = |threads: bool| {
+        let (mut worker, mut out) = (Worker::new(base(&sum()), given), Vec::new());
+        for at in 0..1000 {
+            let did;
+            (worker, did) = if threads {
+                std::thread::spawn(move || step(worker, at)).join().unwrap()
+            } else {
+                step(worker, at)
+            };
+            out.extend(did);
+        }
+        out.push(worker.stats());
+        out
+    };
+    assert!(campaign(true) == campaign(false));
+}
+
+#[test]
+fn the_core_is_told_once_when_a_value_of_a_live_chain_was_missing() {
+    // PUSH1 7, SLOAD, PUSH0, SSTORE, STOP
+    let mut live = base(&hex!("6007545f5500"));
+    live.live = true;
+    live.accounts.get_mut(&TARGET).unwrap().complete = false;
+    let mut worker = Worker::new(live, USUAL);
+    worker.begin();
+    let next = worker.next();
+    let input = worker.input(&next);
+    let mut missing = Vec::new();
+    let answer = loop {
+        let answer = worker.run(&input);
+        missing.push(answer[0]);
+        match answer[0] {
+            1 => {
+                let account = [&answer[1..], &[0]].concat();
+                unsafe { evm2_learn_account(worker.base, account.as_ptr(), account.len()) }
+            }
+            2 => {
+                let slot = [&answer[1..], &[42, 0, 0, 0]].concat();
+                unsafe { evm2_learn_slot(worker.base, slot.as_ptr()) }
+            }
+            _ => break answer,
+        }
+    };
+    assert_eq!(answer[0], 0, "{}", error(&answer));
+    assert!(missing.contains(&2), "{missing:?}");
+    assert_eq!(worker.stats()[2], 1);
+    assert_eq!(worker.next()[0], 0);
+}
+
+#[test]
+fn a_call_that_hevm_ran_has_its_place_in_the_run() {
+    // PUSH0, SELFDESTRUCT
+    let mut worker = Worker::new(base(&hex!("5fff")), USUAL);
+    worker.begin();
+    for outcome in (0..DEPTH).map(|at| at % 3) {
+        let next = worker.next();
+        let input = worker.input(&next);
+        assert_eq!(worker.run(&input)[0], 3);
+        assert_eq!(worker.tell_plain(outcome), [0; 4]);
+    }
+    assert_eq!(worker.next(), [1]);
+    assert_eq!(worker.end(), [0, 0]);
+
+    let mut worker = Worker::new(base(&hex!("5fff")), Given { rejects: true, ..USUAL });
+    worker.begin();
+    for _ in 0..3 * DEPTH {
+        assert_eq!(worker.next()[0], 0);
+        assert_eq!(worker.tell_plain(2), [0; 4]);
+    }
+}
+
+#[test]
+fn a_call_sends_what_echidna_allows() {
+    // CALLVALUE, PUSH0, SSTORE, STOP
+    let given = Given { max_value: Some(1000), items: &["function pay(uint8) payable"], ..USUAL };
+    let mut worker = Worker::new(base(&hex!("345f5500")), given);
+    let mut largest = U256::ZERO;
+    for _ in 0..50 {
+        worker.begin();
+        for _ in 0..DEPTH {
+            let next = worker.next();
+            let input = worker.input(&next);
+            // The senders have nothing: the machine gives it to them.
+            assert_eq!(worker.run(&input)[..2], [0, 0]);
+            largest = largest.max(worker.first_slot());
+        }
+        worker.end();
+    }
+    assert_eq!(largest, U256::from(1000));
+}
+
+#[test]
+fn the_state_after_setup_has_slots_that_are_zero_and_what_was_learned() {
+    let mut start = base(&sum());
+    let slots = [(U256::from(7), U256::ZERO), (U256::from(3), U256::from(9))];
+    start.accounts.get_mut(&TARGET).unwrap().storage.extend(slots);
+    let learned = Address::with_last_byte(0xA0);
+    {
+        let mut known = start.learned.write().unwrap();
+        known.accounts.insert(learned, Account { info: Some(AccountInfo::default()), ..Default::default() });
+        known.accounts.insert(Address::with_last_byte(0xA1), Account::default());
+        known.slots.insert((TARGET, U256::from(5)), U256::from(6));
+        known.slots.insert((TARGET, U256::from(3)), U256::from(8));
+    }
+    let state = state(&start);
+    let addresses: Vec<_> = state.accounts.iter().map(|account| account.address).collect();
+    assert_eq!(addresses, [learned, TARGET]);
+    let storage = [(3, 9), (5, 6), (7, 0)].map(|(key, value)| (U256::from(key), U256::from(value)));
+    assert_eq!(state.accounts[1].storage, storage);
+
+    // The key of the slot that is zero is in the dictionary.
+    let key = U256::from_be_slice(&hex!("c0ffee00c0ffee00"));
+    let mut values = [false, true].map(|with_slot| {
+        let mut start = base(&sum());
+        if with_slot {
+            start.accounts.get_mut(&TARGET).unwrap().storage.insert(key, U256::ZERO);
+        }
+        Worker::new(start, USUAL).stats()[6]
+    });
+    values.sort_unstable();
+    assert!(values[0] < values[1], "{values:?}");
+}
+
+#[test]
+fn a_sequence_that_was_given_is_the_next_run() {
+    let mut worker = Worker::new(base(&sum()), USUAL);
+    let argument = U256::from(0x5566778899aabbccu64 - 0x11223344).to_be_bytes::<32>();
+    let calldata = [&keccak256("set(uint256,address)")[..4], &argument, &[0; 32]].concat();
+    let call = Call {
+        sender: SENDERS[1],
+        target: TARGET,
+        calldata: calldata.into(),
+        value: None,
+        wait_seconds: None,
+        wait_blocks: None,
+        gas_price: None,
+    };
+    let give = |times: u64| {
+        let mut out = Writer::default();
+        out.u64(times);
+        (0..times).for_each(|_| write_core_call(&mut out, &call));
+        take(|len| unsafe { evm2_core_import(worker.core, out.0.as_ptr(), out.0.len(), len) })
+    };
+    assert_eq!((give(0), give(DEPTH + 1), give(1)), (vec![0, 0], vec![0, 0], vec![0, 1]));
+    worker.begin();
+    let next = worker.next();
+    assert_eq!(read_core_call(&mut reader_of(&next[1..])), call);
+    let input = worker.input(&next);
+    worker.run(&input);
+    assert_eq!(worker.first_slot(), U256::ONE);
+}
+
+/// A function or an event as Echidna writes it.
+fn as_text(function: &Function) -> String {
+    let outputs: Vec<_> = function.outputs.iter().map(|output| output.selector_type().into_owned()).collect();
+    let payable = if function.state_mutability == StateMutability::Payable { " payable" } else { "" };
+    let returns = if outputs.is_empty() { String::new() } else { format!(" returns ({})", outputs.join(",")) };
+    format!("function {}{payable}{returns}", function.signature())
+}
+
+#[test]
+fn functions_and_events_are_read_as_echidna_writes_them() {
+    let abi = |items: &[&str]| {
+        let mut out = Writer::default();
+        out.address(&TARGET);
+        out.bytes(b"Target");
+        out.u64(items.len() as u64);
+        items.iter().for_each(|item| out.bytes(item.as_bytes()));
+        serde_json::from_str::<JsonAbi>(&target(&mut reader_of(&out.0)).unwrap().abi_json).unwrap()
+    };
+    let functions = [
+        "function a()",
+        "function a(uint256)",
+        "function b((uint256,(address,bytes4)[2],string)[],int24,function) payable returns (uint256,(bool,bytes)[3][])",
+        "function _c$1(bytes32,bool[],fixed128x18)",
+    ];
+    let read = abi(&functions);
+    let mut texts: Vec<_> = read.functions().map(as_text).collect();
+    texts.sort();
+    let mut wanted = functions.map(String::from).to_vec();
+    wanted.sort();
+    assert_eq!(texts, wanted);
+    for function in read.functions() {
+        assert_eq!(function.selector(), keccak256(function.signature())[..4]);
+    }
+    let events = abi(&["event Moved(address indexed,(uint256,bool))", "event Raw(bytes32) anonymous"]);
+    let moved = &events.events["Moved"][0];
+    assert_eq!(moved.signature(), "Moved(address,(uint256,bool))");
+    assert!(moved.inputs[0].indexed && !moved.inputs[1].indexed && events.events["Raw"][0].anonymous);
+}
+
+#[test]
+fn literals_have_the_types_that_foundry_gives_them() {
+    let mut out = Writer::default();
+    let address = U256::from_be_slice(TARGET.as_slice()) | U256::ONE << 159;
+    out.u64(2);
+    out.word(&U256::from(300));
+    out.word(&address);
+    out.u64(2);
+    out.bytes(b"hello");
+    out.bytes(b"\xff");
+    out.u64(1);
+    out.bytes(&[1, 2]);
+    let literals = literals(&mut reader_of(&out.0));
+    let words = |kind: &str| literals.words.iter().find(|(known, _)| known == kind).map(|(_, words)| words.clone());
+    let (number, place) = (B256::from(U256::from(300)), B256::from(address));
+    assert_eq!(words("uint8"), None);
+    assert_eq!(words("uint16"), Some(vec![number]));
+    assert_eq!(words("uint256"), Some(vec![number, place]));
+    assert_eq!(words("address"), Some(vec![place]));
+    let bytes32 = words("bytes32").unwrap();
+    assert!([number, keccak256("hello"), B256::right_padding_from(b"hello")].iter().all(|word| bytes32.contains(word)));
+    assert_eq!(literals.strings, ["hello", "\u{fffd}"]);
+    assert_eq!(literals.bytes, [Bytes::from(vec![0xff]), Bytes::from(vec![1, 2])]);
+}

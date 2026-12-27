@@ -1,25 +1,25 @@
 //! The C interface for Echidna. Everything is a list of 64-bit words: numbers
 //! and addresses take four (lowest first), bytes a length and then their words.
-use crate::{Account, Base, Block, Machine, Patch, Tx, Unsupported};
+use crate::{Account, Base, Block, Done, Machine, Patch, Tx, Unsupported};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
 use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::{Arc, atomic::Ordering}};
 
-struct Reader<'a>(&'a [u64]);
+pub(crate) struct Reader<'a>(&'a [u64]);
 
 impl Reader<'_> {
-    fn u64(&mut self) -> u64 {
+    pub(crate) fn u64(&mut self) -> u64 {
         let (first, rest) = self.0.split_first().expect("short input");
         self.0 = rest;
         *first
     }
-    fn word(&mut self) -> U256 {
+    pub(crate) fn word(&mut self) -> U256 {
         U256::from_limbs(std::array::from_fn(|_| self.u64()))
     }
-    fn address(&mut self) -> Address {
+    pub(crate) fn address(&mut self) -> Address {
         Address::from_word(B256::from(self.word()))
     }
-    fn bytes(&mut self) -> Bytes {
+    pub(crate) fn bytes(&mut self) -> Bytes {
         let len = self.u64() as usize;
         let (words, rest) = self.0.split_at(len.div_ceil(8));
         self.0 = rest;
@@ -54,10 +54,10 @@ impl Writer {
     pub(crate) fn u64(&mut self, value: u64) {
         self.0.push(value)
     }
-    fn word(&mut self, value: &U256) {
+    pub(crate) fn word(&mut self, value: &U256) {
         self.0.extend(value.as_limbs())
     }
-    fn address(&mut self, value: &Address) {
+    pub(crate) fn address(&mut self, value: &Address) {
         self.word(&value.into_word().into())
     }
     pub(crate) fn bytes(&mut self, value: &[u8]) {
@@ -70,7 +70,7 @@ impl Writer {
     }
 }
 
-unsafe fn reader<'a>(input: *const u64, len: usize) -> Reader<'a> {
+pub(crate) unsafe fn reader<'a>(input: *const u64, len: usize) -> Reader<'a> {
     Reader(unsafe { std::slice::from_raw_parts(input, len) })
 }
 
@@ -140,18 +140,22 @@ pub unsafe extern "C" fn evm2_machine_call(
     let machine = unsafe { &mut *machine };
     let input = unsafe { reader(input, len) };
     let out = catch_unwind(AssertUnwindSafe(|| call(machine, input))).unwrap_or_else(|_| {
-        // Nothing of a machine that broke off in the middle can be trusted.
-        let counting = machine.counting;
-        *machine = Machine::new(machine.base.clone());
-        if counting {
-            machine.count();
-        }
+        replace(machine);
         let mut out = Writer::default();
         out.u64(4);
         out
     });
     busy.store(false, Ordering::Release);
     unsafe { give(out.0, out_len) }
+}
+
+/// Nothing of a machine that broke off in the middle can be trusted. It starts again from nothing.
+pub(crate) fn replace(machine: &mut Machine) {
+    let counting = machine.counting;
+    *machine = Machine::new(machine.base.clone());
+    if counting {
+        machine.count();
+    }
 }
 
 /// Hands a list to the caller, who gives it back to `evm2_free`.
@@ -184,7 +188,27 @@ pub unsafe extern "C" fn evm2_free(out: *mut u64, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(out, len)) });
 }
 
-fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
+fn call(machine: &mut Machine, input: Reader<'_>) -> Writer {
+    let (block, tx, mode) = read_call(input);
+    if mode == 1 {
+        machine.seen().forget(); // so that this call reports all it reaches
+    }
+    let ask = mode == 2;
+    let done = match machine.call(block, tx, ask) {
+        Ok(done) => done,
+        Err(why) => return not_done(why),
+    };
+    let mut out = Writer::default();
+    write_result(&mut out, machine, &done);
+    if !ask {
+        write_coverage(&mut out, machine);
+        write_end(&mut out, machine, &done);
+    }
+    out
+}
+
+/// The input of a call: block, call and mode.
+pub(crate) fn read_call(mut input: Reader<'_>) -> (Block, Tx, u64) {
     let block = Block {
         number: input.word(),
         timestamp: input.word(),
@@ -201,32 +225,32 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
         gas_price: input.word(),
         input: input.bytes(),
     };
-    let mode = input.u64();
-    if mode == 1 {
-        machine.seen().forget(); // so that this call reports all it reaches
-    }
-    let ask = mode == 2;
-    let result = machine.call(block, tx, ask);
+    (block, tx, input.u64())
+}
+
+/// The answer to a call that evm2 did not finish.
+pub(crate) fn not_done(why: Unsupported) -> Writer {
     let mut out = Writer::default();
-    let done = match result {
-        Ok(done) => done,
-        Err(Unsupported::Account(address)) => {
+    match why {
+        Unsupported::Account(address) => {
             out.u64(1);
             out.address(&address);
-            return out;
         }
-        Err(Unsupported::Slot(address, key)) => {
+        Unsupported::Slot(address, key) => {
             out.u64(2);
             out.address(&address);
             out.word(&key);
-            return out;
         }
-        Err(other) => {
+        other => {
             out.u64(3);
             out.bytes(other.to_string().as_bytes());
-            return out;
         }
-    };
+    }
+    out
+}
+
+/// The first part of the answer to a finished call: how it ended, and its changes once they are kept.
+pub(crate) fn write_result(out: &mut Writer, machine: &Machine, done: &Done) {
     out.u64(0);
     out.u64((done.stop == InstrStop::Revert) as u64);
     out.u64(done.gas_left);
@@ -258,10 +282,11 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
             out.word(value);
         }
     }
+}
 
-    if ask {
-        return out;
-    }
+/// The second part: what is new in Echidna's coverage. It is gone from the machine then, and the next
+/// run of a call, also one with `ask`, would take it away.
+pub(crate) fn write_coverage(out: &mut Writer, machine: &mut Machine) {
     let seen = machine.seen();
     let fresh = std::mem::take(&mut seen.unsent);
     out.u64(fresh.len() as u64);
@@ -291,9 +316,12 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
         out.u64(from as u64);
         out.u64(to as u64);
     }
+}
+
+/// The last part. The next run of a call may begin the numbers of the codes again.
+pub(crate) fn write_end(out: &mut Writer, machine: &mut Machine, done: &Done) {
     out.u64(done.last.0 as u64);
     out.u64(done.last.1 as u64);
     // 1: the numbers of the codes start again with the next call, 2: take the counts first
-    out.u64(seen.after_call());
-    out
+    out.u64(machine.seen().after_call());
 }

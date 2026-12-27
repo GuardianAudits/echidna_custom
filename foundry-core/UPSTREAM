@@ -26,3 +26,14 @@ Known differences from Foundry:
 - calls that one target makes into another are not reused as calls of their own (corpus.rs:1449-1472), so
   Wants::inner_calls is never set. It makes no difference with one target.
 - driver/src/session.rs: the machine does not take a payment from the sender, as Echidna does not. Senders never get poorer.
+
+Further differences when Echidna drives the core (evm2/src/cores.rs):
+- every run starts after setUp and has as many calls as Echidna says; no saved states.
+- a call that vm.assume ends counts as reverted and keeps its place, as in hevm.
+- a failed test does not end a run, and the core hears nothing of it, nor of the value of an optimization test.
+- a call that evm2 cannot do runs in hevm. The core only learns whether it reverted and what it returned.
+- the machine gives the sender the amount of a call, which is cut to the highest one that Echidna allows.
+- the ABI comes without the names of parameters and types: no fixtures, and an enum is any uint8.
+- literals: constant expressions (casts, negative numbers, type(T).max) are missing. A number of 97 to
+  160 bits also counts as an address, where Foundry sees in the source which one is. Those of libraries
+  are there, in Foundry only those of its own project.

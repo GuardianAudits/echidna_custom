@@ -2,7 +2,9 @@
 
 use crate::Session;
 use alloy_primitives::{Address, Bytes, U256, hex, keccak256};
+use echidna_evm2::{Base, Machine};
 use foundry_core::*;
+use std::sync::Arc;
 
 const TARGET: Address = Address::with_last_byte(0xC0);
 const CODELESS: Address = Address::with_last_byte(0xE0);
@@ -268,4 +270,133 @@ fn runs_that_are_not_kept_see_the_time_of_their_call() {
     };
     assert!(solves(true));
     assert!(!solves(false));
+}
+
+// The functions of evm2/src/cores.rs, as Haskell declares them.
+unsafe extern "C" {
+    fn evm2_machine_new(base: *const Base) -> *mut Machine;
+    fn evm2_machine_reset(machine: *mut Machine, input: *const u64, len: usize);
+    fn evm2_free(out: *mut u64, len: usize);
+    fn evm2_core_new(base: *const Base, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64;
+    fn evm2_core_begin(core: u64, out_len: *mut usize) -> *mut u64;
+    fn evm2_core_next(core: u64, out_len: *mut usize) -> *mut u64;
+    fn evm2_core_call(core: u64, machine: *mut Machine, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64;
+    fn evm2_core_end(core: u64, completed: u64, out_len: *mut usize) -> *mut u64;
+    fn evm2_core_stats(core: u64, out_len: *mut usize) -> *mut u64;
+    fn evm2_core_free(core: u64);
+}
+
+fn answer(function: impl FnOnce(*mut usize) -> *mut u64) -> Vec<u64> {
+    let mut len = 0;
+    let out = function(&mut len);
+    let words = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+    unsafe { evm2_free(out, len) };
+    assert!([0, 1].contains(&words[0]), "{words:?}");
+    words
+}
+
+fn number(out: &mut Vec<u64>, number: U256) {
+    out.extend(number.as_limbs());
+}
+
+fn bytes(out: &mut Vec<u64>, bytes: &[u8]) {
+    out.push(bytes.len() as u64);
+    out.extend(bytes.chunks(8).map(|chunk| {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        u64::from_le_bytes(word)
+    }));
+}
+
+/// Echidna drives the core through lists of words. The calls have to be those of a session with the
+/// same settings.
+#[test]
+fn the_c_interface_makes_the_same_calls() {
+    const DEPTH: u32 = 50;
+    const SENDERS: [Address; 3] = [Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3)];
+    let mut start = planted();
+    let settings = &mut start.settings;
+    (settings.depth, settings.random_depth, settings.saved_states) = (DEPTH, false, false);
+    (settings.max_time_delay, settings.max_block_delay) = (Some(1000), Some(100));
+    start.build.senders = SENDERS.to_vec();
+    let target = start.build.targets[0].clone();
+    let code = start.state.accounts[0].code.clone();
+    let seed = start.seed;
+    let mut session = session(start);
+
+    let info = evm2::evm::AccountInfo::default().with_nonce(1);
+    let info = info.with_code(evm2::bytecode::Bytecode::new_legacy(code));
+    let mut base = Base { chain_id: 1, ..Default::default() };
+    let account = echidna_evm2::Account { info: Some(info), complete: true, ..Default::default() };
+    base.accounts.insert(target.address, account);
+    let base = Arc::into_raw(Arc::new(base));
+    let machine = unsafe { evm2_machine_new(base) };
+
+    let mut input = vec![0, 1];
+    number(&mut input, seed);
+    // the longest waits, then no limits, no states, no inner calls, no rejected calls, nothing to raise
+    input.extend([DEPTH as u64, 1, 1000, 1, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    input.push(SENDERS.len() as u64);
+    SENDERS.iter().for_each(|sender| number(&mut input, sender.into_word().into()));
+    input.push(1);
+    number(&mut input, target.address.into_word().into());
+    bytes(&mut input, target.name.as_bytes());
+    let abi: alloy_json_abi::JsonAbi = serde_json::from_str(&target.abi_json).unwrap();
+    let changing = abi.functions().filter(|function| function.state_mutability == alloy_json_abi::StateMutability::NonPayable);
+    let texts: Vec<String> = changing
+        .map(|function| {
+            let outputs: Vec<_> = function.outputs.iter().map(|output| output.selector_type()).collect();
+            let returns = if outputs.is_empty() { String::new() } else { format!(" returns ({})", outputs.join(",")) };
+            format!("function {}{returns}", function.signature())
+        })
+        .collect();
+    input.push(texts.len() as u64);
+    texts.iter().for_each(|text| bytes(&mut input, text.as_bytes()));
+    input.extend([0; 3]);
+    let core = answer(|len| unsafe { evm2_core_new(base, input.as_ptr(), input.len(), len) })[1];
+
+    for _ in 0..300 {
+        session.begin_run();
+        unsafe { evm2_machine_reset(machine, std::ptr::null(), 0) };
+        answer(|len| unsafe { evm2_core_begin(core, len) });
+        let (mut time, mut block) = (U256::ZERO, U256::ZERO);
+        // As Echidna does it, without asking for a call after the last one.
+        for _ in 0..DEPTH {
+            let next = answer(|len| unsafe { evm2_core_next(core, len) });
+            let word = |at: usize| U256::from_limbs(next[1 + 4 * at..5 + 4 * at].try_into().unwrap());
+            (time, block) = (time + word(3), block + word(4));
+            let mut input = Vec::new();
+            for value in [block, time, U256::ZERO, U256::ZERO, U256::ZERO, U256::MAX, word(0), word(1), word(2)] {
+                number(&mut input, value);
+            }
+            input.push(1 << 30);
+            number(&mut input, word(5));
+            input.extend(&next[25..]);
+            input.push(0);
+            answer(|len| unsafe { evm2_core_call(core, machine, input.as_ptr(), input.len(), len) });
+
+            let call = session.step().unwrap().call;
+            let mut wanted = vec![0];
+            let (sender, target) = (call.sender.into_word().into(), call.target.into_word().into());
+            let waits = [call.wait_seconds, call.wait_blocks].map(Option::unwrap_or_default);
+            for value in [sender, target, U256::ZERO, waits[0], waits[1], U256::ZERO] {
+                number(&mut wanted, value);
+            }
+            bytes(&mut wanted, &call.calldata);
+            assert_eq!(next, wanted);
+        }
+        assert!(session.step().is_none());
+        let kept = session.end_run(true).len() as u64;
+        assert_eq!(answer(|len| unsafe { evm2_core_end(core, 1, len) }), [0, kept]);
+    }
+    let stats = session.stats();
+    let sizes = [stats.corpus, stats.favored, stats.edges, stats.values, stats.addresses, stats.saved_states];
+    let wanted = [vec![0, stats.runs, stats.calls], sizes.map(|size| size as u64).to_vec()].concat();
+    assert_eq!(answer(|len| unsafe { evm2_core_stats(core, len) }), wanted);
+    assert!(stats.corpus > 0);
+    unsafe {
+        evm2_core_free(core);
+        drop(Box::from_raw(machine));
+        drop(Arc::from_raw(base));
+    }
 }

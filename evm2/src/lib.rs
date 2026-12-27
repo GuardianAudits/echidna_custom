@@ -1,8 +1,11 @@
 //! Runs Echidna's calls in evm2. State in, one call, state changes out.
 pub mod cheats;
+#[cfg(feature = "foundry")]
 mod cores;
 pub mod coverage;
 mod ffi;
+#[cfg(feature = "foundry")]
+pub mod observed;
 pub mod probe;
 #[cfg(feature = "referee")]
 pub mod referee;

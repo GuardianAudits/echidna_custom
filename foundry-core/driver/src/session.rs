@@ -1,17 +1,14 @@
 //! A core and a machine that work together: the core says which call comes next, the machine runs
 //! it, and the core is told what it did.
 
-use foundry_core::{
-    Call, CallRecord, Compared, Core, Edge, Loaded, Log, Rerun, RunStart, Settings, Slot, Start,
-    Stats, Told, Wants,
-};
 use alloy_primitives::{Address, Bytes, U256, address, map::HashMap};
-use echidna_evm2::{Account, Base, Block, Done, Machine, Patch, Tx, Unsupported, probe::{self, Saved}};
-use evm2::{bytecode::Bytecode, evm::AccountInfo};
-use foundry_shim::{
-    edge::{EdgeCovConfig, EdgeCovHit, EdgeCovInspector, EdgeCovKind, EdgeCoverage},
-    edgecov::CmpOperands,
+use echidna_evm2::{
+    Account, Base, Block, Done, Machine, Patch, Tx, Unsupported,
+    observed::{self, Collector, collected, collector},
+    probe::Saved,
 };
+use evm2::{bytecode::Bytecode, evm::AccountInfo};
+use foundry_core::{Call, CallRecord, Compared, Core, Rerun, RunStart, Settings, Start, Stats, Told};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Who calls the checks. crates/evm/core/src/constants.rs:31
@@ -22,10 +19,9 @@ const ASSUME: [u8; 4] = [0x4c, 0x63, 0xe5, 0x62];
 
 pub struct Session {
     core: Core,
-    wants: Wants,
     machine: Machine,
     /// Copied for each call; the copy collects what the call did.
-    collector: EdgeCovInspector,
+    collector: Collector,
     /// The block after setUp.
     first_block: Block,
     block: Block,
@@ -61,11 +57,9 @@ impl Session {
                 .insert(account.address, Account { info: Some(info), storage, complete: true });
         }
         let core = Core::new(start)?;
-        let wants = core.wants();
         Ok(Self {
+            collector: collector(&core.wants()),
             core,
-            collector: collector(&wants),
-            wants,
             machine: Machine::new(Arc::new(base)),
             first_block: block,
             block,
@@ -100,12 +94,11 @@ impl Session {
         let call = self.core.next_call()?;
         let block = after_wait(self.block, &call);
         let tx = transaction(&mut self.machine, &call, self.gas);
-        let sent = (!tx.value.is_zero()).then_some(tx.value);
+        let paid = tx.value;
         let (result, seen) = self.machine.call_probed(block, tx, false, &self.collector);
         let next_block = block_after(block, result.as_ref().ok());
 
-        let mut record = self.record(result, seen);
-        record.sent_value = sent;
+        let record = self.record(result, seen, paid);
         let mut again = Again { machine: &mut self.machine, block, gas: self.gas };
         let told = self.core.tell(&record, &mut again);
         if record.rejected {
@@ -177,31 +170,19 @@ impl Session {
         *self.unsupported.entry(why.to_string()).or_default() += 1;
     }
 
-    fn record(&mut self, result: Result<Done, Unsupported>, seen: EdgeCovInspector) -> CallRecord {
-        let (edges, compared) = collected(seen);
-        let mut record = CallRecord {
-            reverted: true,
-            rejected: false,
-            output: Bytes::new(),
-            logs: Vec::new(),
-            loaded: Vec::new(),
-            edges: if self.wants.edges { edges } else { Vec::new() },
-            compared,
-            inner_calls: Vec::new(),
-            optimization_value: None,
-            sent_value: None,
+    fn record(&mut self, result: Result<Done, Unsupported>, seen: Collector, paid: U256) -> CallRecord {
+        let why = match result {
+            Ok(mut done) => return observed::record(&mut done, seen, paid),
+            Err(why) => why,
         };
-        match result {
-            Ok(done) => {
-                record.reverted = !done.stop.is_success();
-                record.output = done.output;
-                record.logs = done.logs.into_iter().map(log).collect();
-                record.loaded = done.loaded.into_iter().map(loaded).collect();
-            }
-            Err(Unsupported::Cheatcode(ASSUME)) => record.rejected = true,
+        let (edges, compared) = collected(seen);
+        let sent_value = (!paid.is_zero()).then_some(paid);
+        let mut record = CallRecord { edges, compared, sent_value, ..observed::plain(true, Bytes::new()) };
+        match why {
+            Unsupported::Cheatcode(ASSUME) => record.rejected = true,
             // Out of gas, an invalid instruction and the like.
-            Err(Unsupported::Stopped(_)) => {}
-            Err(why) => self.count_unsupported(&why),
+            Unsupported::Stopped(_) => {}
+            why => self.count_unsupported(&why),
         }
         record
     }
@@ -226,41 +207,10 @@ struct Again<'a> {
 impl Rerun for Again<'_> {
     fn run_not_kept(&mut self, call: &Call) -> Option<Vec<Compared>> {
         let tx = transaction(self.machine, call, self.gas);
-        let compared_only = EdgeCovInspector::with_cmp_log_only();
+        let compared_only = Collector::with_cmp_log_only();
         let (result, seen) = self.machine.call_probed(self.block, tx, true, &compared_only);
         result.ok().map(|_| collected(seen).1)
     }
-}
-
-/// Foundry's collector, set as in crates/evm/evm/src/inspectors/stack.rs:848-862 and 889-904.
-fn collector(wants: &Wants) -> EdgeCovInspector {
-    let mut collector = if wants.edges {
-        EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, false))
-    } else {
-        EdgeCovInspector::with_cmp_log_only()
-    };
-    collector.enable_cmp_log(wants.compared);
-    collector
-}
-
-fn collected(seen: EdgeCovInspector) -> (Vec<Edge>, Vec<Compared>) {
-    let (edges, compared) = seen.into_parts();
-    let EdgeCoverage::CollisionFree(edges) = edges else { unreachable!("see `collector`") };
-    let edge = |hit: EdgeCovHit| Edge {
-        code_hash: hit.edge.code_hash,
-        depth: hit.edge.depth,
-        pc: hit.edge.pc,
-        jump_dest: hit.edge.jump_dest,
-        count: hit.count,
-    };
-    let compare = |cmp: CmpOperands| Compared {
-        op1: cmp.op1,
-        op2: cmp.op2,
-        pc: cmp.pc,
-        address: cmp.address,
-        opcode: cmp.opcode,
-    };
-    (edges.into_iter().map(edge).collect(), compared.into_iter().map(compare).collect())
 }
 
 /// crates/evm/evm/src/executors/campaign.rs:434-448
@@ -295,23 +245,5 @@ fn transaction(machine: &mut Machine, call: &Call, gas: u64) -> Tx {
         value,
         gas,
         gas_price: U256::from(call.gas_price.unwrap_or_default()),
-    }
-}
-
-fn log(log: alloy_primitives::Log) -> Log {
-    Log { address: log.address, topics: log.data.topics().to_vec(), data: log.data.data }
-}
-
-fn loaded(account: probe::Loaded) -> Loaded {
-    let exists = account.info.is_some();
-    let info = account.info.unwrap_or_default();
-    let code = info.code.as_ref().map(|code| code.original_bytes()).unwrap_or_default();
-    Loaded {
-        address: account.address,
-        exists,
-        code_hash: info.code_hash,
-        new_code: (account.created && !code.is_empty()).then_some(code),
-        created: account.created,
-        slots: account.slots.into_iter().map(|(key, before, after)| Slot { key, before, after }).collect(),
     }
 }

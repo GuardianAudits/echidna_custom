@@ -6,8 +6,10 @@ edition = "2024"
 [dependencies]
 echidna_evm2 = { path = "../../evm2" }
 foundry_core = { path = "../core" }
-foundry-shim = { path = "../shim" }
 
 alloy-primitives = { version = "1", features = ["map-foldhash", "asm-keccak"] }
 evm2 = { version = "1.0.0", default-features = false, features = ["std"] }
 serde_json = "1"
+
+[dev-dependencies]
+alloy-json-abi = "1.8.1"

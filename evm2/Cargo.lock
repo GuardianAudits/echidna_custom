@@ -1424,8 +1424,10 @@ dependencies = [
 name = "echidna_evm2"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-abi",
  "alloy-primitives",
  "evm2",
+ "foundry-shim",
  "foundry_core",
  "k256 0.13.4",
  "libc",

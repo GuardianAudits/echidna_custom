@@ -42,15 +42,57 @@
 //! 5: the core failed. What follows is a text for the user. That is a mistake in the core, an input
 //! that it cannot use, or a call of these functions in a wrong order. After it the core is of no
 //! use: every function but `evm2_core_free` answers 5 with the same text. The worker should say so
-//! and stop, or go on as an echidna worker. Its machine is as good as before, and so are the
-//! cores of the other workers. Nothing here ends the process, with one exception as in `ffi.rs`:
+//! and stop, or go on as an echidna worker. The cores and machines of the
+//! other workers are as good as before. Nothing here ends the process, with one exception as in `ffi.rs`:
 //! two threads that use one core or one machine at the same time.
 //!
 //! A core may be used by one operating-system thread now and by another one later.
-use crate::{Base, Machine, ffi::{Writer, give}};
+use crate::{
+    Base, Block, Machine,
+    ffi::{Reader, Writer, give, not_done, read_call, reader, replace, write_coverage, write_end, write_result},
+    observed::{self, Collector, collected, collector},
+};
+use alloy_json_abi::JsonAbi;
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256, map::HashMap};
+use foundry_core::{
+    Account, Build, Call, CallRecord, Compared, Core, Literals, Rerun, RunStart, Settings, Start, State, Target, Told,
+};
+use std::{
+    any::Any,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+};
 
-/// What Haskell holds. Nothing in it points into the machine.
-pub struct Hosted {}
+/// What Haskell holds.
+pub struct Hosted {
+    /// Or why there is none any more.
+    working: Result<Working, String>,
+    busy: Arc<AtomicBool>,
+}
+
+/// A core at work. Nothing in it points into the machine.
+struct Working {
+    core: Core,
+    /// Copied for each call; the copy collects what the call did.
+    collector: Collector,
+    /// The most ether that a call sends.
+    max_value: U256,
+    /// Whether a call that `vm.assume` ends is rejected.
+    rejects: bool,
+    depth: u32,
+    /// How many calls the run still has.
+    left: u32,
+    /// The call that `next` gave, until the core knows what it did.
+    handed: Option<Call>,
+    /// The last call was rejected.
+    rejected: bool,
+}
+
+enum Next {
+    Call(Call),
+    Finished,
+    GivenUp,
+}
 
 /// Makes a core. Call it once for each worker of this kind, when the state after setUp is known.
 ///
@@ -82,8 +124,11 @@ pub struct Hosted {}
 /// - Targets (list of target). A target is
 ///   1. its address (address)
 ///   2. its name (text), for messages
-///   3. its functions (list of: signature as text, payable as flag): all that may be called, and
-///      nothing else. A signature is written like `set(uint256,(address,bool)[])`.
+///   3. its functions and events as Solidity writes them, without names of parameters (list of
+///      text): `function set(uint256,(address,bool)[]) payable returns (uint256,bytes)`,
+///      `event Moved(address indexed,uint256)`, `event Raw(bytes32) anonymous`. The functions are
+///      all that may be called, also if one only reads; so `view` and `pure` are not written.
+///      From what they return and from the events the core learns which type a value has.
 /// - Literals: the constants of the source, as they stand there. The core finds the types.
 ///   1. numbers (list of number)
 ///   2. strings (list of bytes), without the quotes, escapes resolved
@@ -92,24 +137,37 @@ pub struct Hosted {}
 /// Answer: 0, then the core as one word, which is a pointer for the functions below.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_new(base: *const Base, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let _ = (base, input, len);
-    unsafe { not_yet(out_len) }
+    let (base, input) = unsafe { (&*base, reader(input, len)) };
+    let made = catch_unwind(AssertUnwindSafe(|| Working::new(base, input))).unwrap_or_else(|panic| Err(text(&*panic)));
+    let out = match made {
+        Ok(working) => {
+            let core = Hosted { working: Ok(working), busy: Default::default() };
+            ok(|out| out.u64(Box::into_raw(Box::new(core)) as u64))
+        }
+        Err(why) => failed(&why),
+    };
+    unsafe { give(out.0, out_len) }
 }
 
 /// Gives the core a sequence that another campaign, another worker or the cluster found. Call it
 /// between two runs (or before the first one). A later run replays the sequence, and the core keeps
 /// it only if it reaches something new to this core. That is why nothing is reported here.
 ///
-/// Input: list of call. The first one starts from the state after setUp. A sequence is left out
-/// without an error if it is empty, longer than a run, or has a call that this core could not have
-/// made (another target, function or sender). The caller has to leave out sequences that create a
+/// Input: list of call. The first one starts from the state after setUp. A sequence is left out if it
+/// is empty, longer than a run, or has a call that this core could not have made (another target,
+/// function or sender). The caller has to leave out sequences that create a
 /// contract, and to add a wait without a call to the wait of the next call.
 ///
-/// Answer: 0, then 1 if the sequence waits for its run and 0 if it was left out.
+/// Answer: 0, then 0 if the sequence was empty or too long, otherwise 1 (word).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_import(core: *mut Hosted, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let _ = (core, input, len);
-    unsafe { not_yet(out_len) }
+    let mut input = unsafe { reader(input, len) };
+    let import = |core: &mut Working| {
+        let calls = (0..input.u64()).map(|_| read_core_call(&mut input)).collect();
+        let taken = core.import(calls);
+        Ok(ok(|out| out.u64(taken as u64)))
+    };
+    unsafe { answer(core, out_len, import) }
 }
 
 /// Begins a run. Call it when a worker starts a new sequence. If the last run was not ended, it is
@@ -122,8 +180,15 @@ pub unsafe extern "C" fn evm2_core_import(core: *mut Hosted, input: *const u64, 
 ///    that did not keep it. They are not told to the core. Without setting 12 always empty.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
-    let _ = core;
-    unsafe { not_yet(out_len) }
+    let begin = |core: &mut Working| {
+        let start = core.begin();
+        Ok(ok(|out| {
+            maybe(out, start.saved_state.map(u64::from));
+            out.u64(start.prefix.len() as u64);
+            start.prefix.iter().for_each(|call| write_core_call(out, call));
+        }))
+    };
+    unsafe { answer(core, out_len, begin) }
 }
 
 /// The next call of the run. After a 0 the core waits for exactly one `evm2_core_call` that ends
@@ -139,8 +204,19 @@ pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize)
 /// It gives as many calls as setting 4 says; a rejected call is not one of them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
-    let _ = core;
-    unsafe { not_yet(out_len) }
+    let next = |core: &mut Working| {
+        let mut out = Writer::default();
+        match core.next()? {
+            Next::Call(call) => {
+                out.u64(0);
+                write_core_call(&mut out, &call);
+            }
+            Next::Finished => out.u64(1),
+            Next::GivenUp => out.u64(2),
+        }
+        Ok(out)
+    };
+    unsafe { answer(core, out_len, next) }
 }
 
 /// Runs the call that `evm2_core_next` gave and tells the core what it did. Call it in place of
@@ -148,7 +224,8 @@ pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) 
 ///
 /// Input: as for `evm2_machine_call`, with the block after the wait. Sender, target, value and
 /// calldata have to be those of the call; gas and block are the caller's choice. The last word, the
-/// mode, is 0 or 1 (report all coverage again), not 2.
+/// mode, is 0 or 1 (report all coverage again), not 2. As before every call, the machine gives the
+/// sender the value first.
 ///
 /// Answer: that of `evm2_machine_call`, word for word, with the same meaning:
 /// - 0, then the result, the changes and Echidna's coverage. The core was told. Behind all that
@@ -160,7 +237,8 @@ pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) 
 ///   call again with the same input.
 /// - 3, 4: evm2 cannot do this call, or broke off and the machine starts again from nothing. The
 ///   core was not told. hevm runs the call, then `evm2_core_tell_plain`.
-/// - 5: the core failed. Of the call nothing stays in the machine; run it as any other call.
+/// - 5: the core failed, and here the machine too starts again from nothing, as after a 4. Of the
+///   call nothing stays; run it as any other call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_call(
     core: *mut Hosted,
@@ -169,8 +247,16 @@ pub unsafe extern "C" fn evm2_core_call(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    let _ = (core, machine, input, len);
-    unsafe { not_yet(out_len) }
+    let input = unsafe { reader(input, len) };
+    let machine_busy = unsafe { &(*machine).busy }.clone();
+    let _machine_in_use = InUse::of(&machine_busy);
+    let machine = unsafe { &mut *machine };
+    let out = with(unsafe { &mut *core }, |core| core.call(machine, input));
+    if out.0[0] == 5 {
+        // The core may have broken off while the call waited, or while it ran another one.
+        replace(machine);
+    }
+    unsafe { give(out.0, out_len) }
 }
 
 /// Tells the core about the call that `evm2_core_next` gave when hevm ran it, that is after a 3 or 4
@@ -187,8 +273,13 @@ pub unsafe extern "C" fn evm2_core_call(
 /// Answer: 0, then the same three things behind the answer of `evm2_core_call`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_tell_plain(core: *mut Hosted, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let _ = (core, input, len);
-    unsafe { not_yet(out_len) }
+    let mut input = unsafe { reader(input, len) };
+    let tell = |core: &mut Working| {
+        let (outcome, output) = (input.u64(), input.bytes());
+        let told = core.tell_plain(outcome, output)?;
+        Ok(ok(|out| write_told(out, &told)))
+    };
+    unsafe { answer(core, out_len, tell) }
 }
 
 /// Ends a run. The core decides whether to keep it, and forgets what it learned from it for its
@@ -201,8 +292,11 @@ pub unsafe extern "C" fn evm2_core_tell_plain(core: *mut Hosted, input: *const u
 /// Answer: 0, then how many sequences the core added to its corpus (word).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_end(core: *mut Hosted, completed: u64, out_len: *mut usize) -> *mut u64 {
-    let _ = (core, completed);
-    unsafe { not_yet(out_len) }
+    let end = |core: &mut Working| {
+        let kept = core.end(completed != 0)?;
+        Ok(ok(|out| out.u64(kept as u64)))
+    };
+    unsafe { answer(core, out_len, end) }
 }
 
 /// Numbers for the status and the end report. Not while another function runs with this core, so
@@ -212,8 +306,15 @@ pub unsafe extern "C" fn evm2_core_end(core: *mut Hosted, completed: u64, out_le
 /// favored, edges reached, values in the dictionary, addresses in it, saved states.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_stats(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
-    let _ = core;
-    unsafe { not_yet(out_len) }
+    let stats = |core: &mut Working| {
+        let stats = core.core.stats();
+        let sizes = [stats.corpus, stats.favored, stats.edges, stats.values, stats.addresses, stats.saved_states];
+        Ok(ok(|out| {
+            out.0.extend([stats.runs, stats.calls]);
+            out.0.extend(sizes.map(|size| size as u64));
+        }))
+    };
+    unsafe { answer(core, out_len, stats) }
 }
 
 /// Call it once, when the worker is done. The pointer is of no use afterwards. Null is allowed.
@@ -232,6 +333,332 @@ fn failed(why: &str) -> Writer {
     out
 }
 
-unsafe fn not_yet(out_len: *mut usize) -> *mut u64 {
-    unsafe { give(failed("the Foundry core is not connected yet").0, out_len) }
+/// The answer 0 and what `more` writes behind it.
+fn ok(more: impl FnOnce(&mut Writer)) -> Writer {
+    let mut out = Writer::default();
+    out.u64(0);
+    more(&mut out);
+    out
 }
+
+fn maybe(out: &mut Writer, value: Option<u64>) {
+    out.u64(value.is_some() as u64);
+    value.into_iter().for_each(|value| out.u64(value));
+}
+
+/// One thread works with a core or a machine as long as this lives. Two would be a mistake of the
+/// caller, and a silent one.
+struct InUse<'a>(&'a AtomicBool);
+
+impl<'a> InUse<'a> {
+    fn of(busy: &'a AtomicBool) -> Self {
+        assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine or core");
+        Self(busy)
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Lets a core do something. If it fails or panics, it is gone, and only the text stays.
+fn with(core: &mut Hosted, work: impl FnOnce(&mut Working) -> Result<Writer, String>) -> Writer {
+    let busy = core.busy.clone();
+    let _in_use = InUse::of(&busy);
+    let result = match &mut core.working {
+        Ok(working) => {
+            catch_unwind(AssertUnwindSafe(|| work(working))).unwrap_or_else(|panic| Err(text(&*panic)))
+        }
+        Err(why) => return failed(why),
+    };
+    result.unwrap_or_else(|why| {
+        let out = failed(&why);
+        core.working = Err(why);
+        out
+    })
+}
+
+unsafe fn answer(
+    core: *mut Hosted,
+    out_len: *mut usize,
+    work: impl FnOnce(&mut Working) -> Result<Writer, String>,
+) -> *mut u64 {
+    let out = with(unsafe { &mut *core }, work);
+    unsafe { give(out.0, out_len) }
+}
+
+/// What a panic said.
+fn text(panic: &(dyn Any + Send)) -> String {
+    let text = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    format!("the Foundry core broke off: {}", text.unwrap_or("no reason given"))
+}
+
+/// A *call* of the interface.
+fn write_core_call(out: &mut Writer, call: &Call) {
+    out.address(&call.sender);
+    out.address(&call.target);
+    for number in [call.value, call.wait_seconds, call.wait_blocks, call.gas_price.map(U256::from)] {
+        out.word(&number.unwrap_or_default());
+    }
+    out.bytes(&call.calldata);
+}
+
+fn read_core_call(input: &mut Reader<'_>) -> Call {
+    let (sender, target) = (input.address(), input.address());
+    let mut number = || Some(input.word()).filter(|number| !number.is_zero());
+    let (value, wait_seconds, wait_blocks) = (number(), number(), number());
+    let gas_price = number().map(|price| price.saturating_to());
+    Call { sender, target, calldata: input.bytes(), value, wait_seconds, wait_blocks, gas_price }
+}
+
+fn write_told(out: &mut Writer, told: &Told) {
+    out.u64(told.new_coverage as u64);
+    maybe(out, told.save_state.map(u64::from));
+    out.u64(told.drop_states.len() as u64);
+    told.drop_states.iter().for_each(|number| out.u64(*number as u64));
+}
+
+impl Working {
+    fn new(base: &Base, mut input: Reader<'_>) -> Result<Self, String> {
+        let input = &mut input;
+        let (settings, seed, max_value, rejects) = settings(input)?;
+        let senders = (0..input.u64()).map(|_| input.address()).collect();
+        let targets = (0..input.u64()).map(|_| target(input)).collect::<Result<Vec<_>, _>>()?;
+        let literals = literals(input);
+        let build = Build { targets, senders, literals, excluded_senders: vec![], libraries: vec![], fixtures: vec![] };
+        let depth = settings.depth;
+        let core = Core::new(Start { state: state(base), build, settings, seed })?;
+        let collector = collector(&core.wants());
+        Ok(Self { core, collector, max_value, rejects, depth, left: depth, handed: None, rejected: false })
+    }
+
+    fn import(&mut self, sequence: Vec<Call>) -> bool {
+        let fits = !sequence.is_empty() && sequence.len() <= self.depth as usize;
+        if fits {
+            self.core.import(sequence);
+        }
+        fits
+    }
+
+    fn begin(&mut self) -> RunStart {
+        (self.handed, self.left, self.rejected) = (None, self.depth, false);
+        self.core.begin_run()
+    }
+
+    fn next(&mut self) -> Result<Next, String> {
+        if self.handed.is_some() {
+            return Err("asked for a call before it was told what the last one did".into());
+        }
+        let Some(mut call) = self.core.next_call() else {
+            // The core has no other way to say that it gave up.
+            return Ok(if self.rejected { Next::GivenUp } else { Next::Finished });
+        };
+        call.value = call.value.map(|value| value.min(self.max_value));
+        self.handed = Some(call.clone());
+        Ok(Next::Call(call))
+    }
+
+    fn call(&mut self, machine: &mut Machine, input: Reader<'_>) -> Result<Writer, String> {
+        let (block, tx, mode) = read_call(input);
+        let call = self.handed.as_ref().ok_or("told of a call that it did not give")?;
+        let wanted = (call.sender, call.target, call.value.unwrap_or_default(), &call.calldata);
+        if wanted != (tx.sender, tx.target, tx.value, &tx.input) || mode > 1 {
+            return Err("another call was run than the one it gave".into());
+        }
+        if mode == 1 {
+            machine.seen().forget(); // so that this call reports all it reaches
+        }
+        let (gas, paid) = (tx.gas, tx.value);
+        let Ok((result, seen)) =
+            catch_unwind(AssertUnwindSafe(|| machine.call_probed(block, tx, false, &self.collector)))
+        else {
+            replace(machine);
+            let mut out = Writer::default();
+            out.u64(4);
+            return Ok(out);
+        };
+        let mut done = match result {
+            Ok(done) => done,
+            Err(why) => return Ok(not_done(why)),
+        };
+        // The core may run this call again with other arguments, and each of these runs takes the
+        // coverage of the one before out of `Seen`. So Echidna's part is read now.
+        let mut coverage = Writer::default();
+        write_coverage(&mut coverage, machine);
+        let record = observed::record(&mut done, seen, paid);
+        let told = self.tell(&record, &mut Again { machine, block, gas, max_value: self.max_value });
+        machine.keep();
+
+        let mut out = Writer::default();
+        write_result(&mut out, machine, &done);
+        out.0.append(&mut coverage.0);
+        write_end(&mut out, machine, &done);
+        write_told(&mut out, &told);
+        Ok(out)
+    }
+
+    fn tell_plain(&mut self, outcome: u64, output: Bytes) -> Result<Told, String> {
+        let call = self.handed.as_ref().ok_or("told of a call that it did not give")?;
+        let record = CallRecord {
+            rejected: outcome == 2 && self.rejects,
+            sent_value: call.value.filter(|value| !value.is_zero()),
+            ..observed::plain(outcome != 0, output)
+        };
+        Ok(self.tell(&record, &mut NotAgain))
+    }
+
+    fn tell(&mut self, record: &CallRecord, again: &mut dyn Rerun) -> Told {
+        self.handed = None;
+        self.rejected = record.rejected;
+        self.left -= !record.rejected as u32;
+        self.core.tell(record, again)
+    }
+
+    fn end(&mut self, completed: bool) -> Result<usize, String> {
+        if completed && self.handed.is_some() {
+            return Err("a run ended before it was told what its last call did".into());
+        }
+        // Foundry makes one more call after the last one of a run and drops it. Without that its
+        // random numbers would be others from here on.
+        if self.left == 0 && self.core.next_call().is_some() {
+            return Err("a run has more calls than it should".into());
+        }
+        (self.handed, self.left) = (None, self.depth);
+        Ok(self.core.end_run(completed).len())
+    }
+}
+
+/// Runs a call once more on the state before the one that waits.
+struct Again<'a> {
+    machine: &'a mut Machine,
+    /// Block and gas of the call that waits.
+    block: Block,
+    gas: u64,
+    max_value: U256,
+}
+
+impl Rerun for Again<'_> {
+    fn run_not_kept(&mut self, call: &Call) -> Option<Vec<Compared>> {
+        let tx = crate::Tx {
+            sender: call.sender,
+            target: call.target,
+            input: call.calldata.clone(),
+            value: call.value.unwrap_or_default().min(self.max_value),
+            gas: self.gas,
+            gas_price: U256::from(call.gas_price.unwrap_or_default()),
+        };
+        let (result, seen) = self.machine.call_probed(self.block, tx, true, &Collector::with_cmp_log_only());
+        result.ok().map(|_| collected(seen).1)
+    }
+}
+
+/// For a call that hevm ran: there is no state to run it on.
+struct NotAgain;
+
+impl Rerun for NotAgain {
+    fn run_not_kept(&mut self, _: &Call) -> Option<Vec<Compared>> {
+        None
+    }
+}
+
+/// The settings of the core, the seed, the most ether of a call, and whether calls are rejected.
+fn settings(input: &mut Reader<'_>) -> Result<(Settings, U256, U256, bool), String> {
+    let mut settings = Settings::foundry(input.u64() as u32, input.u64() as u32);
+    let seed = input.word();
+    settings.depth = input.u64().try_into().map_err(|_| "too many calls in a run")?;
+    settings.random_depth = false;
+    let maybe = |input: &mut Reader<'_>| (input.u64() != 0).then(|| input.u64());
+    // The core takes 32 bits. A longest wait of nothing is no wait.
+    let wait = |longest: Option<u64>| longest.filter(|n| *n > 0).map(|n| n.try_into().unwrap_or(u32::MAX));
+    settings.max_time_delay = wait(maybe(input));
+    settings.max_block_delay = wait(maybe(input));
+    let max_value = if input.u64() != 0 { input.word() } else { U256::MAX };
+    settings.max_gas_price = maybe(input);
+    for limit in [&mut settings.max_values, &mut settings.max_addresses, &mut settings.max_literals] {
+        *limit = maybe(input).map_or(*limit, |most| most as usize);
+    }
+    let (saved_states, inner_calls, rejects) = (input.u64(), input.u64(), input.u64() != 0);
+    let functions_to_raise = input.u64();
+    if (saved_states, inner_calls, functions_to_raise) != (0, 0, 0) {
+        return Err("saved states, inner calls and optimization are not connected yet".into());
+    }
+    (settings.saved_states, settings.inner_calls, settings.optimization) = (false, false, false);
+    Ok((settings, seed, max_value, rejects))
+}
+
+/// The state after setUp. Of a live chain it has what is known by now.
+fn state(base: &Base) -> State {
+    let learned = base.learned.read().unwrap();
+    let mut slots: HashMap<Address, HashMap<U256, U256>> = HashMap::default();
+    for ((address, key), value) in &learned.slots {
+        slots.entry(*address).or_default().insert(*key, *value);
+    }
+    let mut addresses: Vec<_> = base.accounts.keys().chain(learned.accounts.keys()).copied().collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    let account = |address: Address| {
+        let account = base.accounts.get(&address).or_else(|| learned.accounts.get(&address))?;
+        let info = account.info.as_ref()?;
+        let mut storage = slots.remove(&address).unwrap_or_default();
+        storage.extend(&account.storage);
+        let mut storage: Vec<_> = storage.into_iter().collect();
+        storage.sort_unstable();
+        let code = info.code.as_ref().map(|code| code.original_bytes()).unwrap_or_default();
+        Some(Account { address, nonce: info.nonce, balance: info.balance, code, storage })
+    };
+    State { accounts: addresses.into_iter().filter_map(account).collect() }
+}
+
+fn target(input: &mut Reader<'_>) -> Result<Target, String> {
+    let (address, name) = (input.address(), string(input));
+    let items: Vec<String> = (0..input.u64()).map(|_| string(input)).collect();
+    let abi = JsonAbi::parse(items.iter().map(String::as_str))
+        .map_err(|why| format!("a function or event of {name}: {why}"))?;
+    let abi_json = serde_json::to_string(&abi).map_err(|why| why.to_string())?;
+    Ok(Target { address, name, abi_json, only: vec![], never: vec![], storage_layout_json: None })
+}
+
+fn string(input: &mut Reader<'_>) -> String {
+    String::from_utf8_lossy(&input.bytes()).into_owned()
+}
+
+/// The types that Foundry gives the literals of a source:
+/// crates/evm/fuzz/src/strategies/literals.rs:236-244 and 407-436.
+fn literals(input: &mut Reader<'_>) -> Literals {
+    let mut out = Literals { words: vec![], strings: vec![], bytes: vec![] };
+    let mut word = |kind: &str, word: B256| match out.words.iter_mut().find(|(known, _)| known == kind) {
+        Some((_, words)) => words.push(word),
+        None => out.words.push((kind.into(), vec![word])),
+    };
+    for _ in 0..input.u64() {
+        let number = input.word();
+        for bits in [8, 16, 32, 64, 128, 256].into_iter().filter(|bits| number.bit_len() <= *bits) {
+            word(&format!("uint{bits}"), number.into());
+        }
+        word("bytes32", number.into());
+        // Foundry sees in the source which numbers are addresses. Here a number is one if it could
+        // hardly be anything else.
+        if (97..=160).contains(&number.bit_len()) {
+            word("address", number.into());
+        }
+    }
+    for _ in 0..input.u64() {
+        let raw = input.bytes();
+        let string = String::from_utf8_lossy(&raw).into_owned();
+        if string.as_bytes() != &raw[..] {
+            out.bytes.push(raw);
+        }
+        word("bytes32", keccak256(&string));
+        if string.len() <= 32 {
+            word("bytes32", B256::right_padding_from(string.as_bytes()));
+        }
+        out.strings.push(string);
+    }
+    out.bytes.extend((0..input.u64()).map(|_| input.bytes()));
+    out
+}
+
+#[cfg(test)]
+mod tests;

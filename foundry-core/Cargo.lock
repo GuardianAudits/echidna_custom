@@ -1439,12 +1439,15 @@ dependencies = [
 name = "echidna_evm2"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-abi",
  "alloy-primitives",
  "evm2",
+ "foundry-shim",
  "foundry_core",
  "k256 0.13.4",
  "libc",
  "psm",
+ "serde_json",
  "stacker",
 ]
 
@@ -1762,10 +1765,10 @@ dependencies = [
 name = "foundry_driver"
 version = "0.1.0"
 dependencies = [
+ "alloy-json-abi",
  "alloy-primitives",
  "echidna_evm2",
  "evm2",
- "foundry-shim",
  "foundry_core",
  "serde_json",
 ]
