@@ -41,6 +41,8 @@ struct Shared {
 struct File {
     calls: Vec<Call>,
     number: Option<usize>,
+    /// Which one it was of all that the workers were given, also of those that were left out.
+    place: Option<u64>,
     tries: usize,
 }
 
@@ -122,13 +124,14 @@ impl Mail {
         Self { exchange, worker, read: 0, file: None, finds, sent: 0, received: 0 }
     }
 
-    /// Takes a file to be replayed, unless another worker brought it before.
-    pub fn give_file(&mut self, hash: B256, calls: Vec<Call>, of_start: bool) {
+    /// Takes a file to be replayed, unless another worker brought it before. A file of the start
+    /// corpus has a place among them.
+    pub fn give_file(&mut self, hash: B256, calls: Vec<Call>, place: Option<u64>) {
         let mut shared = self.exchange.shared();
         if shared.known.insert(hash) {
-            let number = of_start.then_some(shared.start_files);
-            shared.start_files += of_start as usize;
-            shared.waiting.push_back(File { calls, number, tries: 0 });
+            let number = place.map(|_| shared.start_files);
+            shared.start_files += place.is_some() as usize;
+            shared.waiting.push_back(File { calls, number, place, tries: 0 });
         }
     }
 
@@ -141,6 +144,10 @@ impl Mail {
     /// The calls of the file that is replayed now.
     pub fn file(&self) -> Option<&[Call]> {
         self.file.as_ref().map(|file| &file.calls[..])
+    }
+
+    pub fn place(&self) -> Option<u64> {
+        self.file.as_ref()?.place
     }
 
     pub fn file_is_done(&mut self, found: Found) {

@@ -99,6 +99,8 @@ struct Working {
     found: bool,
     /// A run was begun, so what is given from now on is not of the start corpus.
     started: bool,
+    /// How many sequences it was given, also those that it left out.
+    given: u64,
     /// What it shares with the other workers.
     mail: Mail,
 }
@@ -250,6 +252,11 @@ pub unsafe extern "C" fn evm2_core_import(core: *mut Hosted, input: *const u64, 
 ///    Without setting 12 always nothing, and the run starts from the state after setUp.
 /// 2. the calls that lead to that state from the state after setUp (list of call), for an Echidna
 ///    that did not keep it. They are not told to the core. Without setting 12 always empty.
+/// 3. the sequence of the start corpus that this run replays (maybe word): which call of
+///    `evm2_core_import` gave it, counted from 0, also those calls that answered 0. Of a sequence
+///    that was given twice it is the first one. The number means the same in all workers, because
+///    they were given the same ones in the same order. Nothing for every other run, also for one
+///    that is made from such a sequence.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
     let begin = |core: &mut Working| {
@@ -258,6 +265,7 @@ pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize)
             maybe(out, start.saved_state.map(u64::from));
             out.u64(start.prefix.len() as u64);
             start.prefix.iter().for_each(|call| write_core_call(out, call));
+            maybe(out, core.mail.place());
         }))
     };
     unsafe { answer(core, out_len, begin) }
@@ -532,6 +540,7 @@ impl Working {
             replayed: 0,
             found: false,
             started: false,
+            given: 0,
             mail: Mail::new(base.exchange.clone(), worker, workers, finds),
         })
     }
@@ -542,8 +551,9 @@ impl Working {
             let mut words = Writer::default();
             sequence.iter().for_each(|call| write_core_call(&mut words, call));
             let bytes: Vec<u8> = words.0.iter().flat_map(|word| word.to_le_bytes()).collect();
-            self.mail.give_file(keccak256(bytes), sequence, !self.started);
+            self.mail.give_file(keccak256(bytes), sequence, (!self.started).then_some(self.given));
         }
+        self.given += 1;
         fits
     }
 

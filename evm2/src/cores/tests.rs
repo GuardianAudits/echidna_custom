@@ -113,7 +113,18 @@ impl Worker {
     fn begin(&mut self) {
         (self.block, self.time) = (U256::ZERO, U256::ZERO);
         unsafe { evm2_machine_reset(self.machine, std::ptr::null(), 0) };
-        assert_eq!(take(|len| unsafe { evm2_core_begin(self.core, len) }), [0; 3]);
+        self.begin_at();
+    }
+
+    /// Begins a run on the machine as it is, and says which file it replays.
+    fn begin_at(&mut self) -> Option<u64> {
+        let answer = take(|len| unsafe { evm2_core_begin(self.core, len) });
+        assert_eq!(answer[..3], [0; 3]);
+        match answer[3..] {
+            [0] => None,
+            [1, place] => Some(place),
+            _ => panic!("{answer:?}"),
+        }
     }
 
     fn next(&mut self) -> Vec<u64> {
@@ -842,6 +853,33 @@ fn the_core_makes_a_foreign_call_only_as_part_of_a_file() {
     assert_eq!(foreign_calls(&[solution()]), []);
     let made = foreign_calls(&[solution(), open(), solution()]);
     assert!(made.len() > 10 && made.iter().all(|call| *call == open()), "{} calls", made.len());
+}
+
+#[test]
+fn a_run_says_which_file_it_replays() {
+    let base = Arc::new(base(&sum()));
+    let mut workers: [_; 2] = campaign(&base, Given { exchange: Some(0), ..USUAL });
+    let nobody = Call { sender: Address::ZERO, ..solution() };
+    let files = [vec![solution()], vec![nobody], vec![solution(); 2], vec![solution()], vec![solution(); 3]];
+    for worker in &mut workers {
+        assert_eq!(files.each_ref().map(|file| worker.import(file)[1]), [1, 0, 1, 1, 1]);
+    }
+    let [first, second] = &mut workers;
+    assert_eq!((first.begin_at(), second.begin_at()), (Some(0), Some(2)));
+    // One is stopped, and the other one gets its file with the same number.
+    second.step();
+    assert_eq!(take(|len| unsafe { evm2_core_end(second.core, 0, len) }), [0, 0]);
+    first.step();
+    first.end();
+    assert_eq!(first.begin_at(), Some(2));
+    assert_eq!(second.begin_at(), Some(4));
+    first.step();
+    first.end();
+    assert_eq!(first.begin_at(), None, "a run of its own");
+    // What is given during the campaign has no number.
+    assert_eq!(first.import(&vec![solution(); 5]), [0, 1]);
+    assert_eq!(first.begin_at(), None);
+    assert_eq!(first.working().mail.file().unwrap().len(), 5);
 }
 
 #[test]
