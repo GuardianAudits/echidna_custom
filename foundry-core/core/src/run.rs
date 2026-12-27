@@ -7,9 +7,9 @@
 //! name are of invariant/mod.rs.
 
 use crate::{
-    api::{Call, CallRecord, Rerun, RunStart, Settings, Start, Stats, Told, Wants},
+    api::{Call, CallRecord, Edge, Found, Rerun, RunStart, Settings, Start, Stats, Told, Wants},
     call,
-    corpus::{Best, Corpus, Recorded},
+    corpus::{self, Best, Corpus, Recorded},
     learn,
     setup::{self, Setup},
     snapshot::StateSnapshots,
@@ -33,6 +33,10 @@ pub struct Worker {
     /// Sequences of other workers that wait for their run.
     imports: VecDeque<Vec<BasicTxDetails>>,
     run: Option<Run>,
+    /// The file of the start corpus that is replayed now, as far as it ran.
+    replay: Found,
+    /// The edges that were new in the last run.
+    new_edges: Vec<Edge>,
     runs: u64,
     calls: u64,
 }
@@ -93,6 +97,8 @@ impl Worker {
             setup,
             imports: VecDeque::new(),
             run: None,
+            replay: Found::default(),
+            new_edges: Vec::new(),
             runs: 0,
             calls: 0,
         })
@@ -123,6 +129,7 @@ impl Worker {
         if self.run.is_some() {
             self.end_run(false);
         }
+        self.new_edges.clear();
         let mut depth = self.run_depth();
         let import = self.imports.pop_front();
         if let Some(import) = &import {
@@ -220,7 +227,9 @@ impl Worker {
         } else {
             Vec::new()
         };
-        let new_coverage = self.corpus.merge_coverage(&record.edges);
+        let new_edges = self.corpus.merge_coverage(&record.edges);
+        let new_coverage = !new_edges.is_empty();
+        self.new_edges.extend(new_edges);
         // Runs the call again with changed words, to see which of them feed its comparisons.
         let mut patches = Vec::new();
         if new_coverage && !record.rejected && uses_compared_values {
@@ -342,13 +351,56 @@ impl Worker {
     /// Foundry replays a sequence of a corpus folder only when each of its calls could come from
     /// the generator: corpus.rs:893-945 and 1989-1998.
     pub fn import(&mut self, sequence: Vec<Call>) {
-        let sequence = sequence.iter().map(call::to_foundry).collect::<Vec<_>>();
+        if self.can_make(&sequence) {
+            self.imports.push_back(sequence.iter().map(call::to_foundry).collect());
+        }
+    }
+
+    pub fn can_make(&self, sequence: &[Call]) -> bool {
         let targets = self.setup.targets.targets();
         let possible =
-            |tx: &BasicTxDetails| targets.can_replay(tx) && self.setup.senders.allows(tx.sender);
-        if self.settings.corpus && !sequence.is_empty() && sequence.iter().all(possible) {
-            self.imports.push_back(sequence);
+            |tx: BasicTxDetails| targets.can_replay(&tx) && self.setup.senders.allows(tx.sender);
+        self.settings.corpus && !sequence.is_empty() && sequence.iter().map(call::to_foundry).all(possible)
+    }
+
+    /// corpus.rs:954-1030. Unlike a run it teaches the dictionary nothing.
+    pub fn replay_call(&mut self, call: &Call, record: &CallRecord, again: &mut dyn Rerun) -> bool {
+        let tx = call::to_foundry(call);
+        let new_edges = self.corpus.new_in_replay(&record.edges);
+        let new_coverage = !new_edges.is_empty();
+        let compared = call::compared_to_foundry(&record.compared);
+        let mut patches = Vec::new();
+        if new_coverage
+            && !record.rejected
+            && !compared.is_empty()
+            && let Some(function) = self.setup.targets.targets().fuzzed_artifacts(&tx).1
+        {
+            patches = solve::input_to_state_patches(again, &tx, function, &compared);
         }
+        self.replay.calls.push(call.clone());
+        self.replay.edges.extend(new_edges);
+        self.replay.hints.0.push(corpus::hints(&tx, &compared, patches));
+        new_coverage
+    }
+
+    pub fn end_replay(&mut self) -> Found {
+        take(&mut self.replay)
+    }
+
+    /// corpus.rs:565-596. There the entries are dealt out (409-432); here every worker has them all.
+    pub fn add(&mut self, found: &Found, file: Option<usize>) -> bool {
+        self.corpus.new_in_replay(&found.edges);
+        let new_coverage = !self.corpus.merge_coverage(&found.edges).is_empty();
+        if found.calls.is_empty() || (file.is_none() && !new_coverage) {
+            return false;
+        }
+        let hints = if self.uses_compared_values() { found.hints.0.clone() } else { Vec::new() };
+        self.corpus.add(found.calls.iter().map(call::to_foundry).collect(), hints, file);
+        true
+    }
+
+    pub fn new_edges(&mut self) -> Vec<Edge> {
+        take(&mut self.new_edges)
     }
 
     pub fn stats(&self) -> Stats {

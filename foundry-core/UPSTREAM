@@ -37,6 +37,11 @@ Further differences when Echidna drives the core (evm2/src/cores.rs):
 - literals: constant expressions (casts, negative numbers, type(T).max) are missing. A number of 97 to
   160 bits also counts as an address, where Foundry sees in the source which one is. Those of libraries
   are there, in Foundry only those of its own project.
+- the start corpus (evm2/src/exchange.rs): as in forge each file is replayed once for all workers, teaches
+  the dictionary nothing and is kept also without new coverage. But the workers replay the files together
+  and fuzz on when none is left, every worker gets all files (forge deals them out, corpus.rs:409-432),
+  what two files have in common runs twice (1032-1118), and a file that is given twice counts once.
 - the workers of one campaign pass on what they find (evm2/src/exchange.rs). forge does that when it tests
-  one function, not in invariant tests. Each worker keeps by its own rule, and at most every second run
-  replays something received. The last word of evm2_core_new switches it off.
+  one function, not in invariant tests. Each worker keeps by its own rule. The others need no call for it;
+  the first worker replays it, at most every second run, because it needs what the calls compare. The
+  last word of evm2_core_new switches it off.

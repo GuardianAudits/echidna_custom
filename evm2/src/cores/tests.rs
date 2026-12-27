@@ -151,11 +151,7 @@ impl Worker {
     fn run_all(&mut self) -> U256 {
         let mut largest = U256::ZERO;
         self.begin();
-        for _ in 0..DEPTH {
-            let next = self.next();
-            let input = self.input(&next);
-            let answer = self.run(&input);
-            assert_eq!(answer[0], 0, "{}", error(&answer));
+        while self.step().is_some() {
             for change in unsafe { &(*self.machine).changes } {
                 let slot = change.slots.iter().find(|(key, _)| *key == U256::ONE);
                 largest = largest.max(slot.map_or(U256::ZERO, |(_, value)| *value));
@@ -165,9 +161,46 @@ impl Worker {
         largest
     }
 
-    /// Sequences passed on, received and dropped.
+    /// Finds passed on, received and dropped.
     fn mail(&mut self) -> [u64; 3] {
-        self.stats()[9..].try_into().unwrap()
+        self.stats()[9..12].try_into().unwrap()
+    }
+
+    /// Sequences of the start corpus that this worker does not know yet, and all of them.
+    fn files_left(&mut self) -> [u64; 2] {
+        self.stats()[12..].try_into().unwrap()
+    }
+
+    fn corpus(&mut self) -> u64 {
+        self.stats()[3]
+    }
+
+    fn core_is_first(&mut self) -> bool {
+        self.working().core.wants().compared
+    }
+
+    fn working(&mut self) -> &mut Working {
+        unsafe { &mut *self.core }.working.as_mut().ok().unwrap()
+    }
+
+    /// One call of a run, or none if the run has its calls.
+    fn step(&mut self) -> Option<Call> {
+        let next = self.next();
+        if next == [1] {
+            return None;
+        }
+        let input = self.input(&next);
+        let answer = self.run(&input);
+        assert_eq!(answer[0], 0, "{}", error(&answer));
+        Some(read_core_call(&mut reader_of(&next[1..])))
+    }
+
+    /// A run with all its calls.
+    fn whole_run(&mut self) -> Vec<Call> {
+        self.begin();
+        let calls = std::iter::from_fn(|| self.step()).collect();
+        assert_eq!(self.end()[0], 0);
+        calls
     }
 
     fn import(&mut self, sequence: &[Call]) -> Vec<u64> {
@@ -489,13 +522,15 @@ fn a_sequence_that_was_given_is_the_next_run() {
     let call = solution();
     assert_eq!(worker.import(&[]), [0, 0]);
     assert_eq!(worker.import(&vec![call.clone(); DEPTH as usize + 1]), [0, 0]);
+    let nobody = Call { sender: Address::ZERO, ..call.clone() };
+    assert_eq!(worker.import(&[call.clone(), nobody]), [0, 0]);
     assert_eq!(worker.import(&[call.clone()]), [0, 1]);
-    worker.begin();
-    let next = worker.next();
-    assert_eq!(read_core_call(&mut reader_of(&next[1..])), call);
-    let input = worker.input(&next);
-    worker.run(&input);
+    assert_eq!(worker.files_left(), [1, 1]);
+    assert_eq!(worker.whole_run(), [call], "the run ends with the sequence");
     assert_eq!(worker.first_slot(), U256::ONE);
+    worker.begin();
+    assert_eq!((worker.files_left(), worker.corpus()), ([0, 1], 1));
+    assert_eq!(worker.whole_run().len(), DEPTH as usize);
 }
 
 /// `sum`, and once slot 0 has its 1, an argument that ends in 7 writes 1 into slot 1.
@@ -525,67 +560,255 @@ fn a_worker_finds_what_lies_behind_a_find_of_another_one() {
     assert_eq!(found_by_second(Some(0)), (false, false));
 }
 
-#[test]
-fn what_a_worker_received_or_was_given_goes_to_nobody() {
-    let base = Arc::new(base(&sum()));
-    let mut workers = [0, 1, 2].map(|worker| Worker::beside(&base, Given { worker, workers: 3, ..USUAL }));
-    // As long as a run, so that no call of the worker's own comes behind it.
-    let sequence = vec![solution(); DEPTH as usize];
-    assert_eq!(workers[2].import(&sequence), [0, 1]);
-    workers[2].run_all();
-    assert_eq!((workers[2].stats()[3], workers[2].mail()), (1, [0; 3]));
-    let core = unsafe { &mut *workers[2].core }.working.as_mut().ok().unwrap();
-    core.mail.as_mut().unwrap().send(&sequence);
-    for worker in &mut workers[..2] {
-        worker.run_all();
-        assert_eq!((worker.stats()[3], worker.mail()), (1, [0, 1, 0]), "kept, and not passed on");
-    }
-    assert_eq!(base.exchange.waiting(), [0; 3], "nothing came back");
+/// A find that reaches a place which nothing else in these tests does.
+fn find(place: usize) -> Found {
+    let edge = foundry_core::Edge { code_hash: B256::ZERO, depth: None, pc: place, jump_dest: U256::ONE, count: 1 };
+    Found { calls: vec![solution()], edges: vec![edge], ..Default::default() }
+}
+
+fn campaign<const N: usize>(base: &Arc<Base>, given: Given) -> [Worker; N] {
+    std::array::from_fn(|worker| Worker::beside(base, Given { worker: worker as u64, workers: N as u64, ..given }))
 }
 
 #[test]
-fn received_sequences_fill_at_most_half_of_the_runs() {
+fn what_a_worker_received_or_was_given_goes_to_nobody() {
     let base = Arc::new(base(&sum()));
-    let [first, mut second] = [0, 1].map(|worker| Worker::beside(&base, Given { worker, workers: 2, ..USUAL }));
-    let core = unsafe { &mut *first.core }.working.as_mut().ok().unwrap();
-    for _ in 0..1005 {
-        core.mail.as_mut().unwrap().send(&[solution()]);
-    }
-    assert_eq!(second.import(&[solution()]), [0, 1]);
-    // The first run is the one that was given.
-    let received = [0; 6].map(|_| {
-        second.run_all();
-        second.mail()[1]
+    let mut workers: [_; 3] = campaign(&base, USUAL);
+    assert_eq!(workers[2].import(&[solution()]), [0, 1]);
+    workers[2].whole_run();
+    assert_eq!(workers[2].mail(), [0; 3]);
+    workers[1].working().mail.send(find(1));
+    workers[2].begin();
+    assert_eq!((workers[2].corpus(), workers[2].mail()), (2, [0, 1, 0]), "kept, and not passed on");
+    assert_eq!(base.exchange.finds_waiting(), [1, 0, 0]);
+
+    // The first worker replays what it receives, so it sees the coverage itself.
+    let base = Arc::new(self::base(&sum()));
+    let mut workers: [_; 2] = campaign(&base, USUAL);
+    workers[1].working().mail.send(find(1));
+    workers[0].begin();
+    assert_eq!(workers[0].step(), Some(solution()));
+    workers[0].end();
+    assert_eq!((workers[0].corpus(), workers[0].mail()), (1, [0, 1, 0]));
+    assert_eq!(base.exchange.finds_waiting(), [0; 2], "nothing came back");
+}
+
+#[test]
+fn finds_fill_at_most_half_of_the_runs_of_the_worker_that_replays_them() {
+    let base = Arc::new(base(&sum()));
+    let [mut first, mut second] = campaign(&base, USUAL);
+    (0..1005).for_each(|place| second.working().mail.send(find(place)));
+    let received = [0; 5].map(|_| {
+        first.whole_run();
+        first.mail()[1]
     });
-    assert_eq!(received, [0, 1, 1, 2, 2, 3]);
-    assert_eq!(second.mail()[2], 5, "the oldest ones are dropped");
+    assert_eq!(received, [1, 1, 2, 2, 3]);
+    assert_eq!(first.mail()[2], 5, "the oldest ones are dropped");
+    // The others take them without a call, all at once.
+    (0..5).for_each(|place| first.working().mail.send(find(place)));
+    let sent = first.mail()[0];
+    second.begin();
+    assert_eq!((second.mail()[1], second.corpus()), (sent, sent));
+    second.end();
+    first.working().mail.send(find(0));
+    second.begin();
+    assert_eq!((second.mail()[1], second.corpus()), (sent + 1, sent), "known already");
 }
 
 #[test]
 fn a_worker_that_is_gone_leaves_the_others_alone() {
     let base = Arc::new(base(&sum()));
-    let mut workers = [0, 1, 2].map(|worker| Worker::beside(&base, Given { worker, workers: 3, ..USUAL }));
+    let mut workers: [_; 3] = campaign(&base, USUAL);
     // One is stopped in the middle of a run and passes on nothing of it.
     workers[1].begin();
-    let next = workers[1].next();
-    let input = workers[1].input(&next);
-    workers[1].run(&input);
+    workers[1].step();
     assert_eq!(take(|len| unsafe { evm2_core_end(workers[1].core, 0, len) }), [0, 0]);
     // One breaks off.
     workers[0].begin();
     let next = workers[0].next();
     let input = workers[0].input(&next);
-    unsafe { &mut *workers[0].core }.working.as_mut().ok().unwrap().core.end_run(false);
+    workers[0].working().core.end_run(false);
     assert_eq!(workers[0].run(&input)[0], 5);
     for _ in 0..50 {
         workers[2].run_all();
     }
     let [sent, received, _] = workers[2].mail();
     assert!(sent > 0 && received == 0);
-    let waiting = base.exchange.waiting();
-    assert_eq!((waiting[0], waiting[1], waiting[2]), (0, sent as usize, 0));
-    workers[1].run_all();
-    assert_eq!(workers[1].mail()[1], 1);
+    assert_eq!(base.exchange.finds_waiting(), [0, sent as usize, 0]);
+    workers[1].begin();
+    assert_eq!(workers[1].mail()[1], sent);
+}
+
+/// Sequences as a campaign leaves them, among them the one that reaches the second condition.
+fn start_corpus() -> Vec<Vec<Call>> {
+    let mut maker = Worker::new(base(&sum_and_more()), Given { seed: 7, ..USUAL });
+    let mut files: Vec<_> = (0..30).map(|at| maker.whole_run()[..1 + at % DEPTH as usize].to_vec()).collect();
+    files.insert(11, vec![solution(), solution()]);
+    // A sequence that is given twice is one file.
+    let mut known = Vec::new();
+    files.retain(|file| !known.contains(file) && { known.push(file.clone()); true });
+    files
+}
+
+/// Two workers replay the files in turn. `together`: one of them does it while the other one is in the
+/// middle of a file. Gives back how many calls it took.
+fn load(base: &Base, workers: &mut [Worker; 2], together: bool) -> usize {
+    let mut calls = 0;
+    while base.exchange.files_waiting() > 0 {
+        let [first, second] = workers;
+        first.begin();
+        if together && base.exchange.files_waiting() > 0 {
+            calls += first.step().iter().count() + second.whole_run().len();
+        }
+        calls += std::iter::from_fn(|| first.step()).count();
+        first.end();
+        workers.swap(0, 1);
+    }
+    calls
+}
+
+/// What a worker does after the load, and its numbers.
+fn goes_on(worker: &mut Worker) -> (Vec<Vec<Call>>, Vec<u64>) {
+    let runs = (0..500).map(|_| worker.whole_run()).collect();
+    (runs, worker.stats()[..9].to_vec())
+}
+
+/// Files are shared out, and yet every worker goes on as if it had replayed all of them itself.
+#[test]
+fn each_file_runs_once_and_all_workers_know_it() {
+    let files = start_corpus();
+    let given = Given { exchange: Some(0), ..USUAL };
+    let give = |worker: &mut Worker| files.iter().for_each(|file| assert_eq!(worker.import(file), [0, 1]));
+    let mut alone = [0, 1].map(|worker| {
+        let mut worker = Worker::new(base(&sum_and_more()), Given { worker, workers: 2, ..given });
+        give(&mut worker);
+        files.iter().for_each(|file| assert_eq!(&worker.whole_run(), file));
+        worker.begin();
+        assert_eq!((worker.files_left(), worker.corpus()), ([0, files.len() as u64], files.len() as u64));
+        worker
+    });
+    let alone = alone.each_mut().map(goes_on);
+    assert!(alone[0] != alone[1]);
+    for together in [false, true] {
+        let base = Arc::new(base(&sum_and_more()));
+        let mut workers = campaign(&base, given);
+        workers.iter_mut().for_each(give);
+        assert_eq!(load(&base, &mut workers, together), files.iter().map(Vec::len).sum::<usize>());
+        if !workers[0].core_is_first() {
+            workers.swap(0, 1);
+        }
+        workers.iter_mut().for_each(Worker::begin);
+        assert_eq!(workers.each_mut().map(Worker::files_left), [[0, files.len() as u64]; 2]);
+        let [first, second] = workers.each_mut().map(goes_on);
+        assert!(second == alone[1], "together: {together}");
+        // With two files at a time more calls are new to the one that runs them, so more of them are
+        // solved. That changes what the first worker makes of them.
+        assert!(together || first == alone[0]);
+    }
+}
+
+/// The second worker does not use compared values, but it notes them for the first one.
+#[test]
+fn the_first_worker_uses_what_a_file_compared_in_another_one() {
+    let runs = [true, false].map(|with_hints| {
+        let base = Arc::new(base(&sum()));
+        let [mut first, mut second] = campaign(&base, Given { exchange: Some(0), ..USUAL });
+        let mut call = solution();
+        call.calldata = [&call.calldata[..4], &[0; 64]].concat().into();
+        assert_eq!(second.import(&[call]), [0, 1]);
+        second.whole_run();
+        let mut found = Found::clone(&first.working().mail.new_files()[0].found);
+        if !with_hints {
+            found.hints = Default::default();
+        }
+        first.working().core.add(&found, Some(0));
+        (0..100).map(|_| first.whole_run()).collect::<Vec<_>>()
+    });
+    assert!(runs[0] != runs[1]);
+}
+
+#[test]
+fn a_file_is_kept_whole_when_a_test_failed_or_hevm_had_to_run_a_call() {
+    // PUSH0, SELFDESTRUCT
+    let base = Arc::new(base(&hex!("5fff")));
+    let mut workers: [_; 2] = campaign(&base, USUAL);
+    let file = vec![solution(); 3];
+    let another = vec![solution(); 4];
+    workers.iter_mut().for_each(|worker| [&file, &another].iter().for_each(|file| assert_eq!(worker.import(file), [0, 1])));
+    workers[0].begin();
+    for _ in 0..3 {
+        let next = workers[0].next();
+        let input = workers[0].input(&next);
+        assert_eq!(workers[0].run(&input)[0], 3);
+        assert_eq!(workers[0].tell_plain(0), [0; 4]);
+    }
+    assert_eq!((workers[0].next(), workers[0].end()), (vec![1], vec![0, 1]));
+    // Of the other one only the first call was made.
+    workers[1].begin();
+    workers[1].next();
+    workers[1].tell_plain(1);
+    assert_eq!(workers[1].end(), [0, 1]);
+    for worker in &mut workers {
+        worker.begin();
+        assert_eq!((worker.files_left(), worker.corpus()), ([0, 2], 2));
+        assert_eq!(worker.next()[0], 0);
+    }
+    let kept = base.exchange.files_done();
+    assert_eq!(kept, [file, another]);
+}
+
+#[test]
+fn a_file_goes_to_another_worker_when_one_is_gone_but_not_for_ever() {
+    let base = Arc::new(base(&sum()));
+    let mut workers: Vec<_> = Vec::from(campaign::<4>(&base, USUAL));
+    let files = [vec![solution()], vec![solution(); 2]];
+    workers.iter_mut().for_each(|worker| files.iter().for_each(|file| assert_eq!(worker.import(file), [0, 1])));
+    // The first worker is freed in the middle of a file, and the next one gets that file.
+    workers[0].begin();
+    workers[0].next();
+    drop(workers.remove(0));
+    workers[0].begin();
+    assert_eq!(workers[0].step(), Some(solution()));
+    assert_eq!(workers[0].step(), None);
+    // The next one is stopped, the one behind it breaks off with the same file.
+    workers[1].begin();
+    assert_eq!(workers[1].working().mail.file().unwrap().len(), 2);
+    assert_eq!(take(|len| unsafe { evm2_core_end(workers[1].core, 0, len) }), [0, 0]);
+    workers[2].begin();
+    assert_eq!(workers[2].working().mail.file().unwrap().len(), 2);
+    assert_eq!(workers[2].next()[0], 0);
+    assert_eq!(workers[2].next()[0], 5);
+    // Meanwhile no worker waits for the file that is still being replayed.
+    assert_eq!(workers[1].whole_run().len(), DEPTH as usize);
+    assert_eq!((workers[1].files_left(), workers[1].corpus() >= 1), ([1, 2], true));
+    assert_eq!(workers[0].end(), [0, 1]);
+    for worker in &mut workers[..2] {
+        assert_eq!(worker.whole_run().len(), DEPTH as usize);
+        assert_eq!(worker.files_left(), [0, 2]);
+    }
+    // A worker that starts later knows them too.
+    let mut late = Worker::beside(&base, Given { worker: 3, workers: 4, ..USUAL });
+    files.iter().for_each(|file| assert_eq!(late.import(file), [0, 1]));
+    late.begin();
+    assert_eq!(late.files_left(), [0, 2]);
+    assert!(late.corpus() >= 2);
+}
+
+#[test]
+fn a_sequence_that_is_given_during_the_campaign_stays_only_if_it_is_new() {
+    let base = Arc::new(base(&sum()));
+    let mut workers: [_; 2] = campaign(&base, Given { exchange: Some(0), ..USUAL });
+    workers[1].whole_run();
+    let before = workers[1].corpus();
+    let calls = workers[1].whole_run();
+    let kept = workers[1].corpus() - before;
+    assert_eq!(workers[1].import(&calls[..1]), [0, 1]);
+    assert_eq!(workers[1].whole_run().len(), 1);
+    workers[1].begin();
+    assert_eq!((workers[1].corpus(), workers[1].files_left()), (before + kept, [0, 0]));
+    // To the other one it is new.
+    workers[0].begin();
+    assert_eq!(workers[0].corpus(), 1);
 }
 
 #[test]

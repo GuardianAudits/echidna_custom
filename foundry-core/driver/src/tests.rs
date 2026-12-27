@@ -392,7 +392,7 @@ fn the_c_interface_makes_the_same_calls() {
     }
     let stats = session.stats();
     let sizes = [stats.corpus, stats.favored, stats.edges, stats.values, stats.addresses, stats.saved_states];
-    let alone = [0; 3];
+    let alone = [0; 5];
     let wanted = [&[0, stats.runs, stats.calls][..], &sizes.map(|size| size as u64), &alone].concat();
     assert_eq!(answer(|len| unsafe { evm2_core_stats(core, len) }), wanted);
     assert!(stats.corpus > 0);

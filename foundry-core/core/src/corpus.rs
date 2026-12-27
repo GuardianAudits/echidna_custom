@@ -33,6 +33,20 @@ struct Entry {
     /// What the calls compared, one set for each call.
     hints: Vec<CmpHints>,
     is_favored: bool,
+    /// The number of the file of the start corpus that it comes from.
+    file: Option<usize>,
+}
+
+impl Entry {
+    fn new(calls: Vec<BasicTxDetails>, hints: Vec<CmpHints>, file: Option<usize>) -> Self {
+        Self { total_mutations: 0, new_finds_produced: 0, calls, hints, is_favored: false, file }
+    }
+}
+
+/// What an entry remembers of the comparisons of a call.
+pub fn hints(call: &BasicTxDetails, compared: &[CmpOperands], patches: Vec<WordPatch>) -> CmpHints {
+    let pairs = compared.iter().map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 });
+    CmpHints { operands: ComparisonHint::applicable(&call.call_details.calldata, pairs), patches }
 }
 
 /// A run as the corpus gets it: its calls, and what each of them compared.
@@ -55,12 +69,14 @@ pub struct Corpus {
     /// The entry that the current run was made from.
     source: Option<usize>,
     history: History,
+    /// What the sequences given to be replayed reached, without the runs of this worker.
+    replayed: History,
     best: Option<Best>,
 }
 
 impl Corpus {
     pub fn new(config: FuzzCorpusConfig) -> Self {
-        Self { config, entries: Vec::new(), source: None, history: History::default(), best: None }
+        Self { config, entries: Vec::new(), source: None, history: History::default(), replayed: History::default(), best: None }
     }
 
     pub fn len(&self) -> usize {
@@ -118,9 +134,26 @@ impl Corpus {
         self.source = None;
     }
 
-    /// Whether a call went where no call went before, or more often. Lines 1416-1438.
-    pub fn merge_coverage(&mut self, edges: &[Edge]) -> bool {
-        self.config.is_coverage_guided() && self.history.merge(edges)
+    /// The edges where no call went before, or not as often. Lines 1416-1438.
+    pub fn merge_coverage(&mut self, edges: &[Edge]) -> Vec<Edge> {
+        if self.config.is_coverage_guided() { self.history.merge(edges) } else { Vec::new() }
+    }
+
+    /// The edges that no sequence reached that was replayed before, whether or not a run of this worker
+    /// did: these runs are not known to the workers that will be told of the edges.
+    pub fn new_in_replay(&mut self, edges: &[Edge]) -> Vec<Edge> {
+        self.replayed.merge(edges)
+    }
+
+    /// Keeps a sequence that ran elsewhere. Those of the start corpus come first, by their numbers,
+    /// as in lines 588-596.
+    pub fn add(&mut self, calls: Vec<BasicTxDetails>, hints: Vec<CmpHints>, file: Option<usize>) {
+        let comes_later = |entry: &Entry| match (file, entry.file) {
+            (Some(file), Some(other)) => file < other,
+            (file, _) => file.is_some(),
+        };
+        let at = self.entries.iter().position(comes_later).unwrap_or(self.entries.len());
+        self.entries.insert(at, Entry::new(calls, hints, file));
     }
 
     /// Takes a finished run: credits the entry it was made from, and keeps the run if it found
@@ -168,26 +201,17 @@ impl Corpus {
             .iter()
             .zip(&calls)
             .enumerate()
-            .map(|(index, (compared, call))| CmpHints {
-                operands: ComparisonHint::applicable(
-                    &call.call_details.calldata,
-                    compared.iter().map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }),
-                ),
+            .map(|(index, (compared, call))| {
                 // Patches are places in the calldata of the run, so they do not fit the best calls.
-                patches: if stores_best {
+                let patches = if stores_best {
                     Vec::new()
                 } else {
                     run.patches.get(index).cloned().unwrap_or_default()
-                },
+                };
+                hints(call, compared, patches)
             })
             .collect();
-        self.entries.push(Entry {
-            total_mutations: 0,
-            new_finds_produced: 0,
-            calls: calls.clone(),
-            hints,
-            is_favored: false,
-        });
+        self.entries.push(Entry::new(calls.clone(), hints, None));
         Some(calls)
     }
 
@@ -215,8 +239,8 @@ struct History {
 }
 
 impl History {
-    fn merge(&mut self, edges: &[Edge]) -> bool {
-        let mut new_coverage = false;
+    fn merge(&mut self, edges: &[Edge]) -> Vec<Edge> {
+        let mut new = Vec::new();
         for edge in edges {
             let Some(class) = count_class(edge.count) else { continue };
             let number = self.numbers.edge_index(EdgeKey {
@@ -230,10 +254,10 @@ impl History {
             }
             if self.classes[number] < class {
                 self.classes[number] = class;
-                new_coverage = true;
+                new.push(edge.clone());
             }
         }
-        new_coverage
+        new
     }
 }
 
