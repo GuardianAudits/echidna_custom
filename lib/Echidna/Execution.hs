@@ -18,7 +18,7 @@ import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
-import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -299,7 +299,7 @@ callseqFrom origin publishState vm txSeq = do
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
--- Without the run in evm2, it is known that the engines differ.
+-- The run in evm2, if it is given, is compared call by call.
 checkInHevm
   :: (MonadIO m, MonadThrow m, MonadReader Env m, MonadState WorkerState m)
   => Evm2 -> VM Concrete -> [Tx] -> Maybe Run -> m ()
@@ -308,31 +308,36 @@ checkInHevm evm2 vm0 txs fast = do
   hevm <- liftIO $ runInHevm env vm0 txs
   let difference = fast >>= \run -> whereTheyPart txs run hevm
   when (isJust fast) $ liftIO $ noteChecked evm2 difference
-  missed <- if isJust fast && isNothing difference then pure [] else
-    -- the state before the first call, and that after each one
-    concat <$> zipWithM failuresInHevm (List.inits txs) (vm0 : map snd hevm.ends)
+  -- the state before the first call, and that after each one
+  missed <- concat <$> zipWithM failuresInHevm (List.inits txs) (vm0 : map snd hevm.ends)
+  -- a test that got better values is named once, with the call of the best
   let cause | null missed = "a sequence of evm2 ends differently in hevm"
-            | otherwise = "hevm fails, evm2 does not: " <> List.intercalate ", " missed
+            | otherwise = "hevm fails, evm2 does not: " <> List.intercalate ", "
+                [ name <> " after call " <> show n | (name, n) <- Map.toList $ Map.fromList missed ]
   unless (null missed) $ liftIO $ noteCause evm2 cause
   when (isJust difference || not (null missed)) $ liftIO $
     keep env evm2 Dispute { cause, says = [], vm0, txs, hevm, fast }
 
--- | The tests that are still open and fail in this state of hevm. They count as
--- failed from here on, and so do new breaks.
+-- | The tests that are still open and fail in this state of hevm, with the
+-- number of calls before it. They count as failed from here on, and so do new breaks.
 failuresInHevm
   :: (MonadIO m, MonadThrow m, MonadReader Env m, MonadState WorkerState m)
-  => [Tx] -> VM Concrete -> m [String]
+  => [Tx] -> VM Concrete -> m [(String, Int)]
 failuresInHevm txs vm = do
   env <- ask
   let lastCall = if null txs then Nothing else Just (last txs).call
   tests <- forM env.testRefs $ \ref -> liftIO (readIORef ref) >>= \test ->
     if not (isOpen test) || otherFunction lastCall test then pure Nothing else do
       answer <- liftIO $ tryAny $ runReaderT (checkETest test vm) env
-      either (const $ pure Nothing) (\(value, vm') -> recordAnswer txs test vm value vm') answer >>= \case
-        Nothing -> pure Nothing
-        Just test' -> Just (show test.testType) <$ liftIO (writeIORef ref test')
+      -- another worker can have found a failure while hevm ran
+      now <- liftIO $ readIORef ref
+      case answer of
+        Right (value, vm') | isOpen now -> recordAnswer txs now vm value vm' >>= \case
+          Nothing -> pure Nothing
+          Just test' -> Just (show test.testType) <$ liftIO (writeIORef ref test')
+        _ -> pure Nothing
   breaks <- forM (if null txs then Nothing else env.breakCollector) $ \collector -> collectMissed collector txs vm
-  pure $ catMaybes (tests <> [join breaks])
+  pure [ (name, length txs) | name <- catMaybes (tests <> [join breaks]) ]
 
 -- | Apply a sequence of tx results to the sampling map, updating call
 -- counts, revert summaries, and return-value min/max for each tracked

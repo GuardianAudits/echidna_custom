@@ -129,7 +129,13 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           has (concat notes) ["failure of \"echidna_opt_start\"", "0 calls", "evm2: value 9", "hevm: value 5"]
           best <- mapM readIORef env.testRefs
           Map.fromList [ (show t.testType, t.value) | t <- best, isOptimizationTest t ]
-            @?= Map.fromList [(show ("echidna_opt_start" :: String), IntValue 5), (show ("echidna_opt_same" :: String), IntValue 7)]
+            @?= Map.fromList [("\"echidna_opt_start\"", IntValue 5), ("\"echidna_opt_same\"", IntValue 7), ("\"echidna_opt_more\"", IntValue 1)]
+      , unconfirmedOn "BestFromStart" "a value that only gets better in hevm" "optimization" id [[call "real" 1, call "real" 2, call "real" 4]] $ \env folder -> do
+          files <- listDirectory folder
+          notes <- mapM (readFile . (folder </>)) [ f | f <- files, takeExtension f == ".md" ]
+          [ take 1 (lines note) | note <- notes, "hevm fails" `isPrefixOf` note ] @?= [["hevm fails, evm2 does not: \"echidna_opt_more\" after call 3"]]
+          best <- mapM readIORef env.testRefs
+          [ t.value | t <- best, show t.testType == "\"echidna_opt_more\"" ] @?= [IntValue 4]
       , unconfirmed "check of whole sequences" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "keep", call "real" 2], [call "real" 1]] $ \_ folder -> do
           [(txs, note)] <- keptIn folder
           txs @?= [call "real" 1, call0 "keep", call "real" 2]
@@ -137,12 +143,20 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       , unconfirmed "a failure that only hevm sees" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly", call "real" 2], [call "real" 1]] $ \env folder -> do
           [(txs, note)] <- keptIn folder
           txs @?= [call "real" 1, call0 "hevmOnly", call "real" 2]
-          take 1 (lines note) @?= ["hevm fails, evm2 does not: (\"hevmOnly\",[]), \"AssertionFailed(..)\""]
+          take 1 (lines note) @?= ["hevm fails, evm2 does not: \"AssertionFailed(..)\" after call 2, (\"hevmOnly\",[]) after call 2"]
           has note ["3 calls", "differently: call 2, hevmOnly", "events: 0 / 1"]
           failed env >>= (@?= [("(\"hevmOnly\",[])", Just (call0 "hevmOnly")), ("\"AssertionFailed(..)\"", Just (call0 "hevmOnly"))])
       , unconfirmedOn "Stops" "a property that only hevm sees fail" "property" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "keep", call "real" 4]] $ \env folder -> do
           kept <- keptIn folder
           assertBool "no note about it" $ any (("hevm fails, evm2 does not: \"echidna_zero\"" `isInfixOf`) . snd) kept
+          failed env >>= (@?= [("\"echidna_zero\"", Just (call "real" 4))])
+      , unconfirmedOn "Stops" "only hevm's answer to a property is another" "property" (\c -> c { engineCheck = 1 }) [[call "real" 4, call "real" 1]] $ \env folder -> do
+          [(txs, note)] <- keptIn folder
+          txs @?= [call "real" 4, call "real" 1]
+          take 1 (lines note) @?= ["hevm fails, evm2 does not: \"echidna_zero\" after call 1"]
+          has note ["no call ends differently"]
+          failed env >>= (@?= [("\"echidna_zero\"", Just (call "real" 4))])
+      , unconfirmedOn "Stops" "the same after a failure that only evm2 sees" "property" (\c -> c { engineCheck = 1 }) [[call "real" 6, call "real" 4]] $ \env _ ->
           failed env >>= (@?= [("\"echidna_zero\"", Just (call "real" 4))])
       , unconfirmed "a break that only hevm sees" "shard" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly"]] $ \env folder -> do
           kept <- keptIn folder
@@ -162,6 +176,11 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           -- but hevm is asked each time
           times <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
           Map.lookup "evm2: hevm does not confirm the failure of \"echidna_left\"" times @?= Just 5
+      , unconfirmedOn "Stops" "another failure of the same test is written too" "assertion" id [[call0 "twice", call0 "twice", call0 "twice"]] $ \_ folder -> do
+          kept <- keptIn folder
+          let notes = [ (length txs, note) | (txs, note) <- kept, "failure of (\"twice\"" `isInfixOf` note ]
+          List.sort (map fst notes) @?= [1, 2]
+          has (concatMap snd notes) ["reason: the first", "reason: the second"]
       , unconfirmedOn "Stops" "a break with another reason in hevm" "shard" id [[call0 "both"]] $ \env folder -> do
           kept <- keptIn folder
           let note = concat [ text | (_, text) <- kept, "break in both()" `isInfixOf` text ]

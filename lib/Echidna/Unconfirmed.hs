@@ -105,11 +105,12 @@ whereTheyPart txs evm2 hevm = listToMaybe $
 
 -- | 'keep' for something that hevm did not confirm. A failure that stays is
 -- found again after every later call of the sequence: only the first time is
--- written, the others are counted.
+-- written, the others are counted. If the engines say something else about it
+-- later, that is another disagreement.
 keepFirst :: Env -> Evm2 -> Dispute -> IO ()
 keepFirst env evm2 d = do
   noteCause evm2 d.cause
-  new <- atomicModifyIORef' evm2.disputed $ \causes -> (Set.insert d.cause causes, d.cause `Set.notMember` causes)
+  new <- atomicModifyIORef' evm2.disputed $ \seen -> (Set.insert (d.cause, d.says) seen, (d.cause, d.says) `Set.notMember` seen)
   when new $ keep env evm2 d
 
 -- | Write a sequence in the corpus format, and a note with the same name. The
@@ -153,7 +154,7 @@ keep env evm2 d = case env.cfg.campaignConf.corpusDir of
           Just (n, tx, differences) ->
             ("first call that ends differently: call " <> show n <> ", " <> callName tx <> " (evm2 / hevm)")
               : map ("  " <>) (take 20 differences)
-          Nothing -> ["no call ends differently: only the check after the last one does, or evm2 when it ran the sequence the first time"]
+          Nothing -> ["no call ends differently: only the check of the test does, or evm2 when it ran the sequence the first time"]
     pure $ encodeUtf8 $ T.pack $ unlines $
       [d.cause, "", show (length d.txs) <> " calls"] <> d.says <> firstCall <> ["", settings, "Echidna " <> showVersion version, end]
   runAgain = do

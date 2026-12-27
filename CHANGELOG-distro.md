@@ -13,7 +13,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Fixed
 
-* A failure that only hevm sees is reported with evm2 too, when the engines are seen to differ in that sequence. Before, it was only a line about the difference
+* A failure that only hevm sees is reported with evm2 too, when the sequence is one of those that run in hevm as well. Before, it was at most a line about the difference
 * An error of hevm while it confirms a failure no longer ends the worker: the failure counts as not confirmed, the sequence is kept, and the worker goes on
 * No part of an RPC address is shown in warnings and errors. Before, the warning about a retry had the host, and the user and key in front of it
 * A property or optimization test that fails in evm2 before any call is confirmed in hevm too. Before, it was reported although hevm did not see it, or with the value of evm2

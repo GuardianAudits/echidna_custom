@@ -34,6 +34,8 @@ contract Stops is Failures {
     }
     // a failure in both, for another reason
     function both() external { emit AssertionFailed(stale() == 0 ? "reason in evm2" : "reason in hevm"); }
+    // two failures that only evm2 sees
+    function twice() external { n++; if (stale() == 0) emit AssertionFailed(n == 1 ? "the first" : "the second"); }
     // false in hevm only
     function echidna_zero() external view returns (bool) { return n != 4 || stale() == 0; }
 }
@@ -44,8 +46,9 @@ contract FromStart is Failures {
     function echidna_never() external pure returns (bool) { return false; }
 }
 
-// Before any call: 9 in evm2 and 5 in hevm, and 7 in both.
+// Before any call: 9 in evm2 and 5 in hevm, 7 in both, and one that only gets better in hevm.
 contract BestFromStart is Failures {
     function echidna_opt_start() external view returns (int256) { return stale() == 0 ? int256(9) : int256(5); }
     function echidna_opt_same() external pure returns (int256) { return 7; }
+    function echidna_opt_more() external view returns (int256) { return stale() == 0 ? int256(0) : int256(n); }
 }
