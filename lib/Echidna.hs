@@ -117,11 +117,13 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
         NonPayable -> Just (name, map snd inputs))
       . Map.elems . (\ (SolcContract {abiMap}) -> abiMap)) deployedSolcContracts
     -- fuzzing/fuzzer.go:233-238 and :480-515, fuzzing/fuzzer_worker.go:170-180
-    medusaStart = Set.delete (AbiAddress $ forceAddr cheatCode) $
-      (if isEmptySlitherInfo (Just slitherInfo) then medusaLiterals (literalsIn buildOutput.sources)
-                                                else medusaConstants slitherInfo)
-      <> Set.map AbiAddress (Set.insert solConf.deployer solConf.sender)
-      <> deployedAddresses
+    ofSource | isEmptySlitherInfo (Just slitherInfo) = medusaLiterals (literalsIn buildOutput.sources)
+             | otherwise = medusaConstants slitherInfo
+    medusaStart = MedusaStart
+      { integers = ofSource.integers
+      , others = Set.delete (AbiAddress $ forceAddr cheatCode) $
+          ofSource.others <> Set.map AbiAddress (Set.insert solConf.deployer solConf.sender) <> deployedAddresses
+      }
     dict = (mkGenDict env.cfg.campaignConf.dictFreq
                      -- make sure we don't use cheat codes to form fuzzing call sequences
                      (Set.delete (AbiAddress $ forceAddr cheatCode) constants)

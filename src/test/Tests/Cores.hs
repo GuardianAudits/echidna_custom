@@ -36,7 +36,7 @@ import EVM.Types qualified as EVM (Env(..))
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
 import Echidna (prepareContract)
-import Echidna.ABI (GenDict(..), dictFor, emptyDict, genAbiValueM, medusaInt, medusaLiterals)
+import Echidna.ABI (GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt, medusaLiterals)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
@@ -208,7 +208,7 @@ coreTests = testGroup "Kinds of workers"
   , testCase "integers by the rule of Medusa" $ do
       let big = [1000003, 2 ^ (200 :: Int) + 5]
           numbers = big <> [-7]
-          dict steps = emptyDict { valueRule = MedusaValues, arithmetic = steps, dictValues = Set.fromList (fromInteger <$> numbers) }
+          dict steps = emptyDict { valueRule = MedusaValues, arithmetic = steps, integers = Set.fromList numbers }
           draws steps from signed bits = evalRand (replicateM 100000 $ medusaInt (dict steps) from signed bits) (mkStdGen 3)
           wrapped :: Bool -> Int -> Integer -> Integer
           wrapped signed bits x
@@ -229,48 +229,64 @@ coreTests = testGroup "Kinds of workers"
         assertBool "one integer comes too often" $
           and [ abs (share (== x) plain - 0.5 / genericLength (Set.toList known)) < 0.01 | bits > 8, x <- Set.toList known ]
       -- with arithmetic: a quarter as they are, a quarter after one step
-      let inputs = [1000003, 2 ^ (200 :: Int) + 5, 2 ^ (256 :: Int) - 7, 2 ^ (256 :: Int) - 1]
-          step x = Set.fromList $ wrapped False 256 <$> concat [[x + y, x - y, x * y, x `div` y, x `mod` y] | y <- inputs]
-          one = Set.unions $ step <$> inputs
+      let inputs = numbers <> ends False 256
+          sums x = Set.fromList $ wrapped False 256 <$> concat [[x + y, x - y, x * y] | y <- inputs]
+          one = Set.unions $ sums . wrapped False 256 <$> inputs
           stepped = draws True Nothing False 256
-      near 0.5 $ share (\x -> x `Set.member` one || x `elem` inputs) stepped
-      assertBool "no step was taken" $ share (\x -> x `Set.member` one && x `notElem` inputs) stepped > 0.15
+      -- a quarter of all, less those that leave the number and some divisions
+      let ofOneStep = share (\x -> x `Set.member` one && x `notElem` (wrapped False 256 <$> inputs)) stepped
+      assertBool (show ofOneStep) $ ofOneStep > 0.12 && ofOneStep < 0.25
       -- from a value of its own
       near 0.5 $ share (== 77) $ draws False (Just 77) False 256
-      near 0.5 $ share (\x -> x == 77 || x `Set.member` step 77) $ draws True (Just 77) False 256
-      -- as in Go, what a division leaves is never negative
-      let few = emptyDict { arithmetic = True, dictValues = Set.fromList [-2] }
-          results = Set.fromList $ evalRand (replicateM 20000 $ medusaInt few (Just (-7)) True 256) (mkStdGen 4)
-      forM_ [1, 4, -9, -5, 14] $ \x -> assertBool ("missing: " <> show x) $ x `Set.member` results
-      -- nothing is divided by zero
-      let zero = emptyDict { arithmetic = True, dictValues = Set.fromList [0] }
-      assertBool "" $ all (>= 0) $ evalRand (replicateM 20000 $ medusaInt zero Nothing False 64) (mkStdGen 4)
+  , testCase "one step of arithmetic gives the numbers that it gives in Go" $ do
+      -- Worked out by hand with the operations of generator_mutational.go:116-145
+      -- on Go's big.Int, whose Div and Mod leave a remainder that is never
+      -- negative (Div(-7, -2) is 4), and with ConstrainIntegerToBounds.
+      -- A random integer of so many bits does not come twice.
+      let gives number start signed bits =
+            let dict = emptyDict { valueRule = MedusaValues, arithmetic = True, integers = Set.singleton number }
+                drawn = evalRand (replicateM 20000 $ medusaInt dict (Just start) signed bits) (mkStdGen 4)
+            in Map.keysSet $ Map.filter (> (1 :: Int)) $ Map.fromListWith (+) $ (, 1) <$> drawn
+          half = 2 ^ (255 :: Int)
+          word = 2 ^ (256 :: Int)
+      -- as it is; +, -, *, / and % with -7; the same with the highest number
+      gives (-7) 100 False 256 @?= Set.fromList
+        [100, 93, 107, word - 700, word - 14, 2, 99, 101, word - 100, 0]
+      -- the same with -2, the highest and the lowest number of the type
+      gives (-2) (-7) True 256 @?= Set.fromList
+        [-7, -9, -5, 14, 4, 1, half - 8, half - 6, 7 - half, -1, half - 7, -half]
+      -- nothing can be divided by zero: / gives 1, % leaves the number
+      gives 0 100 False 64 @?= Set.fromList [100, 0, 1, 99, 101, 2 ^ (64 :: Int) - 100]
+      -- a learned number keeps its sign
+      let learned = learnValues (Map.singleton (AbiIntType 64) $ Set.singleton $ AbiInt 64 (-5)) (dictFor (rulesOf Medusish) emptyDict)
+      learned.integers @?= Set.fromList [0, 1, 2, -1, -5]
   , testCase "what the dictionary has at the start" $ do
       -- the constants of the source: a number, itself and negated, and no neighbours
       let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"
             [AbiUInt 32 86400, AbiInt 16 (-5), AbiUInt 256 (2 ^ (255 :: Int) + 9), AbiAddress 0xabc, AbiBool True] }
-      medusaConstants source @?= Set.fromList
-        (AbiAddress 0xabc : AbiBool True : [ AbiUInt 256 x | n <- [86400, 5, 2 ^ (255 :: Int) + 9], x <- [n, negate n] ])
+      medusaConstants source @?= MedusaStart
+        (Set.fromList [86400, -86400, 5, -5, 2 ^ (255 :: Int) + 9, -(2 ^ (255 :: Int)) - 9]) (Set.fromList [AbiAddress 0xabc, AbiBool True])
       -- literals: the address of a number too
-      medusaLiterals (Literals (Set.fromList [2 ^ (160 :: Int) + 3]) (Set.fromList ["s"])) @?= Set.fromList
-        [AbiAddress 3, AbiString "s", AbiUInt 256 (2 ^ (160 :: Int) + 3), AbiUInt 256 (negate $ 2 ^ (160 :: Int) + 3)]
+      medusaLiterals (Literals (Set.fromList [2 ^ (160 :: Int) + 3]) (Set.fromList ["s"])) @?= MedusaStart
+        (Set.fromList [2 ^ (160 :: Int) + 3, -(2 ^ (160 :: Int)) - 3]) (Set.fromList [AbiAddress 3, AbiString "s"])
       -- a contract, without Slither: the literals, no times, no limits of the types
       campaign@(env, vm, dict) <- prepareFile "cores/Planted.sol" 7 "Planted" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 200 }
       let medusish = dictFor (rulesOf Medusish) dict
           solConf = env.cfg.solConf
           planted = [0x3b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe, 163960667679950000000000000000000000000077]
-          integers = Set.fromList $ [0, 1, 2, maxBound] <> planted <> map negate planted
+          atStart = Set.fromList $ [0, 1, 2, -1] <> planted <> map negate planted
           addresses = Set.fromList $ filter (/= forceAddr cheatCode) $
-            solConf.deployer : Set.toList solConf.sender <> (forceAddr <$> Map.keys vm.env.contracts) <> map (fromInteger . toInteger) planted
-      medusish.dictValues @?= integers
+            solConf.deployer : Set.toList solConf.sender <> (forceAddr <$> Map.keys vm.env.contracts) <> map fromInteger planted
+      medusish.integers @?= atStart
       Map.lookup AbiAddressType medusish.constants @?= Just (Set.map AbiAddress addresses)
       -- a value that was put there otherwise stays
       let more = dict { dictValues = Set.insert 12345678 dict.dictValues }
-      (dictFor (rulesOf Medusish) more).dictValues @?= Set.insert 12345678 integers
+      (dictFor (rulesOf Medusish) more).integers @?= Set.insert 12345678 atStart
       -- in one run each worker has its own, and an echidna worker what it always had
       let sameAs expected got = do
             got.sourceConstants @?= expected.sourceConstants
             assertBool "numbers are missing" $ expected.dictValues `Set.isSubsetOf` got.dictValues
+            assertBool "integers are missing" $ expected.integers `Set.isSubsetOf` got.integers
       assertBool "nothing to compare" $ Set.size dict.dictValues > 50
       stateAfter 0 campaign >>= sameAs dict . (.genDict)
       stateAfter 1 campaign >>= sameAs medusish . (.genDict)
@@ -280,7 +296,7 @@ coreTests = testGroup "Kinds of workers"
           many action = evalRand (replicateM 100000 action) (mkStdGen 5)
           share p xs = genericLength (filter p xs) / 100000 :: Double
           between low high got = assertBool (show got) $ low < got && got < high
-      dict.dictValues @?= Set.fromList [0, 1, 2, maxBound]
+      dict.integers @?= Set.fromList [0, 1, 2, -1]
       between 0.94 0.96 $ share (== own) $ many (genAbiValueM dict AbiAddressType)
       between 0.49 0.51 $ share (== AbiBool True) $ many (genAbiValueM dict AbiBoolType)
       let tx = (call "f" 0) { delay = (3, 4) }

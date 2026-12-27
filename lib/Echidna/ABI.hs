@@ -17,7 +17,7 @@ import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (fromMaybe, catMaybes)
+import Data.Maybe (fromMaybe, catMaybes, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -136,10 +136,21 @@ data GenDict = GenDict
     -- ^ How values are made: with 'MedusaValues' see 'medusaValue'
   , arithmetic :: !Bool
     -- ^ Whether 'MedusaValues' may change an integer by a step of arithmetic
-  , medusaStart :: Set AbiValue
+  , integers   :: !(Set Integer)
+    -- ^ With 'MedusaValues' the integers to use, in place of 'dictValues'. They
+    -- keep their sign: a division by -7 is not one by the word of -7
+  , medusaStart :: MedusaStart
     -- ^ What is in the dictionary at the start with 'MedusaValues', in place of
     -- 'sourceConstants'. Only read when a worker needs it: it can take all sources
   }
+
+data MedusaStart = MedusaStart
+  { integers :: Set Integer
+  , others   :: Set AbiValue
+  } deriving (Eq, Show)
+
+instance Semigroup MedusaStart where
+  a <> b = MedusaStart (a.integers <> b.integers) (a.others <> b.others)
 
 hashMapBy
   :: (Ord k, Eq k, Ord a)
@@ -176,7 +187,8 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , callbackSigs = callbacks
   , valueRule = EchidnaValues
   , arithmetic = False
-  , medusaStart = Set.empty
+  , integers = Set.empty
+  , medusaStart = MedusaStart Set.empty Set.empty
   }
   where known = hashMapBy abiValueType abiValues
 
@@ -207,13 +219,18 @@ learnValues found dict
       { constants = Map.unionWith Set.union dict.constants useful
       , recent = recent
       , dictValues = Set.union (numbers found) dict.dictValues
+      , integers = withIntegers found dict.integers
       }
   | otherwise = dict
       { constants = constants
       , recent = rest
       , dictValues = numbers constants
+      , integers = withIntegers constants (startIntegers dict)
       }
   where
+    withIntegers values known = case dict.valueRule of
+      EchidnaValues -> dict.integers
+      MedusaValues -> known <> signedNumbers values
     useful = Map.filterWithKey (\t _ -> isUseful dict t) found
     recent = Map.unionWith Set.union dict.recent useful
     (full, rest) = Map.partition ((> maxRecent) . Set.size) recent
@@ -224,6 +241,15 @@ learnValues found dict
 -- | All integers of a dictionary.
 numbers :: Map AbiType (Set AbiValue) -> Set W256
 numbers = mkDictValues . Set.unions . Map.elems . Map.filterWithKey (\t _ -> isNumber t)
+
+-- | The same as numbers that can be negative.
+signedNumbers :: Map AbiType (Set AbiValue) -> Set Integer
+signedNumbers values = Set.fromList $ mapMaybe signed $ concatMap Set.toList values
+  where
+  signed = \case
+    AbiUInt _ n -> Just $ toInteger n
+    AbiInt _ n  -> Just $ toInteger n
+    _           -> Nothing
 
 -- | Whether values of a type are worth learning. Numbers always are: of any
 -- size they serve as delays and as the ether of a call.
@@ -544,22 +570,27 @@ dictFor rules dict = case rules.values of
     , arithmetic = rules.arithmetic
     , constants = Map.unionWith Set.union start $ Map.differenceWith without dict.constants dict.sourceConstants
     , sourceConstants = start
-    , dictValues = numbers start <> (dict.dictValues `Set.difference` numbers dict.sourceConstants)
+    , integers = startIntegers dict
+        <> Set.map toInteger (dict.dictValues `Set.difference` numbers dict.sourceConstants)
     }
   where
   without values others = Just $ values `Set.difference` others
-  -- numbers that a step of arithmetic needs, generator_mutational.go:97-100
-  start = hashMapBy abiValueType $ dict.medusaStart <> Set.fromList (AbiUInt 256 <$> [0, 1, 2, -1])
+  start = hashMapBy abiValueType dict.medusaStart.others
+
+-- | The integers that a worker with 'MedusaValues' never forgets: those of the
+-- source, and some that a step of arithmetic needs, generator_mutational.go:97-100.
+startIntegers :: GenDict -> Set Integer
+startIntegers dict = dict.medusaStart.integers <> Set.fromList [0, 1, -1, 2]
 
 -- | The literals of the source as Medusa takes them when it has no result of
 -- Slither, value_set_from_ast.go:12-55: a number itself, its negation, and the
 -- address with its last 160 bits. Two mistakes are not repeated: Medusa's year
 -- has 7 * 365 days, and it loses numbers with an underscore.
-medusaLiterals :: Literals -> Set AbiValue
-medusaLiterals literals =
-  foldMap values literals.numbers <> Set.map AbiString literals.strings
-  where
-  values n = Set.fromList [AbiUInt 256 (fromInteger n), AbiUInt 256 (fromInteger (-n)), AbiAddress (fromInteger n)]
+medusaLiterals :: Literals -> MedusaStart
+medusaLiterals literals = MedusaStart
+  { integers = literals.numbers <> Set.map negate literals.numbers
+  , others = Set.map (AbiAddress . fromInteger) literals.numbers <> Set.map AbiString literals.strings
+  }
 
 -- | A value of a type for which Medusa has a rule of its own. Bytes, strings,
 -- and how long an array is stay as Echidna makes them.
@@ -598,21 +629,16 @@ medusaInt dict start signed bits = do
 
   -- an integer of the dictionary, or an end of the range
   known = do
-    i <- getRandomR (0, Set.size dict.dictValues + length ends - 1)
-    pure $ if i < length ends then ends !! i else number (Set.elemAt (i - length ends) dict.dictValues)
+    i <- getRandomR (0, Set.size dict.integers + length ends - 1)
+    pure $ if i < length ends then ends !! i else Set.elemAt (i - length ends) dict.integers
   ends = if signed then [lowest, highest] else [highest]
-  -- the dictionary has negative numbers as words
-  number word
-    | signed && word >= 2 ^ (255 :: Int) = toInteger word - 2 ^ (256 :: Int)
-    | otherwise = toInteger word
 
-  -- generator_mutational.go:116-145
-  operations = [(+), (-), (*), orSame quotient, orSame remainder]
-  -- nothing can be divided by zero
-  orSame operation x y = if y == 0 then x else operation x y
-  -- as in Go the remainder is never negative
-  remainder x y = x `mod` abs y
-  quotient x y = (x - remainder x y) `div` y
+  -- generator_mutational.go:116-145. Where nothing can be divided by zero, the
+  -- one gives 1 and the other leaves the value
+  operations = [(+), (-), (*), quotient, remainder]
+  quotient x y = if y == 0 then 1 else (x - remainder x y) `div` y
+  -- as in Go never negative
+  remainder x y = if y == 0 then x else x `mod` abs y
 
 randomAddress :: MonadRandom m => m AbiValue
 randomAddress = AbiAddress . fromInteger <$> getRandomR (0, 2 ^ (160 :: Int) - 1)
