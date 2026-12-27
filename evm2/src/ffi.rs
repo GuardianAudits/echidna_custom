@@ -48,10 +48,10 @@ impl Reader<'_> {
 }
 
 #[derive(Default)]
-struct Writer(Vec<u64>);
+pub(crate) struct Writer(pub(crate) Vec<u64>);
 
 impl Writer {
-    fn u64(&mut self, value: u64) {
+    pub(crate) fn u64(&mut self, value: u64) {
         self.0.push(value)
     }
     fn word(&mut self, value: &U256) {
@@ -60,7 +60,7 @@ impl Writer {
     fn address(&mut self, value: &Address) {
         self.word(&value.into_word().into())
     }
-    fn bytes(&mut self, value: &[u8]) {
+    pub(crate) fn bytes(&mut self, value: &[u8]) {
         self.u64(value.len() as u64);
         self.0.extend(value.chunks(8).map(|chunk| {
             let mut word = [0; 8];
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn evm2_machine_call(
 }
 
 /// Hands a list to the caller, who gives it back to `evm2_free`.
-unsafe fn give(out: Vec<u64>, out_len: *mut usize) -> *mut u64 {
+pub(crate) unsafe fn give(out: Vec<u64>, out_len: *mut usize) -> *mut u64 {
     let out = out.into_boxed_slice();
     unsafe { *out_len = out.len() };
     Box::into_raw(out).cast()

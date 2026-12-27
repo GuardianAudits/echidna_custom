@@ -1,5 +1,6 @@
 //! Runs Echidna's calls in evm2. State in, one call, state changes out.
 pub mod cheats;
+mod cores;
 pub mod coverage;
 mod ffi;
 #[cfg(feature = "referee")]
