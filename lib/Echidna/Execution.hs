@@ -40,6 +40,7 @@ import Echidna.Cluster.Hooks (finishSequence)
 import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked)
 import Echidna.Exec
+import Echidna.Foundry (SavedState(..))
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
@@ -140,7 +141,21 @@ callseqDeciding
   -> VM Concrete
   -> [m (Maybe Tx)]
   -> m (VM Concrete, Bool)
-callseqDeciding origin publishState vm choices = do
+callseqDeciding origin publishState vm = callseqBetween origin publishState vm Nothing (\_ _ -> pure ())
+
+-- | 'callseqDeciding' for a sequence that can begin at a state which an earlier
+-- one left. Wherever the sequence is kept, checked or reported, it is the whole
+-- one from the state after setUp; the counters take only the calls made here.
+callseqBetween
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => SequenceOrigin
+  -> m ()
+  -> VM Concrete -- ^ after setUp
+  -> Maybe SavedState -- ^ where to begin, if not there
+  -> (Tx -> (VMResult Concrete, VM Concrete) -> IO ()) -- ^ what to do after each call
+  -> [m (Maybe Tx)]
+  -> m (VM Concrete, Bool)
+callseqBetween origin publishState vm saved afterCall choices = do
   env <- ask
   -- First, we figure out whether we need to execute with or without coverage
   -- optimization and gas info, and pick our execution function appropriately
@@ -165,11 +180,13 @@ callseqDeciding origin publishState vm choices = do
   -- Run each call sequentially. This gives us the result of each call
   -- and the new state
   let vm0 = resetTxTransientState vm
+      start = maybe vm0 (resetTxTransientState . (.state)) saved
+      before = foldMap (reverse . (.calls)) saved
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
-  foundRef <- liftIO $ newIORef (0 :: Int, [])
+  foundRef <- liftIO $ newIORef (length before, [])
   -- the calls so far, the last one first
-  ranRef <- liftIO $ newIORef []
+  ranRef <- liftIO $ newIORef $ reverse before
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
   let
@@ -180,8 +197,8 @@ callseqDeciding origin publishState vm choices = do
       new <- gets (.newCoverage)
       modify' $ \ws -> ws { newCoverage = earlier || new }
       (ix, _) <- liftIO $ readIORef foundRef
-      let !before = if new && keepsStates then Just $! compactVM vmi else Nothing
-      liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, before) : found else found)
+      let !stateBefore = if new && keepsStates then Just $! compactVM vmi else Nothing
+      liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, stateBefore) : found else found)
       callLogs <- liftIO $ readIORef logsRef
       ran <- liftIO $ readIORef ranRef
       forM_ env.breakCollector $ \collector -> do
@@ -200,7 +217,8 @@ callseqDeciding origin publishState vm choices = do
   let
     run vmi tx = do
       liftIO $ modifyIORef' ranRef (tx :)
-      maybe execFunc (const watched) env.breakCollector vmi tx
+      r <- maybe execFunc (const watched) env.breakCollector vmi tx
+      r <$ liftIO (afterCall tx r)
     -- keeps how each call ended, for the comparison
     kept vmi tx = do
       r <- run vmi tx
@@ -208,16 +226,17 @@ callseqDeciding origin publishState vm choices = do
       pure r
   disputed <- liftIO $ newIORef mempty
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
-  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (if isJust checked then kept else run) choices
-  let ran = fst <$> results
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (start, before) (if isJust checked then kept else run) choices
+  let made = fst <$> results
+      ran = before <> made
   disputes <- liftIO $ readIORef disputed
   forM_ env.evm2 $ \evm2 -> if
     | isJust checked -> do
         ends <- liftIO $ reverse <$> readIORef endsRef
-        checkInHevm evm2 vm0 ran $ Just $ Run ends Nothing
-    | not (null disputes) -> checkInHevm evm2 vm0 ran Nothing
+        checkInHevm evm2 vm0 before made $ Just $ Run ends Nothing
+    | not (null disputes) -> checkInHevm evm2 vm0 before made Nothing
     | otherwise -> pure ()
-  forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length ran)
+  forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length made)
 
   -- Update sample stats for any tracked functions. Off the hot path when
   -- no functions are sampled (the common case).
@@ -246,7 +265,7 @@ callseqDeciding origin publishState vm choices = do
     Nothing -> pure newCoverage
     Just cluster -> liftIO $ do
       (_, found) <- readIORef foundRef
-      finishSequence cluster origin [ (ix, before) | (ix, Just before) <- found ] ran
+      finishSequence cluster origin [ (ix, stateBefore) | (ix, Just stateBefore) <- found ] before made
   when intoCorpus $ do
     keepSequence ran
     newSize <- liftIO $ totalCorpusSize env
@@ -343,24 +362,32 @@ keepSequence txs = do
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
--- The run in evm2, if it is given, is compared call by call.
+-- The run in evm2, if it is given, is compared call by call. If it began at a
+-- saved state, hevm runs the calls that lead there too.
 checkInHevm
   :: (MonadIO m, MonadThrow m, MonadReader Env m, MonadState WorkerState m)
-  => Evm2 -> VM Concrete -> [Tx] -> Maybe Run -> m ()
-checkInHevm evm2 vm0 txs fast = do
+  => Evm2 -> VM Concrete
+  -> [Tx] -- ^ the calls that led to the saved state
+  -> [Tx] -- ^ those of the run
+  -> Maybe Run -> m ()
+checkInHevm evm2 vm0 before made fast = do
   env <- ask
   hevm <- liftIO $ runInHevm env vm0 txs
-  let difference = fast >>= \run -> whereTheyPart txs run hevm
+  let afterSaved = hevm { ends = drop (length before) hevm.ends }
+      difference = fast >>= \run -> whereTheyPart made run afterSaved
   when (isJust fast) $ liftIO $ noteChecked evm2 difference
   -- the state before the first call, and that after each one
   missed <- concat <$> zipWithM failuresInHevm (List.inits txs) (vm0 : map snd hevm.ends)
   -- a test that got better values is named once, with the call of the best
-  let cause | null missed = "a sequence of evm2 ends differently in hevm"
+  let cause | null missed = "a sequence of evm2 ends differently in hevm" <> if null before then "" else ", it began at a saved state"
             | otherwise = "hevm fails, evm2 does not: " <> List.intercalate ", "
                 [ name <> " after call " <> show n | (name, n) <- Map.toList $ Map.fromList missed ]
   unless (null missed) $ liftIO $ noteCause evm2 cause
   when (isJust difference || not (null missed)) $ liftIO $
-    keep env evm2 Dispute { cause, says = [], vm0, txs, hevm, fast }
+    -- without its run evm2 runs the whole sequence again for the note
+    keep env evm2 Dispute { cause, says = [], vm0, txs, hevm, fast = if null before then fast else Nothing }
+  where
+  txs = before <> made
 
 -- | The tests that are still open and fail in this state of hevm, with the
 -- number of calls before it. They count as failed from here on, and so do new breaks.
@@ -447,11 +474,12 @@ execTxOptCObserving observe vm tx = do
 evalSeq
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -- ^ Publish the current worker state
-  -> VM Concrete -- ^ Initial VM
+  -> VM Concrete -- ^ after setUp
+  -> (VM Concrete, [Tx]) -- ^ Where the sequence begins, and the calls that led there
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
   -> [m (Maybe Tx)]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
+evalSeq publishState vm0 (start, before) execFunc = go start (reverse before) Map.empty where
   go vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.

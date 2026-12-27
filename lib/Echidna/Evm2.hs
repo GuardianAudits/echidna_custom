@@ -41,7 +41,8 @@ import Data.Foldable (foldl')
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Either (isRight)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Primitive.PrimArray (readPrimArray, writePrimArray)
 import Data.Primitive.PrimVar (newPrimVar, fetchAddInt)
 import Data.Text qualified as T
@@ -177,9 +178,10 @@ workerFor shared ref counts kind = readIORef ref >>= \case
     codes <- newIORef IntMap.empty
     alone <- newIORef False
     asked <- newIORef Nothing
+    advice <- newIORef noAdvice
     forM_ counts $ const $ c_machineCount machine
     let judge = ByCoverage . (shared.coverageOf Map.!) <$> kind
-        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked }
+        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice }
     writeIORef ref (Just worker)
     pure worker
 
@@ -278,7 +280,10 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
             asked <- readIORef worker.asked
             out <- maybe c_machineCall c_coreCall asked worker.machine p n len
             size <- peek len
-            answer <- evalStateT (getAnswer env evm2 shared worker entryOf vm ready) out
+            answer <- flip evalStateT out $ do
+              answer <- getAnswer env evm2 shared worker entryOf vm ready
+              when (isRight answer && isJust asked) $ getAdvice worker
+              pure answer
             c_free out size
             case answer of
               Left (Missing learn) -> learn >> run
@@ -395,6 +400,7 @@ tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIO
     withWords how $ \p n -> alloca $ \len -> do
       out <- c_coreTellPlain core p n len
       size <- peek len
+      flip evalStateT out $ word64 >>= \went -> when (went == 0) $ getAdvice worker
       c_free out size
   where
     how = case result of
@@ -402,6 +408,14 @@ tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIO
       VMFailure (Revert output) -> (1 :) . bytes (forceBuf output)
       VMFailure AssumeCheatFailed -> (2 :) . bytes ""
       _ -> (1 :) . bytes ""
+
+-- | What a core says after it was told of a call.
+getAdvice :: Worker -> Reader ()
+getAdvice worker = do
+  _newToFoundry <- word64
+  keepAs <- listToMaybe <$> times int
+  forget <- times int
+  lift $ writeIORef worker.advice Advice { keepAs, forget }
 
 -- | What the call reached for the first time. Same marks as 'addCoverage':
 -- a call depth per instruction, jumps, and the result at the last instruction.

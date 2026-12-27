@@ -11,7 +11,9 @@ module Echidna.Foundry
   , withCore
   , beginRun
   , nextCall
-  , Next(..)
+  , Start(..)
+  , SavedState(..)
+  , afterCall
   , endRun
   , importSequence
   , shareOf
@@ -25,7 +27,7 @@ module Echidna.Foundry
   ) where
 
 import Control.Exception (bracket, throwIO)
-import Control.Monad (forM, void)
+import Control.Monad (forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (evalStateT)
 import Data.Binary.Get (runGetOrFail)
@@ -34,11 +36,13 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (fold, toList)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -60,13 +64,14 @@ import Echidna.Evm2 (startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Exec (execTx)
+import Echidna.Minimize.Replay (compactVM)
 import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), coreOf)
-import Echidna.Types.Evm2 (Core, Shared(..), Worker(..))
+import Echidna.Types.Evm2 (Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
@@ -87,7 +92,21 @@ data FoundryCore = FoundryCore
   , gasOfCall :: Word64
   , works     :: IORef Bool
     -- ^ Until it fails
+  , saved     :: IORef (IntMap SavedState)
+    -- ^ The states that the core may begin a run at, by its numbers
+  , sofar     :: IORef ([Tx], (W256, W256))
+    -- ^ The calls that led to where the run is now, as in 'SavedState', and
+    -- how long it waited since the last of them
   , report    :: String -> IO ()
+  }
+
+-- | A state that a run left, for later runs to begin at. It shares with the
+-- state after setUp, and with the others, whatever did not change.
+data SavedState = SavedState
+  { state :: VM Concrete
+  , calls :: [Tx]
+    -- ^ The calls that lead there from the state after setUp, the last one first,
+    -- without those that reverted. States of the same run share them.
   }
 
 -- | The functions that may be called, by the address and the selector.
@@ -112,9 +131,11 @@ newCore env number vm seed = do
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
   works <- newIORef True
+  saved <- newIORef mempty
+  sofar <- newIORef ([], (0, 0))
   whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst . fst) targets
   pure FoundryCore
-    { core, worker, works
+    { core, worker, works, saved, sofar
     , functions = functionsOf [contract | (contract, _) <- targets]
     , place = placeOf env number
     , senders = env.world.senders
@@ -135,15 +156,17 @@ freeCore foundry = do
 -- one of three or more a work of their own, so they are counted among themselves.
 settings :: Env -> Int -> Int -> Words
 settings env number seed =
-  word place . word count . num (fromIntegral seed) . word env.cfg.campaignConf.seqLen
+  word place . word count . num (fromIntegral seed) . word conf.seqLen
   . limit 32 txConf.maxTimeDelay . limit 32 txConf.maxBlockDelay
   . (1 :) . num txConf.maxValue
   . limit 64 txConf.maxGasprice
   . nothing . nothing . nothing -- how much the dictionary holds: Foundry's limits
-  . no . no . no                -- saved states, calls between contracts, rejected calls
+  . flag conf.foundrySavedStates . no . no -- calls between contracts, rejected calls
   . word 0                      -- values to make as large as possible
   where
     txConf = env.cfg.txConf
+    conf = env.cfg.campaignConf
+    flag on = word $ if on then 1 else 0
     (place, count) = placeOf env number
     nothing = word 0
     no = word 0
@@ -219,38 +242,60 @@ functionsOf :: [ContractA] -> Functions
 functionsOf contracts = Map.fromList
   [ ((addr, hashSig $ encodeSig signature), signature) | (addr, signatures) <- contracts, signature <- toList signatures ]
 
--- * Runs. One is a sequence that starts from the state after setUp.
+-- * Runs. One is a sequence that starts from the state after setUp, or from one
+-- that an earlier run left.
+
+-- | How a run begins.
+data Start = Start
+  { from :: Maybe SavedState
+    -- ^ Without one it is the state after setUp
+  , file :: Maybe Int
+    -- ^ The file of the start corpus that this run replays: how many files the
+    -- core was given before it
+  }
 
 -- | 'Nothing' when the core failed, now or earlier: then the worker has to find its
--- calls without it. A run that replays a file of the start corpus says which one:
--- how many files the core was given before it.
-beginRun :: FoundryCore -> IO (Maybe (Maybe Int))
-beginRun foundry = fromCore foundry (c_coreBegin foundry.core) $ const $ do
-  -- the saved state to start from and the calls that lead to it: always none
-  _ <- times word64
-  _ <- times $ getCall foundry
-  listToMaybe <$> times int
+-- calls without it.
+beginRun :: FoundryCore -> IO (Maybe Start)
+beginRun foundry = do
+  begun <- fromCore foundry (c_coreBegin foundry.core) $ const $ do
+    number <- listToMaybe <$> times int
+    _ <- times $ getCall foundry -- the calls that lead there: 'SavedState' has them
+    (number,) . listToMaybe <$> times int
+  states <- readIORef foundry.saved
+  forM begun $ \(number, file) -> do
+    let from = (states IntMap.!) <$> number
+    writeIORef foundry.sofar (foldMap (.calls) from, (0, 0))
+    pure Start { from, file }
 
 -- | The next call of the run. It has to run right after this, in the machine of
 -- its worker or in hevm: the core waits to hear what it did. 'Nothing' when the
--- core failed.
-nextCall :: FoundryCore -> IO Next
+-- core wants no more calls in this run, or failed.
+nextCall :: FoundryCore -> IO (Maybe Tx)
 nextCall foundry = do
   next <- fromCore foundry (c_coreNext foundry.core) $ \case
-    0 -> Call <$> getCall foundry
-    _ -> pure RunOver
-  case next of
-    Just (Call _) -> writeIORef foundry.worker.asked (Just foundry.core)
-    _ -> pure ()
-  pure $ fromMaybe Broken next
+    0 -> Just <$> getCall foundry
+    _ -> pure Nothing
+  when (isJust $ join next) $ writeIORef foundry.worker.asked (Just foundry.core)
+  pure $ join next
 
--- | What the core says when it is asked for a call.
-data Next
-  = Call Tx
-  | RunOver
-    -- ^ It wants no more calls in this run, which can be shorter than a sequence
-  | Broken
-    -- ^ It failed, now or before
+-- | Keep the state after a call if the core wants to begin later runs there, and
+-- let go of those that it does not need any more. A reverted call leaves nothing
+-- but the time it waited, which goes to the next one.
+afterCall :: FoundryCore -> Tx -> (VMResult Concrete, VM Concrete) -> IO ()
+afterCall foundry tx (result, vm) = do
+  (calls, (time, blocks)) <- readIORef foundry.sofar
+  let delay = (time + fst tx.delay, blocks + snd tx.delay)
+      calls' = tx { delay } : calls
+  writeIORef foundry.sofar $ case result of
+    VMFailure _ -> (calls, delay)
+    _ -> (calls', (0, 0))
+  Advice { keepAs, forget } <- readIORef foundry.worker.advice
+  writeIORef foundry.worker.advice noAdvice
+  forM_ keepAs $ \number -> do
+    let !state = compactVM vm
+    modifyIORef' foundry.saved $ IntMap.insert number SavedState { state, calls = calls' }
+  unless (null forget) $ modifyIORef' foundry.saved $ \states -> foldr IntMap.delete states forget
 
 -- | The core now decides whether to keep the run.
 endRun :: FoundryCore -> IO ()
@@ -296,6 +341,7 @@ fromCore foundry function continue = readIORef foundry.works >>= \case
     Right result -> pure (Just result)
     Left why -> do
       writeIORef foundry.works False
+      writeIORef foundry.saved mempty
       foundry.report $ "The Foundry core failed, from now on this worker is like an echidna worker: " <> T.unpack why
       pure Nothing
 

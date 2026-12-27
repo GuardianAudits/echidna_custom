@@ -73,7 +73,7 @@ foundryWorkerTests = testGroup "Foundry workers"
         importSequence core (Just [renamed]) >>= (@?= Left "it has no calls")
         importSequence core (Just [view]) >>= (@?= Left "of a call that is not one of its own: secret() from 0x0000000000000000000000000000000000000099")
         beginRun core >>= assertBool "the core failed" . isJust
-        nextCall core >>= \case { Call first -> first.delay @?= (1, 1); _ -> assertFailure "no call" }
+        nextCall core >>= \case { Just first -> first.delay @?= (1, 1); _ -> assertFailure "no call" }
   , testCase "functions and events as the core gets them" $ do
       (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm id
       targets <- targetsOf env vm
@@ -91,7 +91,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       made <- withCore env 0 vm 7 $ \core -> replicateM 300 $ do
         beginRun core >>= assertBool "the core failed" . isJust
         calls <- replicateM env.cfg.campaignConf.seqLen $ do
-          call <- nextCall core >>= \case { Call chosen -> pure chosen; _ -> assertFailure "no call" }
+          call <- nextCall core >>= \case { Just chosen -> pure chosen; _ -> assertFailure "no call" }
           call <$ tellResult evm2 (env.coverageSlots V.! 0) (VMSuccess $ ConcreteBuf "")
         calls <$ endRun core
       let calls = concat made
@@ -150,6 +150,26 @@ foundryWorkerTests = testGroup "Foundry workers"
             files = [("broken.txt", Nothing), ("creates.txt", Just [tx $ SolCreate ""]), ("waits.txt", Just [tx NoCall]), ("boom.txt", Just [call "text" (10 ^ (60 :: Int)), call "boom" 1])]
         foundWith (fmap pure <$> files) 1 >>= (@?= [(<> "replaying boom.txt") <$> who])
         foundWith [] 5000 >>= (@?= [(<> "new sequence") <$> who])
+  , withCores "runs begin at states of earlier runs, and hevm ends every whole sequence the same way" $ do
+      (env, vm, dict) <- prepare "cores/Foundry.sol" "Deep" FastEvm $ \conf -> (alone Foundry conf) { engineCheck = 1, shrinkLimit = 0 }
+      state <- agent env vm dict { defSeed = 1 } [] 60000
+      notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+      let checked what = sum [ n | (note, n) <- Map.toList notes, ("evm2: sequences checked in hevm, " <> what) `isPrefixOf` note ]
+      checked "DIFFERENT" @?= 0
+      checked "same" @?= state.ncallseqs
+      assertBool "no saved states" $ maybe False ((> 1) . (.savedStates)) state.coreNumbers
+      -- of the calls before a saved state none was made again
+      (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
+      failures env >>= (@?= ["deep"])
+      tests <- traverse readIORef env.testRefs
+      let long = [ test.reproducer | test <- tests, didFail test ]
+      assertBool "a failure without the calls before the saved state" $ all ((> 110) . length) long
+      -- both kinds of workers replay such a sequence whole when they start
+      forM_ [Foundry, Echidna] $ \kind -> replayed kind "Deep" long >>= failures . fst >>= (@?= ["deep"])
+  , withCores "without saved states every run begins after setUp" $ do
+      (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = False }
+      (.savedStates) <$> state.coreNumbers @?= Just 0
+      failures env >>= (@?= [])
   , withCores "makes a value large" $ do
       let large env = do
             values <- traverse (fmap (.value) . readIORef) env.testRefs

@@ -41,8 +41,8 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, replayCorpusWith, callseqDeciding, callseqWithStateFlush, updateTests)
-import Echidna.Foundry (FoundryCore, Next(..), beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
+import Echidna.Execution (replayCorpus, replayCorpusWith, callseqBetween, callseqDeciding, callseqWithStateFlush, updateTests)
+import Echidna.Foundry (FoundryCore, Start(..), afterCall, beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Shrink (shrinkTest)
@@ -210,8 +210,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
   fuzz = case foundry of
     Nothing -> fuzzAsEchidna
     Just core -> do
-      seqLen <- asks (.cfg.campaignConf.seqLen)
-      ran <- foundryRun callback vm Generated seqLen core []
+      ran <- foundryRun callback vm Generated core []
       unless ran fuzzAsEchidna
 
   fuzzAsEchidna = asks (.cluster) >>= \case
@@ -370,23 +369,17 @@ randseq deployedContracts = do
     Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
     Nothing -> map pure <$> genStandardSeq deployedContracts
 
--- | One run of at most so many calls. The core of the foundry worker chooses each right
--- before it runs. 'False', and no call, when the core failed before.
+-- | One run. The core of the foundry worker chooses each call right before it runs. 'False', and no call, when the core failed before.
 foundryRun
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
-  => m () -> VM Concrete -> SequenceOrigin -> Int -> FoundryCore
+  => m () -> VM Concrete -> SequenceOrigin -> FoundryCore
   -> [FilePath] -- ^ the start files, if it can be the replay of one
   -> m Bool
-foundryRun callback vm origin len core files = liftIO (beginRun core) >>= \case
+foundryRun callback vm origin core files = liftIO (beginRun core) >>= \case
   Nothing -> pure False
-  Just replayed -> do
-    modify' $ \worker -> worker { startFile = (files !?) =<< replayed }
-    env <- ask
-    let next = liftIO (nextCall core) >>= \case
-          Call tx -> pure (Just tx)
-          RunOver -> pure Nothing
-          Broken -> Just <$> genTx env.world vm.env.contracts
-    void $ callseqDeciding origin callback vm $ replicate len next
+  Just start -> do
+    modify' $ \worker -> worker { startFile = (files !?) =<< start.file }
+    void $ callseqBetween origin callback vm start.from (afterCall core) $ repeat $ liftIO $ nextCall core
     liftIO $ endRun core
     modify' $ \worker -> worker { startFile = Nothing }
     True <$ noteNumbers core
@@ -418,9 +411,8 @@ replayAsRuns callback vm core corpus = do
   -- makes calls of its own.
   runFiles = do
     left <- gets $ maybe 0 (.filesLeft) . (.coreNumbers)
-    seqLen <- asks (.cfg.campaignConf.seqLen)
     when (left > 0) $ do
-      ran <- foundryRun callback vm StartupCorpus seqLen core (fst <$> corpus)
+      ran <- foundryRun callback vm StartupCorpus core (fst <$> corpus)
       -- It can last for hours, too long to leave a failure as it was found.
       shrinkOwn
       when ran runFiles

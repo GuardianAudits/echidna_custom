@@ -9,6 +9,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Added
 
+* Foundry workers begin part of their sequences at states that earlier ones left, as `forge` does, so they reach states deeper than `seqLen` calls. What is kept, checked, shrunk or reported is always the whole sequence from the state after `setUp`: it can have five times `seqLen` calls. `foundrySavedStates: false` switches it off
 * With several kinds of workers (`cores`), the log lines about a failed test, a better value and new coverage end with the kind of the worker and with what it ran, a new sequence or a file of the start corpus: `(foundry worker, replaying coverage/123.txt)`. `--cluster-status`, `get_break` and the log of the hub say the same about the first report of a break
 * A sequence whose failure hevm does not confirm is no longer thrown away. It is kept in the folder `unconfirmed` of the corpus folder, with a note that names the test, what each engine says and the first call that ends differently. So is every sequence that `engineCheck` finds `DIFFERENT`, and a break that fails for another reason in hevm. The folder is never loaded. See "Failures that only one engine sees" in [docs/cluster.md](docs/cluster.md)
 

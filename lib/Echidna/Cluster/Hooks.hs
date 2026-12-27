@@ -52,9 +52,10 @@ finishSequence
   :: ClusterEnv
   -> SequenceOrigin
   -> [(Int, VM Concrete)] -- ^ The calls that found something, and the state before each
-  -> [Tx]
+  -> [Tx] -- ^ The calls that led to the saved state where it began, usually none
+  -> [Tx] -- ^ The calls that it made
   -> IO Bool
-finishSequence cluster origin foundStates txs = getPOSIXTime >>= \now -> atomically $ do
+finishSequence cluster origin foundStates earlier made = getPOSIXTime >>= \now -> atomically $ do
   let
     calls = V.fromList txs
     (found, before) = unzip (sortOn fst foundStates)
@@ -77,14 +78,15 @@ finishSequence cluster origin foundStates txs = getPOSIXTime >>= \now -> atomica
     FromPool _ len -> when (any (>= len) foundOwn) $ modifyTVar' cluster.pool recordSuccess
     _ -> pure ()
   modifyTVar' cluster.counters $ \c -> c
-    { sequenceCalls = c.sequenceCalls + length txs
-    , waits = c.waits + length (filter isWait txs)
-    , foreignCalls = c.foreignCalls + length (filter (not . isOwnCall cluster) txs)
+    { sequenceCalls = c.sequenceCalls + length made
+    , waits = c.waits + length (filter isWait made)
+    , foreignCalls = c.foreignCalls + length (filter (not . isOwnCall cluster) made)
     , foreignOnlySequences = c.foreignOnlySequences +
         (if fromHub || null found || intoCorpus then 0 else 1)
     }
   pure intoCorpus
   where
+    txs = earlier <> made
     isWait tx = case tx.call of NoCall -> True; _ -> False
 
 -- | The background thread attributes one at a time; when it does not keep up,

@@ -114,3 +114,19 @@ contract Selfdestructs {
     function end() external { child.end(); ended++; }
     function many(uint8 n) external { assert(n != 77 || ended < 2); }
 }
+
+// A failure that no run reaches from setUp: it takes more steps than a run has calls.
+contract Deep {
+    uint256 stage;
+    uint256 last;
+    mapping(address => uint256) steps;
+    Child[] children;
+
+    function step(uint8 n) external payable {
+        steps[msg.sender] += n;
+        require(n % 4 != 0 && block.timestamp >= last);
+        last = block.timestamp;
+        if (++stage % 10 == 0) children.push(new Child());
+    }
+    function deep() external view { assert(stage < 110); }
+}

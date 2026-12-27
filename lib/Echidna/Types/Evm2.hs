@@ -73,7 +73,18 @@ data Worker = Worker
   , asked   :: IORef (Maybe (Ptr Core))
     -- ^ Between the choice of a call and its end: the core that chose it and has
     -- to hear what it did. Always 'Nothing' for other calls and other workers.
+  , advice  :: IORef Advice
+    -- ^ What the core said about the state after the last call that it chose
   }
+
+-- | Which states a core wants to begin later runs at, by its own numbers.
+data Advice = Advice
+  { keepAs :: Maybe Int -- ^ Keep the state after this call
+  , forget :: [Int]     -- ^ These are not needed any more
+  }
+
+noAdvice :: Advice
+noAdvice = Advice Nothing []
 
 -- | When a call is new for a worker that is compared with its own kind only.
 newtype Judge

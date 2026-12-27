@@ -192,6 +192,8 @@ data CampaignConf = CampaignConf
     -- ^ The kinds of the fuzz workers, see 'coreOf'. Empty: all are 'Echidna'.
   , medusishRules :: Rules
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
+  , foundrySavedStates :: Bool
+    -- ^ Whether a 'Foundry' worker begins runs at states that earlier runs left
   }
 
 -- | What the core of a foundry worker says about itself.
