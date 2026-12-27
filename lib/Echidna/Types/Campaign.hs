@@ -198,6 +198,8 @@ data CampaignConf = CampaignConf
     -- ^ Whether an invariant that a 'Foundry' worker asks fails by any revert
   , foundryCallsViews :: Maybe Bool
     -- ^ Whether 'Foundry' workers call views. Nothing: when there are no 'Echidna' workers
+  , callTestFunctions :: Bool
+    -- ^ Whether the other kinds of workers call functions named like a test, see 'isEntryPoint'
   , foundrySavedStates :: Bool
     -- ^ Whether a 'Foundry' worker begins runs at states that earlier runs left
   }

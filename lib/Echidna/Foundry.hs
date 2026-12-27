@@ -40,6 +40,7 @@ import Data.Foldable (find, fold, toList)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (partition, sort)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -67,13 +68,16 @@ import Echidna.Evm2.Words
 import Echidna.Exec (execTxOrThrow)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.SourceAnalysis.Literals (Literals(..))
+import Echidna.Solidity (isFoundryTest)
 import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn)
 import Echidna.Types.Evm2 (Advice(..), Core, Shared(..), Worker(..), noAdvice)
-import Echidna.Types.Signature (ContractA, SolSignature, isInvariant)
+import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
+import Echidna.Types.Solidity (Filter(..), SolConf(..))
+import Echidna.Types.Test (EchidnaTest(..), TestType(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.Types.World (World(..))
@@ -140,8 +144,14 @@ newCore env number vm seed = do
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
   whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst) targets.callable
-  when (fst place == 0 && not (null targets.leftOut)) $ report $
-    "Foundry workers do not call, as in forge: " <> T.unpack (T.intercalate ", " targets.leftOut)
+  tests <- traverse readIORef env.testRefs
+  let invariants = [ name | EchidnaTest { testType = AssertionTest _ signature@(name, _) _ } <- tests, signature `Set.member` env.world.invariants ]
+      names = T.unpack . T.intercalate ", " . sort
+      often = case env.cfg.campaignConf.foundryCheckInterval of { 0 -> "every sequence"; 1 -> "every call"; n -> "every " <> show n <> " calls" }
+  -- who misses a failure looks here first
+  when (fst place == 0) $ do
+    unless (null targets.leftOut) $ report $ "Foundry workers do not call, as in forge: " <> names targets.leftOut
+    report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
   pure FoundryCore
     { core, worker, works, saved, sofar
     , functions = functionsOf targets.callable
@@ -225,38 +235,31 @@ targetsOf env vm = do
   let callable = [ (addr, NE.fromList rest) | (addr, signatures) <- all', let rest = NE.filter (/= fallback) signatures, not (null rest) ]
   contracts <- forM callable $ \(addr, signatures) -> do
     (_, source) <- lookupUsingCodehash env.codehashMap (vm.env.contracts Map.! LitAddr addr) env.dapp (snd <$> env.dapp.solcByHash)
-    pure (addr, source, NE.partition (isTarget withViews source) signatures)
-  -- a contract that has nothing else is fuzzed with what it has
-  let few = [ (addr, source, some) | (addr, source, (some, _)) <- contracts, not (null some) ]
-      used = if null few then [ (addr, source, some <> others) | (addr, source, (some, others)) <- contracts ] else few
+    let (views, others) = partition (onlyReads source) $ filter (mayCall source) $ toList signatures
+    pure (addr, source, views, others)
+  let nothingElse = and [ null others | (_, _, _, others) <- contracts ]
+      used = [ (addr, source, functions) | (addr, source, views, others) <- contracts
+             , let functions = if withViews || nothingElse then views <> others else others, not (null functions) ]
+      calls = Set.fromList [ (addr, signature) | (addr, _, signatures) <- used, signature <- signatures ]
+  when (null used) $ throwIO $ userError "there is no function that a foundry worker may call, see callTestFunctions in the config"
   pure Targets
     { callable
     , chosen = [ ((addr, NE.fromList signatures), declarations source signatures) | (addr, source, signatures) <- used ]
-    , leftOut = if null few then [] else [ name | (_, _, (_, others)) <- contracts, (name, _) <- others ]
+    , leftOut = [ name | (addr, signatures) <- callable, signature@(name, _) <- toList signatures, (addr, signature) `Set.notMember` calls ]
     }
   where
-  withViews = fromMaybe (Echidna `notElem` kindsIn conf.cores) conf.foundryCallsViews
   conf = env.cfg.campaignConf
+  withViews = listed || fromMaybe (Echidna `notElem` kindsIn conf.cores) conf.foundryCallsViews
+  -- With a list the suite says itself what to call, and only that is callable.
+  listed = case env.cfg.solConf.methodFilter of { Whitelist _ -> True; Blacklist _ -> False }
+  mayCall source signature = not (isInvariant (any isFoundryTest source) signature)
+    && (listed || isEntryPoint conf.callTestFunctions signature)
 
--- | Whether Foundry would call it in a test contract: not what it reserves for
--- itself, and no function that cannot change the state (in Foundry:
--- crates/evm/evm/src/executors/invariant/mod.rs, @select_selectors@, and
--- crates/common/src/traits.rs, @is_reserved@). Here an assertion may stand in any
--- function. So with foundry workers alone they do call views and what is named
--- like a test, except what has nothing to find. 'foundryCallsViews' changes that.
-isTarget :: Bool -> Maybe SolcContract -> SolSignature -> Bool
-isTarget withViews source signature@(name, inputs) = not $
-  isInvariant signature || lower `elem` ["beforetestsetup", "afterinvariant"] || (lower == "setup" && null inputs)
-  || begins ["fixture"] || (null inputs && name `elem` forgeStd)
-  || not withViews && (onlyReads || begins ["test", "table", "invariant", "statefulFuzz"])
-  where
-  lower = T.toLower name
-  begins = any (`T.isPrefixOf` name)
-  onlyReads = any ((`elem` [Pure, View]) . (.mutability)) $ methodOf source signature
-  -- the getters of its Test contract
-  forgeStd =
-    [ "IS_TEST", "failed", "excludeArtifacts", "excludeContracts", "excludeSelectors", "excludeSenders", "targetArtifacts"
-    , "targetArtifactSelectors", "targetContracts", "targetInterfaces", "targetSelectors", "targetSenders" ]
+-- | Whether it cannot change the state. Foundry never calls such a function
+-- (crates/evm/evm/src/executors/invariant/mod.rs, @select_selectors@). Here an
+-- assertion may stand in any, so they are called when no echidna worker does it.
+onlyReads :: Maybe SolcContract -> SolSignature -> Bool
+onlyReads source signature = any ((`elem` [Pure, View]) . (.mutability)) $ methodOf source signature
 
 -- | Not by the selector: hevm's is wrong when an argument is a struct.
 methodOf :: Maybe SolcContract -> SolSignature -> Maybe Method

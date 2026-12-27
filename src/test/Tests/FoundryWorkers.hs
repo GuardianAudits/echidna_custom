@@ -36,13 +36,13 @@ import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.World (World(..))
 import Echidna.UI.Report (ppTests, ppTroubles)
 import Echidna.Config (defaultConfig)
-import Tests.Cores (prepare, prepareFor)
+import Tests.Cores (prepare, prepareFor, prepareWith)
 
 foundryWorkerTests :: TestTree
 foundryWorkerTests = testGroup "Foundry workers"
@@ -170,14 +170,28 @@ foundryWorkerTests = testGroup "Foundry workers"
       -- both kinds of workers replay such a sequence whole when they start
       forM_ [Foundry, Echidna] $ \kind -> replayed kind "Deep" long >>= failures . fst >>= (@?= ["deep"])
   , testCase "what Foundry does not call is left out, views only beside an echidna worker" $ do
-      let views = ["testLook", "look"]
+      let views = ["look", "fixtureAmount"]
       forM_ [([Foundry], Nothing, []), ([Foundry], Just False, views), ([Echidna, Foundry], Nothing, views)] $ \(cores, foundryCallsViews, more) -> do
         (env, vm, _) <- prepare "cores/Foundry.sol" "Reserved" Hevm $ \conf -> conf { cores, foundryCallsViews }
         targets <- targetsOf env vm
-        sort targets.leftOut @?= sort (["setUp", "IS_TEST", "fixtureAmount", "invariant_small", "invariant_view"] <> more)
+        sort targets.leftOut @?= sort (["setUp", "IS_TEST", "testLook", "invariant_small", "invariant_view"] <> more)
         length (concat [ toList signatures | (_, signatures) <- targets.callable ]) @?= 8
+  , testCase "functions named like a test are called only with callTestFunctions, other names always" $
+      forM_ [(False, []), (True, ["testOrder"])] $ \(callTestFunctions, more) -> do
+        (env, vm, _) <- prepare "cores/Foundry.sol" "Handlers" Hevm $ \conf -> conf { cores = [Echidna, Foundry], callTestFunctions }
+        targets <- targetsOf env vm
+        namesOf targets @?= sort (["invariantReset", "openOrder"] <> more)
+        env.world.invariants @?= Set.fromList [("invariant_small", [])]
+  , testCase "a list of functions wins: all of it is called and nothing else, not even asked" $ do
+      let listed conf = conf { methodFilter = Whitelist ["Handlers.testOrder(uint8)", "Handlers.openOrder(uint8)"] }
+      (env, vm, _) <- prepareWith listed "assertion" "cores/Foundry.sol" "Handlers" Hevm $ \conf -> conf { cores = [Echidna, Foundry] }
+      targets <- targetsOf env vm
+      namesOf targets @?= ["openOrder", "testOrder"]
+      env.world.invariants @?= mempty
   , withCores "invariants are asked after every call, and are the last one of the failing sequence" $
       finds "assertion" "Reserved" 1 callsOf [("invariant_small", ["add", "invariant_small"]), ("invariant_view", ["add", "invariant_view"])]
+  , withCores "outside a test contract of Foundry only invariant_* is asked, the rest are calls" $
+      finds "assertion" "Handlers" 1 callsOf [("invariantReset", ["openOrder", "invariantReset"]), ("invariant_small", ["openOrder", "invariant_small"])]
   , withCores "another revert of an invariant is a failure only with foundryInvariantReverts" $
       forM_ [(False, []), (True, ["invariant_share"])] $ \(on, failed) -> do
         (env, _) <- fuzzed "Divides" 1 5000 $ \conf -> conf { foundryInvariantReverts = on }
@@ -274,6 +288,10 @@ replayed kind contract corpus = do
   (env, vm, dict) <- prepare "cores/Foundry.sol" contract FastEvm $ alone kind
   -- without a call to make it would only shrink, and have no core
   (env,) <$> agent env vm dict [ ("", pure $ Just txs) | txs <- corpus ] 1
+
+-- | The functions that a foundry worker calls.
+namesOf :: Targets -> [Text]
+namesOf targets = sort [ name | ((_, signatures), _) <- targets.chosen, (name, _) <- toList signatures ]
 
 agent :: Env -> VM Concrete -> GenDict -> [(FilePath, IO (Maybe [Tx]))] -> Int -> IO WorkerState
 agent env vm dict corpus limit = do

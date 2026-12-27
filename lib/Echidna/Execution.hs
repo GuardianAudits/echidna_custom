@@ -58,6 +58,7 @@ import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFr
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
+import Echidna.Types.World (World(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent)
 
@@ -543,15 +544,19 @@ askInvariants vm0 vm soFar = do
   slot <- gets (.covSlot)
   how <- gets (.nowRunning)
   let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
-  forTests $ \testRef open -> case (open.testType, open.state) of
-    (AssertionTest OnAssertion signature@(name, _) addr, Open) | isInvariant signature -> do
+  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) env.testRefs
+  let asked = Map.fromListWith (flip (<>))
+        [ (addr, [(signature, (ref, test))]) | (ref, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests, signature `Set.member` env.world.invariants ]
+  forM_ (Map.toList asked) $ \(addr, invariants) -> do
+    returned <- execQuestions (env.coverageSlots V.! slot) vm (env.cfg.testConf.testSender addr) addr (fst <$> invariants)
+    -- the others may have failed
+    forM_ [ invariant | (invariant, Nothing) <- zip invariants returned ] $ \(signature@(name, _), (testRef, open)) -> do
       let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
           whole = reverse $ question : soFar
           test = open { testType = AssertionTest failsOn signature addr }
       (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
       updateOpenTest vm0 after whole testRef test
       forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) how vm0 after.logs whole question after
-    _ -> pure ()
 
 -- | The test for the assertions of one function cannot fail after a call of a
 -- function with another name. Saying so here saves every such test a hash of

@@ -5,7 +5,7 @@ import Data.Set (Set)
 import EVM.Types (Addr, FunctionSelector)
 
 import Echidna.Events (EventMap)
-import Echidna.Types.Signature (SignatureMap)
+import Echidna.Types.Signature (SignatureMap, SolSignature)
 
 -- | The world is composed by:
 --    * A list of "human" addresses
@@ -19,5 +19,7 @@ data World = World
   , payableSigs      :: [FunctionSelector]
   , assertSigs       :: [FunctionSelector]
   , eventMap         :: EventMap
+  , invariants       :: Set SolSignature
+    -- ^ What foundry workers ask after the calls and do not choose, see 'isInvariant'
   }
   deriving Show

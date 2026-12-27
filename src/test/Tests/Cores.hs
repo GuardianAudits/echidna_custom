@@ -1,5 +1,5 @@
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
-module Tests.Cores (coreTests, Campaign, prepare, prepareFor, fuzzAs) where
+module Tests.Cores (coreTests, Campaign, prepare, prepareFor, prepareWith, fuzzAs) where
 
 import Control.Concurrent (forkFinally, isEmptyMVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.STM (TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
@@ -187,10 +187,14 @@ prepare = prepareFor "assertion"
 
 -- | The same for tests of another mode.
 prepareFor :: String -> FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepareFor testMode path contract engine change = do
+prepareFor = prepareWith id
+
+-- | With a change of the settings about the contracts too.
+prepareWith :: (SolConf -> SolConf) -> String -> FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
+prepareWith changeSol testMode path contract engine change = do
   let file = path :| []
       conf = overrideQuiet defaultConfig
-        { solConf = defaultConfig.solConf { testMode, disableSlither = True }
+        { solConf = changeSol defaultConfig.solConf { testMode, disableSlither = True }
         , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }
         }
   buildOutput <- compileContracts conf.solConf file

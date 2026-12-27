@@ -44,7 +44,26 @@ knownBzzrPrefixes =
   , BS.pack [0xa2, 0x64, 0x69, 0x70, 0x66, 0x73, 0x58, 0x22]
   ]
 
--- | A function that Foundry and Medusa do not choose as a call. They ask it
--- after the calls, to see if it fails.
-isInvariant :: SolSignature -> Bool
-isInvariant (name, inputs) = null inputs && any (`T.isPrefixOf` name) ["invariant", "statefulFuzz"]
+-- | A function that a foundry worker does not choose as a call. It asks it after
+-- the calls, to see if it fails. In a test contract of Foundry these are the
+-- names that Foundry takes. In others only @invariant_@ says so for sure: a suite
+-- can have a handler @invariantWithdrawAll@, and there Foundry calls it as one.
+isInvariant :: Bool -> SolSignature -> Bool
+isInvariant foundryTest (name, inputs) = null inputs && any (`T.isPrefixOf` name) prefixes
+  where prefixes = "invariant_" : if foundryTest then ["invariant", "statefulFuzz"] else []
+
+-- | Whether a generator of calls may choose this function by itself. The entry
+-- points of a suite are its handlers, whatever their names. Not among them are
+-- setUp, what the test contract of forge-std has and, without
+-- 'callTestFunctions', what is named like a test of Foundry. Echidna workers do
+-- not ask this: they call everything.
+isEntryPoint :: Bool -> SolSignature -> Bool
+isEntryPoint callTests (name, inputs) = not $
+  lower `elem` ["beforetestsetup", "afterinvariant"] || (lower == "setup" && null inputs)
+  || (null inputs && name `elem` forgeStd)
+  || not callTests && any (`T.isPrefixOf` name) ["test", "table"]
+  where
+  lower = T.toLower name
+  forgeStd =
+    [ "IS_TEST", "failed", "excludeArtifacts", "excludeContracts", "excludeSelectors", "excludeSenders", "targetArtifacts"
+    , "targetArtifactSelectors", "targetContracts", "targetInterfaces", "targetSelectors", "targetSenders" ]

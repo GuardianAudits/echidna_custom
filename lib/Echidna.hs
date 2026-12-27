@@ -92,7 +92,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     Just version                              -> throwM $ OutdatedSolcVersion version
     Nothing -> pure ()
 
-  let world = mkWorld cfg.solConf signatureMap selectedContract slitherInfo contracts
+  let world = mkWorld cfg.solConf mainContract signatureMap selectedContract slitherInfo contracts
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
 

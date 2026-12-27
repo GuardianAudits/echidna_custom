@@ -51,7 +51,7 @@ import Echidna.Test (createTests, isAssertionMode, isPropertyMode, isFoundryMode
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Signature
-  (ContractName, SolSignature, SignatureMap, FunctionName)
+  (isInvariant, ContractName, SolSignature, SignatureMap, FunctionName)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Tx
@@ -460,12 +460,13 @@ chooseContract cs (Just n) =
 -- for running a 'Campaign' against the tests found.
 mkWorld
   :: SolConf
+  -> SolcContract -- ^ the one that has the tests
   -> SignatureMap
   -> Maybe ContractName
   -> SlitherInfo
   -> [SolcContract]
   -> World
-mkWorld SolConf{sender, testMode} sigMap maybeContract slitherInfo contracts =
+mkWorld SolConf{sender, testMode, methodFilter} mainContract sigMap maybeContract slitherInfo contracts =
   let
     eventMap = Map.unions $ map (.eventMap) contracts
     payableSigs = filterResults maybeContract slitherInfo.payableFunctions
@@ -480,7 +481,14 @@ mkWorld SolConf{sender, testMode} sigMap maybeContract slitherInfo contracts =
            , payableSigs
            , assertSigs
            , eventMap
+           , invariants = Set.fromList $ filter (isInvariant $ isFoundryTest mainContract) $
+               maybe [] (filterMethods mainContract.contractName methodFilter) $
+                 NE.nonEmpty [ (method.name, snd <$> method.inputs) | method <- Map.elems mainContract.abiMap ]
            }
+
+-- | Whether it inherits the test contract of forge-std or ds-test.
+isFoundryTest :: SolcContract -> Bool
+isFoundryTest contract = any ((== "IS_TEST") . (.name)) contract.abiMap
 
 -- | This function is used to filter the lists of function names according to the supplied
 -- contract name (if any) and returns a list of hashes

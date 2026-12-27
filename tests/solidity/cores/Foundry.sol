@@ -145,6 +145,16 @@ contract Reserved {
     function invariant_view() external view { assert(sum == 0); }
 }
 
+// No test contract of Foundry, although some names look like it.
+contract Handlers {
+    uint256 sum;
+
+    function openOrder(uint8 n) external { sum = n; }
+    function testOrder(uint8) external { sum = 2; }
+    function invariantReset() external { assert(sum < 200); sum = 1; }
+    function invariant_small() external { assert(sum < 100); sum = 0; }
+}
+
 // An invariant that fails only as Foundry sees it: by a division by zero.
 contract Divides {
     uint256 public sum = 1;
