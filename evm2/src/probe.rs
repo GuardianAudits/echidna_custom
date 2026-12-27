@@ -17,6 +17,8 @@ impl<P: Inspector<T> + Any> Probe for P {}
 pub(crate) struct Both {
     pub watcher: Box<Watcher>,
     pub probe: Box<dyn Probe>,
+    /// The instructions that the probe asked for.
+    wanted: OpcodeSet,
     pub isolated: Isolated,
 }
 
@@ -66,6 +68,13 @@ fn is_warm(state: &mut State<'_>, address: &Address, key: &U256) -> bool {
     state.storage_slot(address, *key).is_ok_and(|slot| slot.is_warm())
 }
 
+impl Both {
+    pub fn new(watcher: Box<Watcher>, probe: Box<dyn Probe>) -> Self {
+        let wanted = probe.inspector_config().steps();
+        Self { watcher, probe, wanted, isolated: Default::default() }
+    }
+}
+
 impl Inspector<T> for Both {
     fn inspector_config(&self) -> InspectorConfig {
         self.watcher.inspector_config().union(self.probe.inspector_config())
@@ -84,7 +93,7 @@ impl Inspector<T> for Both {
             return;
         }
         // The watcher may want more instructions than the probe asked for.
-        if self.probe.inspector_config().steps().contains(interp.opcode()) {
+        if self.wanted.contains(interp.opcode()) {
             self.probe.step(interp);
         }
     }

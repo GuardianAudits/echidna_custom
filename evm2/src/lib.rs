@@ -892,7 +892,7 @@ impl Machine {
         let probed = self.probe.is_some();
         match self.probe.take() {
             None => self.evm.set_inspector(watcher),
-            Some(probe) => self.evm.set_inspector(probe::Both { watcher, probe, isolated: Default::default() }),
+            Some(probe) => self.evm.set_inspector(probe::Both::new(watcher, probe)),
         }
         let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
         let watcher = if probed {
