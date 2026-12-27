@@ -14,7 +14,7 @@ import EVM.ABI (AbiValue(..))
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
-import Echidna.Types.Core (CoreKind(..), Rules(..), rulesOf)
+import Echidna.Types.Core (AskInvariants(..), CoreKind(..), Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
@@ -331,7 +331,7 @@ rulesFor :: CampaignConf -> CoreKind -> Rules
 rulesFor conf = \case
   Echidna -> rulesOf Echidna
   Medusish -> conf.medusishRules
-  Foundry -> (rulesOf Foundry) { invariants = Just conf.foundryCheckInterval }
+  Foundry -> (rulesOf Foundry) { invariants = Just AskInvariants { interval = conf.foundryCheckInterval, afterReverts = False } }
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,

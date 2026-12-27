@@ -48,7 +48,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (Rules(invariants), nameOf)
+import Echidna.Types.Core (AskInvariants(..), Rules(invariants), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -494,16 +494,18 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
     forTests $ \testRef test ->
       unless (otherFunction lastCall test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
-    interval <- gets (.rules.invariants)
-    let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
+    rule <- gets (.rules.invariants)
+    let reverted = case vm.result of Just (VMFailure _) -> True; _ -> False
+        asks = maybe False (\r -> r.afterReverts || not reverted) rule
+        due = maybe False (\r -> r.interval > 0 && made `mod` r.interval == 0) rule
     -- before the next call is chosen: a core that chose one waits for its end
-    when due $ askInvariants vm0 vm executedSoFar
+    when (asks && due) $ askInvariants vm0 vm executedSoFar
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     chosen <- maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
       Nothing -> do
-        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
+        when (asks && not due) $ askInvariants vm0 vm executedSoFar
         pure ([], resetTxTransientState vm, eventDiffs)
       Just tx -> do
         (result, vm') <- execFunc vm tx
