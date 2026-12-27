@@ -11,7 +11,7 @@ import Data.Map qualified as Map
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe)
 import Data.Primitive.PrimArray
-  (MutablePrimArray, PrimArray, freezePrimArray, generatePrimArray, indexPrimArray, newPrimArray, primArrayFromListN, readPrimArray, setPrimArray)
+  (MutablePrimArray, PrimArray, copyMutablePrimArray, freezePrimArray, generatePrimArray, indexPrimArray, newPrimArray, primArrayFromListN, readPrimArray, setPrimArray)
 import Data.Primitive.PrimVar (PrimVar, atomicReadInt, fetchAddInt, newPrimVar)
 import Data.Primitive.SmallArray (SmallArray, emptySmallArray)
 import Data.Set qualified as Set
@@ -80,6 +80,24 @@ newCovEntry kind key owner countsEligible edgesOn bytes opIxMap len = do
       pure (generatePrimArray len (\i -> if i < BS.length bs then BS.index bs i else 0xfe), Just bm)
     _ -> pure (primArrayFromListN 0 [], Nothing)
   pure CovEntry { bits, opIxMap, len, owner, kind, key, countsEligible, code, edges }
+
+-- | An entry for the same code in which nothing is covered.
+newCovEntryLike :: CovEntry -> IO CovEntry
+newCovEntryLike entry = do
+  bits <- newPrimArray (2 * entry.len)
+  setPrimArray bits 0 (2 * entry.len) 0
+  edges <- forM entry.edges $ \_ -> do
+    bitmap <- newPrimArray edgeWords
+    bitmap <$ setPrimArray bitmap 0 edgeWords 0
+  pure entry { bits, edges }
+
+-- | A copy that goes on alone.
+copyCovEntry :: CovEntry -> IO CovEntry
+copyCovEntry entry = do
+  new <- newCovEntryLike entry
+  copyMutablePrimArray new.bits 0 entry.bits 0 (2 * entry.len)
+  sequence_ $ (\to from -> copyMutablePrimArray to 0 from 0 edgeWords) <$> new.edges <*> entry.edges
+  pure new
 
 -- * Edge coverage
 

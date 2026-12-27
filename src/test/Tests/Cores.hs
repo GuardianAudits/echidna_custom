@@ -82,6 +82,21 @@ coreTests = testGroup "Kinds of workers"
       kept <- length <$> readIORef env'.corpusRef
       assertBool "the echidna worker kept nothing" $ kept > 0
       length <$> readIORef env'.medusishCorpusRef >>= (@?= 0)
+  , testCase "an echidna worker finds the same beside another kind" $ when Evm2.available $ do
+      let corpusOf cores workersBefore = do
+            campaign@(env, _, _) <- prepare "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
+            mapM_ (`fuzzAs` campaign) workersBefore
+            fuzzAs 0 campaign
+            points <- readPrimVar env.coveragePoints
+            (, points) <$> readIORef env.corpusRef
+      -- on its own, with what is new to all workers
+      alone@(corpus, points) <- corpusOf [] []
+      assertBool "too little was found" $ length corpus > 3
+      -- with what is new to its kind; then after a medusish worker found the same or more
+      corpusOf [Echidna, Medusish] [] >>= (@?= alone)
+      (beside, more) <- corpusOf [Echidna, Medusish] [1]
+      beside @?= corpus
+      assertBool "the coverage of all lost something" $ more >= points
   ]
   where
   parse yaml = (\(EConfigWithUsage conf _ _) -> conf) <$> Y.decodeEither' (BS8.pack yaml)

@@ -5,12 +5,16 @@ import Control.Concurrent.MVar (MVar)
 import Data.IntMap.Strict (IntMap)
 import Data.IORef (IORef)
 import Data.Map.Strict (Map)
+import Data.Primitive.PrimVar (PrimVar)
 import Data.Set (Set)
 import Data.Vector (Vector)
 import Foreign (Ptr)
+import GHC.Exts (RealWorld)
 
-import EVM.Types (Addr, Contract, EType(EAddr), Expr)
+import EVM.Solidity (CodeType)
+import EVM.Types (Addr, Contract, EType(EAddr), Expr, W256)
 
+import Echidna.Types.Core (CoreKind)
 import Echidna.Types.Coverage (CovEntry, CovSlot)
 
 data Base
@@ -45,18 +49,34 @@ data Shared = Shared
     -- ^ The starting state, as 'base' has it
   , learned   :: IORef (Map Addr Contract)
     -- ^ Accounts of the live chain that calls asked for
+  , coverageOf :: Map CoreKind KindCoverage
+    -- ^ For the kinds that need one of their own, see 'Echidna.Evm2.judgeIn'
   }
 
 data Worker = Worker
   { machine :: Ptr Machine
   , holds   :: IORef (Map (Expr EAddr) Contract)
     -- ^ The contracts whose state the machine has now
-  , units   :: IORef (IntMap (Maybe CovEntry))
-    -- ^ Coverage of the codes, by the machine's numbers
+  , units   :: IORef (IntMap (Maybe (CovEntry, Maybe CovEntry)))
+    -- ^ Coverage of the codes, by the machine's numbers: that of all workers,
+    -- which the reports show, and that of its kind if it is judged by it
   , codes   :: IORef (IntMap Contract)
     -- ^ The codes themselves, only for replays: each call has its own coverage
   , alone   :: IORef Bool
     -- ^ The last call reported 'AllCoverage', so 'units' belong to it only
   , counts  :: Maybe CovSlot
     -- ^ Where its hit counts go; without a slot the machine does not count
+  , judge   :: Maybe Judge
+    -- ^ When a call is new; without one, if it is new to the coverage of all
+  }
+
+-- | When a call is new for a worker that is compared with its own kind only.
+newtype Judge
+  = ByCoverage KindCoverage -- ^ something is new to this coverage, by Echidna's rule
+
+-- | What the workers of one kind have covered. No report shows it.
+data KindCoverage = KindCoverage
+  { covered   :: IORef (Map (CodeType, W256) CovEntry)
+  , edgeCount :: PrimVar RealWorld Int
+    -- ^ 'recordEdge' wants a counter; nobody reads this one
   }

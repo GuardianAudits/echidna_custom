@@ -46,7 +46,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (askEvm2, callEvm2, countsIn, noteCompared, noteGas, noteRefused, sameOutcome, workerOf)
+import Echidna.Evm2 (askEvm2, callEvm2, countsIn, judgeIn, noteCompared, noteGas, noteRefused, sameOutcome, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeProgram, codeTypeOf, lookupUsingCodehashOrInsert)
@@ -354,8 +354,9 @@ execTxWithCovObserving observe slot tx = do
     Nothing -> execTxInHevm observe slot tx
     Just evm2 -> do
       vm <- get
-      let entryOf contract = (.covEntry) <$> lookupContractCoverage env slot contract (RuntimeCode (ConcreteRuntimeCode ""))
-      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) (countsIn env slot) entryOf tx vm
+      let judge = judgeIn env evm2 slot
+          entryOf contract = (.covEntry) <$> lookupContractCoverage env slot contract (RuntimeCode (ConcreteRuntimeCode ""))
+      fast <- liftIO $ callEvm2 env evm2 (workerOf evm2 slot.slotIx) (countsIn env slot) judge entryOf tx vm
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why
@@ -369,7 +370,8 @@ execTxWithCovObserving observe slot tx = do
               -- Go on with evm2's end, so that the machine keeps its state and
               -- a mistake in it shows in one of the next calls.
               put after
-              pure (r', grew || grew')
+              -- hevm knows nothing of the kinds of workers
+              pure (r', grew || isNothing judge && grew')
           | otherwise -> do
               liftIO $ observe end
               put after

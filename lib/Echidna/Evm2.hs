@@ -13,6 +13,7 @@ module Echidna.Evm2
   , replayEvm2
   , askEvm2
   , countsIn
+  , judgeIn
   , handInCounts
   , sameOutcome
   , noteRefused
@@ -27,7 +28,7 @@ module Echidna.Evm2
 
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
 import Control.Exception (mask_)
-import Control.Monad (forM_, replicateM, replicateM_, unless, void, when)
+import Control.Monad (forM, forM_, replicateM, replicateM_, unless, void, when)
 import Control.Monad.State.Strict (StateT(..), evalStateT, execStateT, lift)
 import Data.Bits (bit, testBit)
 import Data.ByteString (ByteString)
@@ -40,9 +41,9 @@ import Data.Functor ((<&>))
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Primitive.PrimArray (readPrimArray, writePrimArray)
-import Data.Primitive.PrimVar (fetchAddInt)
+import Data.Primitive.PrimVar (newPrimVar, fetchAddInt)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Vector qualified as V
@@ -63,9 +64,10 @@ import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
 import Echidna.Transaction (hasSelfdestructed, setupTx)
 import Echidna.Types (emptyAccount)
-import Echidna.Types.Campaign (CampaignConf(..))
+import Echidna.Types.Campaign (CampaignConf(..), getNFuzzWorkers, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry(..), recordEdge)
+import Echidna.Types.Core (CoreKind, NewRule(..), Rules(..), coreOf, kindsIn)
+import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry(..), copyCovEntry, newCovEntryLike, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2
@@ -188,13 +190,27 @@ sharedFor env evm2 vm = readMVar evm2.shared >>= \case
             . \end -> Map.foldrWithKey (\a c -> address (forceAddr a) . account Nothing c) end contracts
       base <- withWords input c_baseNew
       learned <- newIORef Map.empty
-      let shared = Shared { base, start = contracts, learned }
+      coverageOf <- coverageByKind env
+      let shared = Shared { base, start = contracts, learned, coverageOf }
       pure (Just shared, shared)
 
+-- | For each kind of worker what is covered now, by setUp, when there are
+-- several kinds and one goes by Echidna's rule for what is new.
+coverageByKind :: Env -> IO (Map CoreKind KindCoverage)
+coverageByKind env = Map.fromList <$> forM kinds (\kind -> do
+  entries <- concatMap Map.elems <$> traverse readIORef [env.coverageRefInit, env.coverageRefRuntime]
+  copies <- forM entries $ \entry -> ((entry.kind, entry.key),) <$> copyCovEntry entry
+  covered <- newIORef $ Map.fromList copies
+  edgeCount <- newPrimVar 0
+  pure (kind, KindCoverage { covered, edgeCount }))
+  where
+    conf = env.cfg.campaignConf
+    kinds = [kind | length (kindsIn conf.cores) > 1, kind <- kindsIn conf.cores, (rulesFor conf kind).newRule == EchidnaNew]
+
 -- | The machine, made at the first call. With a slot it also counts how often
--- each instruction runs.
-workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> IO Worker
-workerFor shared ref counts = readIORef ref >>= \case
+-- each instruction runs, and with a kind a call is new when it is new to that.
+workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> Maybe CoreKind -> IO Worker
+workerFor shared ref counts kind = readIORef ref >>= \case
   Just worker -> pure worker
   Nothing -> do
     machine <- c_machineNew shared.base
@@ -203,7 +219,8 @@ workerFor shared ref counts = readIORef ref >>= \case
     codes <- newIORef IntMap.empty
     alone <- newIORef False
     forM_ counts $ const $ c_machineCount machine
-    let worker = Worker { machine, holds, units, codes, alone, counts }
+    let judge = ByCoverage . (shared.coverageOf Map.!) <$> kind
+        worker = Worker { machine, holds, units, codes, alone, counts, judge }
     writeIORef ref (Just worker)
     pure worker
 
@@ -240,7 +257,7 @@ sync evm2 shared worker !contracts = do
 -- hevm has to do it.
 replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
 replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
-  callEvm2 env evm2 { reports = NoCoverage } (Just worker) Nothing (const (pure Nothing)) tx vm <&> \case
+  callEvm2 env evm2 { reports = NoCoverage } (Just worker) Nothing Nothing (const (pure Nothing)) tx vm <&> \case
     Right (_, result, after, _) -> Just (result, after)
     Left _ -> Nothing
 
@@ -249,7 +266,7 @@ replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
 -- 'Nothing' when hevm has to do it.
 askEvm2 :: Env -> Evm2 -> CovSlot -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
 askEvm2 env evm2 slot vm tx =
-  callEvm2 env evm2 { reports = OnlyAnswer } (workerOf evm2 slot.slotIx) (countsIn env slot) (const (pure Nothing)) tx vm >>= \case
+  callEvm2 env evm2 { reports = OnlyAnswer } (workerOf evm2 slot.slotIx) (countsIn env slot) (judgeIn env evm2 slot) (const (pure Nothing)) tx vm >>= \case
     Right (_, result, after, _) -> pure $ Just (result, after)
     Left why -> Nothing <$ noteRefused evm2 why
 
@@ -258,6 +275,19 @@ askEvm2 env evm2 slot vm tx =
 countsIn :: Env -> CovSlot -> Maybe CovSlot
 countsIn env slot = if env.hitCountBudget > 0 && env.cfg.campaignConf.engine == FastEvm then Just slot else Nothing
 
+-- | The kind of the fuzz worker with this slot, when a call is new if it is new
+-- to the workers of that kind. It is so when there are other kinds: a worker
+-- would else keep nothing that another kind found first. Without this a call is
+-- new if it is new to all.
+judgeIn :: Env -> Evm2 -> CovSlot -> Maybe CoreKind
+judgeIn env evm2 slot
+  | evm2.reports == AllCoverage || slot.slotIx >= getNFuzzWorkers conf = Nothing
+  | length (kindsIn conf.cores) > 1 && (rulesFor conf kind).newRule == EchidnaNew = Just kind
+  | otherwise = Nothing
+  where
+    conf = env.cfg.campaignConf
+    kind = coreOf conf.cores slot.slotIx
+
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
 withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
@@ -265,15 +295,16 @@ withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
 
 -- | Run a call, or 'Nothing' when hevm has to do it. The 'VM' is that before
 -- the call. The first result is the 'VM' at the end of the call, before a
--- revert is undone; the last one says whether coverage grew. With a slot,
--- its hit counts grow too, some calls later.
+-- revert is undone; the last one says whether coverage grew, or with a kind
+-- whether the call is new to that. With a slot, its hit counts grow too, some
+-- calls later.
 callEvm2
-  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
+  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe CoreKind -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-callEvm2 env evm2 machineOf counts entryOf tx vm0
+callEvm2 env evm2 machineOf counts judge entryOf tx vm0
   | Just ref <- machineOf, supported = do
       shared <- sharedFor env evm2 vm0
-      worker <- workerFor shared ref counts
+      worker <- workerFor shared ref counts judge
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts
       ready <- execStateT (setupTx tx) vm
@@ -387,6 +418,7 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
 
 -- | What the call reached for the first time. Same marks as 'addCoverage':
 -- a call depth per instruction, jumps, and the result at the last instruction.
+-- Whether there was any new to all workers, or to those of its kind, see 'judgeIn'.
 getCoverage :: Env -> Evm2 -> Worker -> (Contract -> IO (Maybe CovEntry)) -> Int -> Reader Bool
 getCoverage env evm2 worker entryOf result = do
   void $ times $ do
@@ -396,45 +428,62 @@ getCoverage env evm2 worker entryOf result = do
     lift $ do
       let contract = initialContract $ if creation then InitCode code mempty else RuntimeCode (ConcreteRuntimeCode code)
       if evm2.reports == NewCoverage
-        then entryOf contract >>= modifyIORef' worker.units . IntMap.insert unit
+        then entriesOf contract >>= modifyIORef' worker.units . IntMap.insert unit
         else modifyIORef' worker.codes $ IntMap.insert unit contract
   let entryAt unit = IntMap.lookup unit <$> readIORef worker.units >>= \case
         Just entry -> pure entry
         Nothing -> do
           known <- IntMap.lookup unit <$> readIORef worker.codes
-          entry <- entryOf $ fromMaybe (error "evm2: unknown code") known
+          entry <- entriesOf $ fromMaybe (error "evm2: unknown code") known
           entry <$ modifyIORef' worker.units (IntMap.insert unit entry)
   blocks <- times $ do
     entry <- lift . entryAt =<< int
     depth <- int
-    or <$> times (int >>= \pc -> lift $ maybe (pure False) (mark depth pc) entry)
+    or <$> times (int >>= \pc -> lift $ inEach entry $ mark depth pc)
   edges <- times $ do
     entry <- lift . entryAt =<< int
     source <- int
     target <- int
-    lift $ case entry >>= (.edges) of
-      Just bitmap -> recordEdge env.coverageEdgePoints bitmap source target
+    lift $ inEach entry $ \kindOnly e -> case e.edges of
+      Just bitmap -> recordEdge (maybe env.coverageEdgePoints (.edgeCount) kindOnly) bitmap source target
       Nothing -> pure False
   lastEntry <- lift . entryAt =<< int
   lastPc <- int
-  grew <- lift $ case lastEntry of
-    Just entry | lastPc < entry.len -> do
-      old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
-      pure $ not (old `testBit` result)
-    _ -> pure False
+  grew <- lift $ inEach lastEntry $ \_ entry -> if lastPc >= entry.len then pure False else do
+    old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
+    pure $ not (old `testBit` result)
   todo <- word64
   lift $ do
     when (testBit todo 1) $ takeCounts evm2 worker
     when (testBit todo 0) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
   pure $ or blocks || or edges || grew
   where
-    mark depth pc entry
+    kindCoverage = (\(ByCoverage own) -> own) <$> worker.judge
+    entriesOf contract = entryOf contract >>= traverse (\entry -> (entry,) <$> traverse (`entryLike` entry) kindCoverage)
+    -- Mark something in the coverage of all workers and, if the kind of this
+    -- one has its own, there too. The own one then says whether it was new.
+    inEach Nothing _ = pure False
+    inEach (Just (entry, own)) act = do
+      new <- act Nothing entry
+      maybe (pure new) (act kindCoverage) own
+    mark depth pc kindOnly entry
       | pc >= entry.len = pure False
       | otherwise = do
           old <- fetchOrPrimArray entry.bits (2 * pc) (bit depth)
           _ <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit (fromEnum Stop))
-          when (old == 0) $ void $ fetchAddInt env.coveragePoints 1
+          when (old == 0 && isNothing kindOnly) $ void $ fetchAddInt env.coveragePoints 1
           pure $ not (old `testBit` depth)
+
+-- | The entry of a code in the coverage of a kind, made when it is not there.
+entryLike :: KindCoverage -> CovEntry -> IO CovEntry
+entryLike coverage entry = Map.lookup place <$> readIORef coverage.covered >>= \case
+  Just known -> pure known
+  Nothing -> do
+    new <- newCovEntryLike entry
+    atomicModifyIORef' coverage.covered $ \entries -> case Map.lookup place entries of
+      Just known -> (entries, known) -- another worker was faster
+      Nothing -> (Map.insert place new entries, new)
+  where place = (entry.kind, entry.key)
 
 -- | Add what the machine has counted to the hit counts of its worker. Only the
 -- worker's own thread may do this. A frame that stopped half way in a block
@@ -454,7 +503,7 @@ takeCounts evm2 worker = forM_ worker.counts $ \slot -> do
       replicateM_ nUnits $ do
         unit <- int
         target <- case IntMap.lookup unit units of
-          Just (Just entry) | entry.countsEligible -> lift $ Just . fst <$> slotEntryFor slot entry
+          Just (Just (entry, _)) | entry.countsEligible -> lift $ Just . fst <$> slotEntryFor slot entry
           _ -> pure Nothing
         nPieces <- int
         replicateM_ nPieces $ do
