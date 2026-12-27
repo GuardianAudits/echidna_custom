@@ -7,12 +7,16 @@ edition = "2024"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [features]
+default = ["foundry"]
+# workers that let Foundry's fuzzer choose their calls, see ../foundry-core
+foundry = ["dep:foundry_core"]
 # a second count of every instruction to check ours, for developers, see src/referee.rs
 referee = []
 
 [dependencies]
 evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "secp256k1", "blst", "portable", "bn"] }
 alloy-primitives = { version = "1", features = ["map-foldhash", "asm-keccak"] }
+foundry_core = { path = "../foundry-core/core", optional = true }
 k256 = { version = "0.13", features = ["ecdsa"] }
 
 # for the stack of a machine, see src/stack.rs

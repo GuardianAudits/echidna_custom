@@ -1,0 +1,17 @@
+--- a/fuzz/src/inspector.rs
++++ b/fuzz/src/inspector.rs
+@@ -1,3 +1,4 @@
++// Foundry code, changed for this module: see patches/ in foundry-core.
+ use crate::invariant::RandomCallGenerator;
+ use alloy_primitives::{Address, Bytes, U256};
+ use evm2::{
+@@ -311,7 +312,8 @@
+     }
+ }
+ 
+-#[cfg(test)]
++// Changed from Foundry: these tests need its executor and networks.
++#[cfg(any())]
+ mod tests {
+     use super::*;
+     use crate::{BasicTxDetails, CallDetails};

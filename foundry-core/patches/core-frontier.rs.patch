@@ -1,0 +1,11 @@
+--- a/core/src/frontier.rs
++++ b/core/src/frontier.rs
+@@ -1,3 +1,8 @@
++// Foundry code, changed for this module: see patches/ in foundry-core.
++use alloy_primitives::I256;
++use evm2::interpreter::op as opcode;
++use foundry_shim::edgecov::CmpOperands;
++
+ /// Returns the result of a comparison opcode, or `None` for operands logged from other opcodes,
+ /// such as `SUB`, which symbolic branch targets cannot match.
+ pub fn comparison_result(cmp: &CmpOperands) -> Option<bool> {

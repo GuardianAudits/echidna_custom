@@ -1,0 +1,63 @@
+--- a/fuzz/src/strategies/literals.rs
++++ b/fuzz/src/strategies/literals.rs
+@@ -1,13 +1,10 @@
++// Changed from Foundry: the part that reads literals from the source with Solar is left out.
+ use alloy_dyn_abi::DynSolType;
+ use alloy_primitives::{
+-    B256, Bytes, I256, U256, keccak256,
++    Bytes,
+     map::{B256IndexSet, HashMap, IndexSet},
+ };
+-use std::{
+-    cell::RefCell,
+-    ops::ControlFlow,
+-    sync::{Arc, OnceLock},
+-};
++use std::sync::{Arc, OnceLock};
+ 
+ #[derive(Clone, Debug)]
+ pub struct LiteralsDictionary {
+@@ -16,40 +13,13 @@
+ 
+ impl Default for LiteralsDictionary {
+     fn default() -> Self {
+-        Self::new(None, None, usize::MAX)
++        Self::new(LiteralMaps::default())
+     }
+ }
+ 
+ impl LiteralsDictionary {
+-    pub fn new(
+-        analysis: Option<Analysis>,
+-        paths_config: Option<ProjectPathsConfig>,
+-        max_values: usize,
+-    ) -> Self {
+-        let maps = Arc::new(OnceLock::<LiteralMaps>::new());
+-        if let Some(analysis) = analysis
+-            && max_values > 0
+-        {
+-            let maps = maps.clone();
+-            // This can't be done in a rayon task (including inside of `get`) because it can cause a
+-            // deadlock, since internally `solar` also uses rayon.
+-            let _ = std::thread::Builder::new().name("literal-collector".into()).spawn(move || {
+-                let _ = maps.get_or_init(|| {
+-                    let literals =
+-                        LiteralsCollector::process(&analysis, paths_config.as_ref(), max_values);
+-                    debug!(
+-                        words = literals.words.values().map(|set| set.len()).sum::<usize>(),
+-                        strings = literals.strings.len(),
+-                        bytes = literals.bytes.len(),
+-                        "collected source code literals for fuzz dictionary"
+-                    );
+-                    literals
+-                });
+-            });
+-        } else {
+-            maps.set(Default::default()).unwrap();
+-        }
+-        Self { maps }
++    pub fn new(literals: LiteralMaps) -> Self {
++        Self { maps: Arc::new(OnceLock::from(literals)) }
+     }
+ 
+     /// Returns a reference to the `LiteralMaps`.

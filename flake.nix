@@ -127,7 +127,8 @@
 
         # The evm2 engine, a static library in Rust, for the platform of the
         # given package set. Rust compiles for another one by itself, only the C
-        # and assembly in it need the compiler of that platform.
+        # and assembly in it need the compiler of that platform. It is built in
+        # evm2/, which takes the Foundry core from the folder beside it.
         evm2For = target: let
           triple = target.stdenv.hostPlatform.rust.rustcTarget;
           rust = pkgs.rust-bin.stable."1.101.0".minimal.override { targets = [ triple ]; };
@@ -135,18 +136,22 @@
         in (pkgs.makeRustPlatform { cargo = rust; rustc = rust; }).buildRustPackage {
           pname = "echidna-evm2";
           version = "0.1.0";
-          src = ./evm2;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./evm2 ./foundry-core ];
+          };
+          cargoRoot = "evm2"; # where its Cargo.lock is
           cargoLock.lockFile = ./evm2/Cargo.lock;
           nativeBuildInputs = [ pkgs.perl ]; # writes the assembly of keccak
           "CC_${variable}" = "${target.stdenv.cc}/bin/${target.stdenv.cc.targetPrefix}cc";
           "AR_${variable}" = "${target.stdenv.cc.bintools.bintools}/bin/${target.stdenv.cc.targetPrefix}ar";
           buildPhase = ''
             runHook preBuild
-            cargo rustc --release --offline --lib --crate-type staticlib --target ${triple} -j "$NIX_BUILD_CORES"
+            cargo rustc --manifest-path evm2/Cargo.toml --release --offline --lib --crate-type staticlib --target ${triple} -j "$NIX_BUILD_CORES"
             runHook postBuild
           '';
           installPhase = ''
-            install -D -m 644 target/${triple}/release/libechidna_evm2.a -t $out/lib
+            install -D -m 644 evm2/target/${triple}/release/libechidna_evm2.a -t $out/lib
           '';
           doCheck = false;
           dontStrip = true;

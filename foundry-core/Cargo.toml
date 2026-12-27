@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["core", "driver", "fuzz", "shim"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1

@@ -3,6 +3,7 @@ pub mod cheats;
 mod cores;
 pub mod coverage;
 mod ffi;
+pub mod probe;
 #[cfg(feature = "referee")]
 pub mod referee;
 mod stack;
@@ -81,9 +82,10 @@ impl std::error::Error for Unsupported {}
 #[derive(Default)]
 pub struct Patch(pub HashMap<Address, Account>);
 
+#[derive(Clone)]
 struct Db {
     base: Arc<Base>,
-    patch: Patch,
+    patch: Arc<Patch>,
     /// The value that was missing, for `Machine::run`: evm2 wraps errors beyond recognition.
     missing: Missing,
 }
@@ -643,6 +645,8 @@ pub struct Done {
     pub timestamp: U256,
     /// Unit and pc of the last instruction.
     pub last: (u32, u32),
+    /// Only filled by `Machine::call_probed`.
+    pub loaded: Vec<probe::Loaded>,
 }
 
 /// One worker's machine. Calls build on each other until `reset`.
@@ -655,7 +659,12 @@ pub struct Machine {
     watcher: Option<Box<Watcher>>,
     /// The changes of the last successful call.
     changes: Vec<Change>,
-    missing: Missing,
+    /// The changes of a successful call are not kept yet, see `Machine::call_probed`.
+    waiting: bool,
+    /// Watches the call beside `watcher`, see `Machine::call_probed`.
+    probe: Option<Box<dyn probe::Probe>>,
+    /// What `evm` reads from.
+    db: Db,
     /// A call is running.
     busy: Arc<AtomicBool>,
     /// Where the contracts run.
@@ -669,13 +678,13 @@ impl Machine {
         version.max_code_size = usize::MAX;
         version.max_initcode_size = usize::MAX;
         version.memory_limit = 1 << 30;
-        let missing = Missing::default();
+        let db = Db { base: base.clone(), patch: Arc::default(), missing: Missing::default() };
         let evm = Evm::<T>::new_with_execution_config(
             evm2::ExecutionConfig::for_spec_and_version(SpecId::OSAKA, version),
             SpecId::OSAKA,
             BlockEnv::<T>::default(),
             TxRegistry::new(),
-            evm2::evm::Db::new(Db { base: base.clone(), patch: Patch::default(), missing: missing.clone() }),
+            evm2::evm::Db::new(db.clone()),
             Precompiles::base(SpecId::OSAKA),
         );
         let watcher = Watcher {
@@ -701,7 +710,9 @@ impl Machine {
             counting: false,
             watcher: Some(Box::new(watcher)),
             changes: Vec::new(),
-            missing,
+            waiting: false,
+            probe: None,
+            db,
             busy: Default::default(),
             stack: stack::Stack::new(),
         }
@@ -709,8 +720,9 @@ impl Machine {
 
     /// Back to the starting state, except for what `patch` says.
     pub fn reset(&mut self, patch: Patch) {
-        self.evm.state_mut().clear_transaction_state();
-        self.evm.set_database(evm2::evm::Db::new(Db { base: self.base.clone(), patch, missing: self.missing.clone() }));
+        self.discard();
+        self.db.patch = Arc::new(patch);
+        self.evm.set_database(evm2::evm::Db::new(self.db.clone()));
     }
 
     fn watcher(&mut self) -> &mut Watcher {
@@ -737,9 +749,27 @@ impl Machine {
     /// Runs one call. On success its changes stay, otherwise nothing changes.
     /// With `ask` only the answer matters: no change, coverage or count stays.
     pub fn call(&mut self, block: Block, tx: Tx, ask: bool) -> Result<Done, Unsupported> {
+        assert!(!self.waiting, "keep or discard the last call first");
+        let result = self.attempt(block, &tx, ask, &|| None);
+        if !ask && result.as_ref().is_ok_and(|done| done.stop.is_success()) {
+            self.commit();
+        }
+        self.evm.state_mut().clear_transaction_state();
+        result
+    }
+
+    /// Runs one call and leaves its changes uncommitted. `probe` makes a new one for each run.
+    fn attempt(
+        &mut self,
+        block: Block,
+        tx: &Tx,
+        ask: bool,
+        probe: &dyn Fn() -> Option<Box<dyn probe::Probe>>,
+    ) -> Result<Done, Unsupported> {
         self.changes.clear();
         self.seen().before_call();
-        let mut result = self.run(block, &tx);
+        self.probe = probe();
+        let mut result = self.run(block, tx);
         // Inner frames stopped with an error where nobody watched. The call
         // runs again with every instruction of those frames watched, which
         // costs time only there. Nothing of the first run stays.
@@ -751,7 +781,8 @@ impl Machine {
             self.seen().undo();
             self.seen().twice += 1;
             self.evm.state_mut().clear_transaction_state();
-            result = self.run(block, &tx);
+            self.probe = probe();
+            result = self.run(block, tx);
             let watcher = self.watcher();
             watcher.find.clear();
             let same = watcher.lost.is_empty() && result.as_ref().is_ok_and(|done| (done.stop, done.gas_left) == first);
@@ -761,18 +792,19 @@ impl Machine {
         }
         match &result {
             Ok(_) if ask => self.seen().undo(),
-            Ok(done) if done.stop.is_success() => {
-                self.changes = changes(self.evm.state_mut());
-                self.evm.state_mut().commit_transaction();
-            }
             Ok(_) => {}
             Err(_) => self.seen().undo(),
         }
         if let (Ok(done), false) = (&result, ask) {
             self.seen().keep(done.stop == InstrStop::Revert);
         }
-        self.evm.state_mut().clear_transaction_state();
         result
+    }
+
+    /// Adds the changes of the call that just ran to the state.
+    fn commit(&mut self) {
+        self.changes = changes(self.evm.state_mut());
+        self.evm.state_mut().commit_transaction();
     }
 
     fn run(&mut self, block: Block, tx: &Tx) -> Result<Done, Unsupported> {
@@ -791,7 +823,7 @@ impl Machine {
         for precompile in (1..=0x11).chain([0x100]) {
             state.prewarm(&Address::from_word(U256::from(precompile).into()));
         }
-        self.missing.lock().unwrap().take();
+        self.db.missing.lock().unwrap().take();
         let lost = |_| Unsupported::Account(tx.target);
         let mut target = state.account(&tx.target).map_err(lost)?;
         let code = target.load_code().map_err(lost)?;
@@ -814,15 +846,27 @@ impl Machine {
             ..Default::default()
         };
         self.watcher().begin();
-        self.evm.set_inspector(self.watcher.take().expect("between calls"));
+        let watcher = self.watcher.take().expect("between calls");
+        let probed = self.probe.is_some();
+        match self.probe.take() {
+            None => self.evm.set_inspector(watcher),
+            Some(probe) => self.evm.set_inspector(probe::Both { watcher, probe }),
+        }
         let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
-        let watcher = self.watcher.insert(*self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above"));
+        let watcher = if probed {
+            let both = *self.evm.clear_inspector_as::<probe::Both>().expect("set above");
+            self.probe = Some(both.probe);
+            both.watcher
+        } else {
+            *self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above")
+        };
+        let watcher = self.watcher.insert(watcher);
         let logs = std::mem::take(&mut watcher.logs);
         watcher.accesses = None;
         if let Some(why) = watcher.abort.take() {
             return Err(why);
         }
-        if let Some(why) = self.missing.lock().unwrap().take() {
+        if let Some(why) = self.db.missing.lock().unwrap().take() {
             return Err(why);
         }
         let result = result.unwrap_or_else(|error| panic!("evm2 failed: {error}"));
@@ -841,6 +885,7 @@ impl Machine {
             number: env.number,
             timestamp: env.timestamp,
             last,
+            loaded: Vec::new(),
         })
     }
 

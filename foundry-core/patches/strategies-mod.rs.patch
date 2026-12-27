@@ -1,0 +1,13 @@
+--- a/fuzz/src/strategies/mod.rs
++++ b/fuzz/src/strategies/mod.rs
+@@ -1,3 +1,4 @@
++// Foundry code, changed for this module: see patches/ in foundry-core.
+ mod int;
+ pub use int::IntStrategy;
+ 
+@@ -26,4 +27,4 @@
+ pub use mutators::BoundMutator;
+ 
+ mod literals;
+-pub use literals::{EnumBounds, LiteralMaps, LiteralsCollector, LiteralsDictionary};
++pub use literals::{EnumBounds, LiteralMaps, LiteralsDictionary};

@@ -1,0 +1,24 @@
+--- a/fuzz/src/strategies/state.rs
++++ b/fuzz/src/strategies/state.rs
+@@ -1,3 +1,4 @@
++// Foundry code, changed for this module: see patches/ in foundry-core.
+ use crate::{
+     BasicTxDetails,
+     invariant::{
+@@ -991,7 +992,6 @@
+     use super::*;
+     use crate::strategies::LiteralMaps;
+     use alloy_json_abi::{Event, JsonAbi};
+-    use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
+     use foundry_evm_core::eip2935::HISTORY_STORAGE_ADDRESS;
+ 
+     fn account_with_code(raw: &'static [u8]) -> AccountInfo {
+@@ -1343,6 +1343,8 @@
+         assert!(dictionary.samples(&DynSolType::Uint(256)).is_none_or(|s| s.is_empty()));
+     }
+ 
++    // Changed from Foundry: needs storage layouts, which the copy does not have.
++    #[cfg(any())]
+     #[test]
+     fn dynamic_array_lengths_stay_untyped_storage_values() {
+         let storage = |label: &str, slot: &str, ty: &str| Storage {

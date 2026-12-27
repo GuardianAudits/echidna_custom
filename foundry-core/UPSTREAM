@@ -1,0 +1,28 @@
+Parts of Foundry, copied by vendor.sh and changed only by the files in patches/.
+
+repository: https://github.com/foundry-rs/foundry
+commit: bf772ffbbb78013ba8a568d47e013d5e41d2cf7e
+licence: MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE in this folder
+
+copied files: the function copy_all in vendor.sh
+changed files: patches/, one patch for each file
+rewritten beside Foundry's text: core/src, each block names its file and lines
+
+New commit of Foundry: write it above, run vendor.sh, repair the patches that fail, read the
+difference of the files that core/src names, run the tests.
+
+Known differences from Foundry:
+- shim/src/stand_ins.rs, find_by_deployed_code: wants equal code, Foundry accepts code that is 85% alike.
+  It only serves contracts created during a run, and the module does not make those targets.
+- no storage layout, so stored values enter the dictionary without a type (default forge does the same).
+- no literals read from the source; the host gives them in Build.literals, or leaves them empty.
+- more than 65,536 calls of a run rejected by vm.assume: Foundry stops the whole test with an error. The
+  interface has no error, so the module ends the run and keeps nothing of it: next_call gives None right
+  after a rejected call, which happens in no other case. Session::gave_up of the driver says it.
+- a call after which a check fails: Foundry looks at the check first, and does not count the state after
+  that call or save it (invariant/mod.rs:1478-1505). The module is told before the host checks, so it does.
+- the slots of a saved state, which only count against their common limit: here those with a value after
+  setUp and those written since; Foundry counts the slots in its cache.
+- calls that one target makes into another are not reused as calls of their own (corpus.rs:1449-1472), so
+  Wants::inner_calls is never set. It makes no difference with one target.
+- driver/src/session.rs: the machine does not take a payment from the sender, as Echidna does not. Senders never get poorer.

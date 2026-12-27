@@ -1,0 +1,23 @@
+[package]
+name = "foundry-evm-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# stands in for the six Foundry crates the copied files name, see the first lines of src/lib.rs
+foundry-shim = { path = "../shim" }
+
+alloy-dyn-abi = { version = "1.8.1", features = ["arbitrary", "eip712"] }
+alloy-json-abi = "1.8.1"
+alloy-primitives = { version = "1.8.1", features = ["serde", "getrandom", "arbitrary", "rlp", "rand", "map-foldhash", "map-indexmap"] }
+evm2 = { version = "1.0.0", default-features = false, features = ["std"] }
+eyre = "0.6"
+itertools = "0.15"
+parking_lot = "0.12"
+# exactly Foundry's: another version may draw other random numbers
+proptest = "~1.11.0"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
