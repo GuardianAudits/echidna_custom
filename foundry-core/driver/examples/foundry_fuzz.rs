@@ -5,7 +5,8 @@
 //! STATE.json: address -> { code, nonce, balance, storage }.
 //! INFO.txt: address of the contract with the checks, block number, time, chain id.
 //! BUILD.json: { "targets": [{ "address", "name", "abi", "only": [], "never": [] }], "senders": [],
-//!   "excluded_senders": [], "libraries": [], "words": { "uint256": [] }, "strings": [], "bytes": [] };
+//!   "excluded_senders": [], "libraries": [], "words": { "uint256": [] }, "strings": [], "bytes": [],
+//!   "enums": { "Contract.Kind": 3 } };
 //!   only "targets" is needed.
 //! --check: a function without arguments. It fails when it reverts or returns false. The fuzzer
 //!   stops when every check has failed.
@@ -92,7 +93,7 @@ fn build(v: &Value) -> Build {
             bytes: list(&v["bytes"], |s| hex::decode(text(s)).unwrap().into()),
         },
         fixtures: vec![],
-        enums: vec![],
+        enums: v["enums"].as_object().into_iter().flatten().map(|(name, values)| (name.clone(), values.as_u64().unwrap() as usize)).collect(),
     }
 }
 
