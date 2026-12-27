@@ -49,8 +49,9 @@ import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
-import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions)
+import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), markInitialCorpusReplayWorkerComplete)
+import Echidna.Types.Core (coreOf)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
@@ -86,6 +87,7 @@ instance Agent FuzzerAgent where
         corpus = agent.initialCorpus
         limit = agent.testLimit
         ref = agent.stateRef
+        core = coreOf env.cfg.campaignConf.cores workerId
 
         effectiveSeed = dict.defSeed + workerId
         effectiveGenDict = dict { defSeed = effectiveSeed }
@@ -94,6 +96,8 @@ instance Agent FuzzerAgent where
           { workerId
           , covSlot = agent.covSlot
           , genDict = effectiveGenDict
+          , core
+          , rules = rulesFor env.cfg.campaignConf core
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0

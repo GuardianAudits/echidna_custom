@@ -1,0 +1,121 @@
+-- | The kinds of fuzz worker, and the rules in which they differ. An 'Echidna'
+-- worker is what Echidna always had. A 'Medusish' worker chooses its calls,
+-- keeps its corpus and says what is new by the rules of Medusa
+-- (github.com/crytic/medusa, at commit 34c4a2d; its files are named in comments).
+module Echidna.Types.Core where
+
+import Control.Monad (foldM)
+import Data.Aeson (FromJSON(..), withText)
+import Data.List (intercalate)
+import Data.Text (Text)
+import Data.Text qualified as T
+
+data CoreKind = Echidna | Medusish
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+instance FromJSON CoreKind where
+  parseJSON = withText "kind of worker" $ \case
+    "echidna"  -> pure Echidna
+    "medusish" -> pure Medusish
+    other -> fail $ "cores: unknown kind of worker " <> show other <> ", known are echidna and medusish"
+
+-- | The kind of a fuzz worker: the list of the config file, again and again.
+coreOf :: [CoreKind] -> Int -> CoreKind
+coreOf [] _ = Echidna
+coreOf kinds worker = kinds !! (worker `mod` length kinds)
+
+-- | The kinds that a campaign has, each once.
+kindsIn :: [CoreKind] -> [CoreKind]
+kindsIn cores = filter (`elem` cores') [minBound ..]
+  where cores' = if null cores then [Echidna] else cores
+
+-- | When a call is chosen: all of a sequence before the first one runs, or
+-- each right before it runs, so that it can use what the calls before it returned.
+data Decide = SequenceFirst | CallByCall
+  deriving (Eq, Show)
+
+-- | What of a sequence goes into the corpus: all calls once, at its end, or
+-- after each call that found something the calls up to it.
+data Keep = AllCalls | UpToFinding
+  deriving (Eq, Show)
+
+-- | When a call has found something new.
+data NewRule = EchidnaNew | MedusaNew
+  deriving (Eq, Show)
+
+-- | How long a learned value stays in the dictionary: until there are too many
+-- of its type, or until the end of the sequence that learned it.
+data ValuesLive = Latest | OneSequence
+  deriving (Eq, Show)
+
+-- | How the value of an argument is made.
+data ValueRule = EchidnaValues | MedusaValues
+  deriving (Eq, Show)
+
+-- | How a sequence is put together from the corpus and fresh calls.
+data Build = EchidnaMutators | MedusaStrategies
+  deriving (Eq, Show)
+
+data Rules = Rules
+  { decide      :: !Decide
+  , keep        :: !Keep
+  , newRule     :: !NewRule
+  , valuesLive  :: !ValuesLive
+  , learnEvents :: !Bool
+    -- ^ Whether values of events go into the dictionary, not only returned ones
+  , values      :: !ValueRule
+  , arithmetic  :: !Bool
+    -- ^ Whether 'MedusaValues' may change an integer by a step of arithmetic
+  , freshShare  :: !Double
+    -- ^ The share of sequences that take no call from the corpus
+  , build       :: !Build
+  } deriving (Eq, Show)
+
+rulesOf :: CoreKind -> Rules
+rulesOf Echidna = Rules
+  { decide = SequenceFirst
+  , keep = AllCalls
+  , newRule = EchidnaNew
+  , valuesLive = Latest
+  , learnEvents = True
+  , values = EchidnaValues
+  , arithmetic = False
+  , freshShare = 0
+  , build = EchidnaMutators
+  }
+rulesOf Medusish = Rules
+  { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
+  , keep = UpToFinding        -- fuzzing/fuzzer_worker.go:382, fuzzing/corpus/corpus.go:372-415
+  , newRule = MedusaNew       -- fuzzing/coverage/coverage_tracer.go:129-273
+  , valuesLive = OneSequence  -- fuzzing/fuzzer_worker.go:328-338
+  , learnEvents = False       -- fuzzing/fuzzer_worker.go:375-378, only returned values
+  , values = MedusaValues     -- fuzzing/valuegeneration/generator_mutational.go:149-189
+  , arithmetic = True         -- fuzzing/valuegeneration/generator_mutational.go:116-145
+  , freshShare = 0.3          -- fuzzing/fuzzer.go:916
+  , build = MedusaStrategies  -- fuzzing/fuzzer_worker_sequence_generator.go:376-480
+  }
+
+-- | The names for `switchesOff`. Each sets one rule back to that of an
+-- 'Echidna' worker, to measure what the rule is worth.
+switches :: [(Text, Rules -> Rules)]
+switches =
+  [ ("callByCall",       \rules -> rules { decide = echidna.decide })
+  , ("upToFinding",      \rules -> rules { keep = echidna.keep })
+  , ("medusaNew",        \rules -> rules { newRule = echidna.newRule })
+  , ("oneSequence",      \rules -> rules { valuesLive = echidna.valuesLive })
+  , ("noEvents",         \rules -> rules { learnEvents = echidna.learnEvents })
+  , ("medusaValues",     \rules -> rules { values = echidna.values })
+  , ("arithmetic",       \rules -> rules { arithmetic = echidna.arithmetic })
+  , ("freshShare",       \rules -> rules { freshShare = echidna.freshShare })
+  , ("medusaStrategies", \rules -> rules { build = echidna.build })
+  ]
+  where echidna = rulesOf Echidna
+
+-- | The rules without these, or what is wrong with the names.
+switchesOff :: [Text] -> Rules -> Either String Rules
+switchesOff names rules = foldM switchOff rules names
+  where
+  switchOff before name = case lookup name switches of
+    Just off -> Right (off before)
+    Nothing -> Left $ "switchesOff: unknown rule " <> show name <> ", known are "
+      <> intercalate ", " (T.unpack . fst <$> switches)

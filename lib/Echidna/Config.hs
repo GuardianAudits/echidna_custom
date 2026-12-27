@@ -7,7 +7,7 @@ import Data.Aeson
 import Data.Aeson.KeyMap (keys)
 import Data.Bool (bool)
 import Data.ByteString qualified as BS
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (isPrefixOf)
 import Data.Yaml qualified as Y
@@ -21,6 +21,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
+import Echidna.Types.Core (CoreKind(..), rulesOf, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -148,7 +149,11 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
         <*> engine
         <*> v ..:? "engineCheck" ..!= 1000
+        <*> v ..:? "cores" ..!= []
+        <*> medusishRules
         where
+        medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
+          either fail pure $ switchesOff off (rulesOf Medusish)
         engine = v ..:? "engine" >>= \case
           Nothing                -> pure $ if Evm2.available then FastEvm else Hevm
           Just ("hevm" :: String) -> pure Hevm
@@ -229,6 +234,15 @@ instance FromJSON EConfigWithUsage where
         Just "none"             -> pure . Just . NonInteractive $ None
         Nothing -> pure Nothing
         _ -> fail "Unrecognized format type (should be text, json, or none)")
+
+-- | What a campaign with 'Medusish' workers cannot have yet, if it has it.
+checkCores :: EConfig -> Either String ()
+checkCores cfg
+  | Medusish `notElem` conf.cores = Right ()
+  | conf.engine == Hevm = Left "medusish workers need engine: evm2"
+  | isJust cfg.clusterConf = Left "medusish workers do not work in a cluster yet"
+  | otherwise = Right ()
+  where conf = cfg.campaignConf
 
 -- | Default address for the property test sender.
 defaultPsender :: Addr

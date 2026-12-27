@@ -7,6 +7,7 @@ import Tests.Cheat (cheatTests)
 import Tests.Cluster (clusterTests)
 import Tests.Compile (compilationTests)
 import Tests.Config (configTests)
+import Tests.Cores (coreTests)
 import Tests.Coverage (coverageTests)
 import Tests.Dictionary (dictionaryTests)
 import Tests.Encoding (encodingJSONTests)
@@ -39,6 +40,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , seedTests
            , integrationTests
            , valuesTests
+           , coreTests
            , coverageTests
            , logicalCoverageTests
            , sourceMappingTests

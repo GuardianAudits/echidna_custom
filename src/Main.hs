@@ -112,6 +112,7 @@ fuzz opts@Options{..} = do
 
   forM_ cfg.clusterConf $ \cluster ->
     checkCluster cfg cluster >>= either (die . ("cluster: " <>)) pure
+  either (die . ("cores: " <>)) pure $ checkCores cfg
 
   printProjectName cfg.projectName
 

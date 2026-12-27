@@ -14,6 +14,7 @@ import EVM.ABI (AbiValue(..))
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
+import Echidna.Types.Core (CoreKind(..), Rules, rulesOf)
 import Echidna.Types.Engine (Engine)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
@@ -187,6 +188,10 @@ data CampaignConf = CampaignConf
   , engineCheck :: Int
     -- ^ With evm2: every how many sequences a worker runs one in hevm as
     -- well and compares. 0 for never.
+  , cores :: [CoreKind]
+    -- ^ The kinds of the fuzz workers, see 'coreOf'. Empty: all are 'Echidna'.
+  , medusishRules :: Rules
+    -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
   }
 
 -- | The state of a fuzzing campaign.
@@ -197,6 +202,11 @@ data WorkerState = WorkerState
     -- ^ Index of this agent's private coverage slot in 'Env.coverageSlots'
   , genDict     :: !GenDict
     -- ^ Generation dictionary
+  , core        :: !CoreKind
+    -- ^ The kind of this worker, which says whose corpus it uses. The symbolic
+    -- worker counts as 'Echidna'.
+  , rules       :: !Rules
+    -- ^ How this worker chooses calls and what it keeps
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -222,6 +232,8 @@ initialWorkerState =
   WorkerState { workerId = 0
               , covSlot = 0
               , genDict = emptyDict
+              , core = Echidna
+              , rules = rulesOf Echidna
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0
@@ -269,6 +281,12 @@ defaultLogicalCoverageMaxSamples = 20
 
 defaultLogicalCoverageMaxDepth :: Int
 defaultLogicalCoverageMaxDepth = 2
+
+-- | The rules of a fuzz worker.
+rulesFor :: CampaignConf -> CoreKind -> Rules
+rulesFor conf = \case
+  Echidna -> rulesOf Echidna
+  Medusish -> conf.medusishRules
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,

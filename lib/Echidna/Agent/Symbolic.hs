@@ -50,6 +50,7 @@ import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), getNFuzzWorkers)
 import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Core (CoreKind(..), rulesOf)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), SymbolicCmd(..), FuzzerCmd(..), BroadcastMsg(NewCoverageInfo))
 import qualified Echidna.Types.InterWorker as InterWorker
 import Echidna.Types.Random (rElem)
@@ -94,6 +95,8 @@ instance Agent SymbolicAgent where
           { workerId
           , covSlot = agent.covSlot
           , genDict = effectiveGenDict
+          , core = Echidna
+          , rules = rulesOf Echidna
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0
