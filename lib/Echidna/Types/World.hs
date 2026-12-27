@@ -34,6 +34,6 @@ data MedusaFunctions = MedusaFunctions
     -- ^ Also the pure ones
   , fallbacks  :: SignatureMap
   , properties :: Set SolSignature
-    -- ^ In none of the groups: they are not chosen but asked after every call
+    -- ^ In none of the maps: they are not chosen but asked after every call
   }
   deriving Show

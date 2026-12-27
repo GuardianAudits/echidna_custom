@@ -296,7 +296,7 @@ coreTests = testGroup "Kinds of workers"
       let chosenBy rules = asWorker rules campaign $
             map nameIn <$> replicateM 40000 (genTx env.world vm.env.contracts)
           nameIn tx = case tx.call of { SolCall (name, _) -> name; other -> error $ show other }
-          changing = Set.fromList ["add", "take", "invariant_returnsNothing", "invariant_takes"]
+          changing = Set.fromList ["add", "take", "invariant_returnsNothing", "invariant_takes", "optimize_takes", "optimize_unsigned"]
           views = Set.fromList ["look", "same"]
           properties = Set.fromList ["invariant_true", "invariant_false", "invariant_reverts", "invariant_asserts"]
       chosen <- chosenBy $ rulesOf Medusish
@@ -304,7 +304,7 @@ coreTests = testGroup "Kinds of workers"
       -- 40 are expected
       let ofViews = length $ filter (`Set.member` views) chosen
       assertBool (show ofViews <> " calls of views") $ ofViews > 15 && ofViews < 75
-      Set.fromList <$> chosenBy (rulesOf Echidna) >>= (@?= changing <> views <> properties)
+      Set.fromList <$> chosenBy (rulesOf Echidna) >>= (@?= changing <> views <> properties <> Set.fromList ["optimize_n"])
       -- a contract that has only views is fuzzed with these
       let onlyViews = env.world { medusaFunctions = env.world.medusaFunctions { changing = mempty } }
       few <- asWorker (rulesOf Medusish) campaign $ replicateM 100 $ genTx onlyViews vm.env.contracts
@@ -312,7 +312,7 @@ coreTests = testGroup "Kinds of workers"
   , testCase "properties are asked after every call" $ do
       let failures contract engine kind = do
             campaign@(env, _, _) <- prepareFile "cores/Properties.sol" 7 contract engine $ \conf ->
-              conf { cores = [kind], workers = Just 1, testLimit = 3000, shrinkLimit = 0 }
+              conf { cores = [kind], workers = Just 1, testLimit = 20000, shrinkLimit = 0 }
             fuzzAs 0 campaign
             tests <- filter didFail <$> mapM readIORef env.testRefs
             pure $ Map.fromList [ (name, reproducer) | EchidnaTest { testType = AssertionTest _ (name, _) _, reproducer } <- tests ]

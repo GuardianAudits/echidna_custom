@@ -487,7 +487,7 @@ mkWorld SolConf{sender, testMode} mainContract sigMap maybeContract slitherInfo 
            , eventMap
            }
 
--- | Who is in which group. Only in assertion mode a property is a test of its own
+-- | Who is in which group; a function that gives a value to optimize is in none. Only in assertion mode a property is a test of its own
 -- and can be asked, see 'Echidna.Types.Test.AssertionTest'.
 groupFunctions :: TestMode -> SolcContract -> [SolcContract] -> SignatureMap -> MedusaFunctions
 groupFunctions testMode mainContract contracts callable = MedusaFunctions
@@ -497,10 +497,17 @@ groupFunctions testMode mainContract contracts callable = MedusaFunctions
   , properties
   }
   where
-  those wanted = Map.mapMaybeWithKey (\hash -> NE.nonEmpty . NE.filter (wanted hash)) callable
+  those wanted = Map.mapMaybeWithKey (\hash -> NE.nonEmpty . NE.filter (\sig -> not (isOptimization hash sig) && wanted hash sig)) callable
   isView hash sig = any (Set.member sig) (Map.lookup hash viewsOf)
   viewsOf = Map.fromList
     [ (contract.runtimeCodehash, Set.fromList [ signatureOf m | m <- Map.elems contract.abiMap, m.mutability `elem` [View, Pure] ])
+    | contract <- contracts ]
+  -- Tests of another mode, which is on by default in Medusa: fuzzing/utils/fuzz_method_utils.go:14-29, :66-70
+  isOptimization hash sig = any (Set.member sig) (Map.lookup hash optimizationsOf)
+  optimizationsOf = Map.fromList
+    [ (contract.runtimeCodehash, Set.fromList
+        [ signatureOf m | m <- Map.elems contract.abiMap
+        , "optimize_" `T.isPrefixOf` m.name, null m.inputs, (snd <$> m.output) == [AbiIntType 256] ])
     | contract <- contracts ]
   isProperty hash sig = hash == mainContract.runtimeCodehash && Set.member sig properties
   -- fuzzing/utils/fuzz_method_utils.go:33-49, with the prefix that its users set
