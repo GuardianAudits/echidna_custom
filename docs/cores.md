@@ -54,7 +54,7 @@ log name what is left out and what is asked.
 | `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
 | `foundryLiteralsFrom` | `[]` | more folders whose numbers, strings and constants become arguments |
-| `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then |
+| `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it |
 | `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
 
 To compare a foundry worker with `forge` itself, give both the same length of a

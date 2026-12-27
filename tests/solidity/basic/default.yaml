@@ -194,7 +194,8 @@ callTestFunctions: false
 #tested contract. These folders are taken as well,
 #for example ["contracts", "node_modules/@protocol/core"]
 foundryLiteralsFrom: []
-#whether foundry workers begin sequences at states that earlier ones left
+#how many of the foundry workers begin sequences at states that earlier ones left: true
+#for all, false for none, or a number. They are spread over the workers
 foundrySavedStates: true
 #whether the time and block that a call set with vm.warp or vm.roll stay when it
 #reverts, as in Foundry, for the next call of a foundry worker. They become part of its

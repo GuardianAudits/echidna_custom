@@ -202,8 +202,8 @@ data CampaignConf = CampaignConf
     -- ^ Whether the other kinds of workers call functions named like a test, see 'isEntryPoint'
   , foundryLiteralsFrom :: [FilePath]
     -- ^ More folders whose numbers and strings 'Foundry' workers use, see 'projectCode'
-  , foundrySavedStates :: Bool
-    -- ^ Whether a 'Foundry' worker begins runs at states that earlier runs left
+  , foundrySavedStates :: Int
+    -- ^ How many of the 'Foundry' workers begin runs at states that earlier runs left
   , foundryKeepsTimeOfReverts :: Bool
     -- ^ Whether the time that a reverted call set stays for the next call of a 'Foundry' worker
   }

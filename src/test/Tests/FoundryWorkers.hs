@@ -251,8 +251,11 @@ foundryWorkerTests = testGroup "Foundry workers"
       case result of
         Shortened { txs = short } -> assertBool (show (length short, used)) $ length short < 300 && used <= 2000
         NotMinimized why -> assertFailure (show (why, used))
+  , testCase "the workers that begin at saved states are spread" $
+      [ [ place | place <- [0 .. count - 1], usesSavedStates wanted count place ] | (wanted, count) <- [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4), (maxBound, 3), (3, 8), (1, 1), (0, 1)] ]
+        @?= [[], [0], [0, 2], [0, 2, 3], [0 .. 3], [0 .. 2], [0, 3, 6], [0], []]
   , withCores "without saved states every run begins after setUp" $ do
-      (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = False }
+      (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = 0 }
       (.savedStates) <$> state.coreNumbers @?= Just 0
       failures env >>= (@?= [])
   , withCores "the time of a reverted call stays for the next one, if wanted" $

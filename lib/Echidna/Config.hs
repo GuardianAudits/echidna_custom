@@ -156,11 +156,16 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "foundryCallsViews"
         <*> v ..:? "callTestFunctions" ..!= False
         <*> v ..:? "foundryLiteralsFrom" ..!= []
-        <*> v ..:? "foundrySavedStates" ..!= True
+        <*> savedStates
         <*> v ..:? "foundryKeepsTimeOfReverts" ..!= False
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
+        savedStates = v ..:? "foundrySavedStates" >>= \case
+          Nothing -> pure maxBound
+          Just (Bool on) -> pure $ if on then maxBound else 0
+          Just other -> lift (parseJSON other) >>= \n ->
+            if n >= 0 then pure n else fail "foundrySavedStates: true, false, or a number of workers"
         engine = v ..:? "engine" >>= \case
           Nothing                -> pure $ if Evm2.available then FastEvm else Hevm
           Just ("hevm" :: String) -> pure Hevm

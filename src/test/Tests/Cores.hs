@@ -65,6 +65,10 @@ coreTests = testGroup "Kinds of workers"
       switchesOff (fst <$> switches) (rulesOf Medusish) @?= Right (rulesOf Echidna)
       wrong "cores: [medusa]" "unknown kind of worker"
       wrong "switchesOff: [arithmetics]" "unknown rule"
+  , testCase "how many foundry workers use saved states" $ do
+      forM_ [("", maxBound), ("true", maxBound), ("false", 0), ("3", 3)] $ \(yaml, wanted) ->
+        right ("foundrySavedStates: " <> yaml) >>= \conf -> conf.campaignConf.foundrySavedStates @?= wanted
+      wrong "foundrySavedStates: -1" "a number of workers"
   , testCase "what other kinds of workers cannot have is refused" $ do
       let refused yaml = either id (const "nothing") . checkCores <$> right yaml
       refused "cores: [echidna, medusish]" >>= (@?= "medusish workers are not finished yet")

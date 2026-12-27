@@ -28,6 +28,7 @@ module Echidna.Foundry
   , calldataOf
   , onlyCalls
   , longer
+  , usesSavedStates
   ) where
 
 import Control.Exception (bracket, throwIO)
@@ -213,7 +214,7 @@ settings env number seed =
   . (1 :) . num txConf.maxValue
   . limit 64 txConf.maxGasprice
   . nothing . nothing . nothing -- how much the dictionary holds: Foundry's limits
-  . flag conf.foundrySavedStates . no . no -- calls between contracts, rejected calls
+  . flag (usesSavedStates conf.foundrySavedStates count place) . no . no -- calls between contracts, rejected calls
   . word 0                      -- values to make as large as possible
   where
     txConf = env.cfg.txConf
@@ -244,6 +245,13 @@ functionsWithoutFallback env vm addr = do
 
 selectorOf :: ByteString -> FunctionSelector
 selectorOf = FunctionSelector . BS.foldl' (\n b -> n * 256 + fromIntegral b) 0 . BS.take 4
+
+-- | Whether this one of so many foundry workers begins runs at saved states, if so
+-- many of them shall. They are spread evenly, and the first worker is always among
+-- them. It is the one that looks at compared values. With four workers and two that
+-- use states, the last one is not: it makes more new sequences than the others.
+usesSavedStates :: Int -> Int -> Int -> Bool
+usesSavedStates wanted count place = wanted >= count || place * wanted `mod` count < wanted
 
 -- | The number of a foundry worker among those of its kind, and how many there are.
 placeOf :: Env -> Int -> (Int, Int)
