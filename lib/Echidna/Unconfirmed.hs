@@ -37,7 +37,7 @@ import UnliftIO.Exception (tryAny)
 import EVM.Types (FrameState(..), Memory(..), VM(..), VMResult, VMType(Concrete))
 
 import Echidna.Evm2 (callName, countNote, noteCause, sameOutcome)
-import Echidna.Exec (execTx)
+import Echidna.Exec (execTxOrThrow)
 import Echidna.Minimize.Replay (execFast, newQueriesWithFFI, privateEnv)
 import Echidna.Onchain (showError)
 import Echidna.Types.Campaign (CampaignConf(..))
@@ -70,7 +70,7 @@ data Dispute = Dispute
 runInHevm :: Env -> VM Concrete -> [Tx] -> IO Run
 runInHevm env vm txs = do
   private <- privateEnv env
-  runWith env (\v tx -> runReaderT (execTx v tx) private) vm txs
+  runWith env (\v tx -> runReaderT (execTxOrThrow v tx) private) vm txs
 
 runWith :: Env -> (VM Concrete -> Tx -> IO End) -> VM Concrete -> [Tx] -> IO Run
 runWith env run = go 1

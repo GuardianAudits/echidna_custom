@@ -38,6 +38,7 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.World (World(..))
+import Echidna.UI.Report (ppTroubles)
 import Echidna.Config (defaultConfig)
 import Tests.Cores (prepare, prepareFor)
 
@@ -184,6 +185,15 @@ foundryWorkerTests = testGroup "Foundry workers"
       (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = False }
       (.savedStates) <$> state.coreNumbers @?= Just 0
       failures env >>= (@?= [])
+  , withCores "a call that hevm cannot run ends no worker" $
+      forM_ [(FastEvm, [Foundry]), (FastEvm, []), (Hevm, [])] $ \(engine, cores) -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "Precompiled" engine $ \conf -> (alone Foundry conf) { cores, shrinkLimit = 0 }
+        state <- agent env vm dict { defSeed = 1 } [] 5000
+        stopped <- readIORef env.hevmStopped
+        assertBool ("only " <> show stopped <> " calls") $ stopped > 100
+        forM_ state.coreNumbers $ \numbers -> numbers.calls @?= state.ncalls - state.ncallseqs
+        ppTroubles env [state, state { workerId = 3, diedOf = Just "no memory" }]
+          >>= (@?= ", calls hevm cannot run: " <> show stopped <> ", DEAD WORKERS: 3 (no memory)")
   , withCores "makes a value large" $ do
       let large env = do
             values <- traverse (fmap (.value) . readIORef) env.testRefs

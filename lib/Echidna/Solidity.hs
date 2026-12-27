@@ -43,7 +43,7 @@ import Echidna.ABI
   ( encodeSig, encodeSigWithName, hashSig, fallback
   , commonTypeSizes, mkValidAbiInt, mkValidAbiUInt )
 import Echidna.Deploy (deployContracts, deployBytecodes)
-import Echidna.Exec (execTx, execTxWithCov, initialVM)
+import Echidna.Exec (execTxOrThrow, execTxWithCov, initialVM)
 import Echidna.Solidity.Foundry
   (FoundryBuild(..), compilerIdsFor, readFoundryBuilds, restoreImmutableReferences)
 import Echidna.SourceAnalysis.Slither
@@ -295,7 +295,7 @@ loadSpecified env mainContract cs = do
                     unlimitedGasPerBlock
                     (fromIntegral solConf.balanceContract)
                     (0, 0)
-      deployment = if coverageEnabled then snd <$> runStateT (execTxWithCov env.deploymentSlot deployTx) vm2 else snd <$> execTx vm2 deployTx
+      deployment = if coverageEnabled then snd <$> runStateT (execTxWithCov env.deploymentSlot deployTx) vm2 else snd <$> execTxOrThrow vm2 deployTx
 
     vm3 <- deployment
     let deployTrace = applyAnsiColor env.useColor (showTraceTree env.dapp vm3)
@@ -311,7 +311,7 @@ loadSpecified env mainContract cs = do
     -- Run setUp function
     let
       abi = Map.elems mainContract.abiMap <&> \method -> (method.name, snd <$> method.inputs)
-      transaction = execTx vm3 $ uncurry basicTx
+      transaction = execTxOrThrow vm3 $ uncurry basicTx
                                            setUpFunction
                                            solConf.deployer
                                            solConf.contractAddr

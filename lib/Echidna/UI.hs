@@ -24,7 +24,7 @@ import Graphics.Vty.Input.Events
 import System.Console.ANSI (hNowSupportsANSI)
 import System.Signal
 import UnliftIO
-  ( atomically, MonadUnliftIO, IORef, newIORef, readIORef, hFlush, stdout , writeIORef, timeout)
+  ( atomically, MonadUnliftIO, IORef, newIORef, modifyIORef', readIORef, hFlush, stdout , writeIORef, timeout)
 import UnliftIO.Concurrent hiding (killThread, threadDelay)
 
 import EVM.Fetch qualified
@@ -52,7 +52,7 @@ import Echidna.Types.Tx (Tx)
 import Echidna.Types.Worker
 import Echidna.UI.Report
 import Echidna.UI.Widgets
-import Echidna.Utility (timePrefix, getTimestamp)
+import Echidna.Utility (firstLine, timePrefix, getTimestamp)
 import Echidna.Worker (getNWorkers, workerIDToType, pushCampaignEvent)
 
 data UIEvent =
@@ -280,6 +280,9 @@ ui vm dict initialCorpus cliSelectedContract = do
 
       case maybeStopReason of
         Just stopReason -> do
+          case stopReason of
+            Crashed why -> modifyIORef' stateRef $ \worker -> worker { workerId, diedOf = Just $ firstLine why }
+            _ -> pure ()
           -- When a fuzz worker is interrupted by timeout, tests may not have
           -- finished shrinking. Run a shrink-only pass outside the timeout
           -- using the same agent loop (testLimit=0 means no fuzzing, only shrink).
@@ -478,6 +481,8 @@ statusLine env states lastUpdateRef = do
   clusterPart <- maybe (pure "") (fmap (", " <>) . clusterStatus) env.cluster
   breaksPart <- maybe (pure "") (fmap ((", " <>) . unpack) . atomically . breakSummary) env.breakCollector
 
+  troubles <- ppTroubles env states
+
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)
     <> ", fuzzing: " <> show totalCalls <> "/" <> show env.cfg.campaignConf.testLimit
     <> ", values: " <> show ((.value) <$> filter isOptimizationTest tests)
@@ -489,3 +494,4 @@ statusLine env states lastUpdateRef = do
     <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)
     <> clusterPart
     <> breaksPart
+    <> troubles

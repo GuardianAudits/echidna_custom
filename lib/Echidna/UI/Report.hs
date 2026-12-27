@@ -6,7 +6,7 @@ import Data.Foldable (toList)
 import Data.IORef (readIORef, atomicModifyIORef')
 import Data.List (intercalate, nub)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, fromJust, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromJust, fromMaybe, isNothing, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
 import Data.Text (Text, unpack)
 import Data.Text qualified as T
@@ -192,6 +192,15 @@ ppCorpusSizes env = case kindsIn env.cfg.campaignConf.cores of
   kinds -> intercalate " + " <$> traverse (\kind -> (<> " " <> nameOf kind) . show <$> size kind) kinds
   where size = fmap corpusSize . readIORef . corpusFor env
 
+-- | The workers that ended with an error, and the calls that hevm could not run.
+-- It stands at the end of the status line, where @--cluster-status@ reads it.
+ppTroubles :: Env -> [WorkerState] -> IO String
+ppTroubles env workerStates = do
+  stopped <- readIORef env.hevmStopped
+  let dead = [ show worker.workerId <> " (" <> why <> ")" | worker <- workerStates, Just why <- [worker.diedOf] ]
+  pure $ (if stopped == 0 then "" else ", calls hevm cannot run: " <> show stopped)
+    <> (if null dead then "" else ", DEAD WORKERS: " <> intercalate ", " dead)
+
 -- | What the cores of the foundry workers say, all together, if there are any.
 -- Their corpus is the one they fuzz with, not the files.
 ppFoundryCores :: Env -> [WorkerState] -> Maybe String
@@ -206,7 +215,7 @@ ppFoundryCores env workerStates
   where
     conf = env.cfg.campaignConf
     workers = length $ filter ((== Foundry) . coreOf conf.cores) [0 .. getNFuzzWorkers conf - 1]
-    cores = mapMaybe (.coreNumbers) workerStates
+    cores = mapMaybe (.coreNumbers) $ filter (isNothing . (.diedOf)) workerStates
     total field = show $ sum $ field <$> cores
     -- each has its own, with much the same in it
     most field = show $ maximum $ 0 : (field <$> cores)

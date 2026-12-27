@@ -17,6 +17,8 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Fixed
 
+* A call that hevm cannot run, for example one to the precompiled contracts 0x0b to 0x11, no longer ends the worker, of any kind and with both engines. It counts as reverted. The log tells it at the 1st, 10th, 100th... time and the status line has their number: `calls hevm cannot run`. A failure that hevm cannot confirm for that reason is kept in the folder `unconfirmed`. In the constructor and `setUp` it is an error as before
+* A worker that ended with an error is named at the end of the status line, with the error: `DEAD WORKERS: 3 (...)`. `--cluster-status` shows it beside the state of the shard
 * A failure that only hevm sees is reported with evm2 too, when the sequence is one of those that run in hevm as well. Before, it was at most a line about the difference
 * An error of hevm while it confirms a failure no longer ends the worker: the failure counts as not confirmed, the sequence is kept, and the worker goes on
 * No part of an RPC address is shown in warnings and errors. Before, the warning about a retry had the host, and the user and key in front of it

@@ -240,6 +240,8 @@ data WorkerState = WorkerState
     -- ^ Of a foundry worker, after its last run
   , startFile   :: !(Maybe FilePath)
     -- ^ The file of the start corpus that is being replayed
+  , diedOf      :: !(Maybe String)
+    -- ^ The error that ended this worker
   , nowRunning  :: !(Maybe Text)
     -- ^ Who runs the sequence of now and where it is from, for messages about
     -- what it finds. Nothing when the config names no kinds of workers
@@ -271,6 +273,7 @@ initialWorkerState =
               , core = Echidna
               , rules = rulesOf Echidna
               , coreNumbers = Nothing
+              , diedOf = Nothing
               , startFile = Nothing
               , nowRunning = Nothing
               , newCoverage = False

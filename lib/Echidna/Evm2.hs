@@ -24,6 +24,7 @@ module Echidna.Evm2
   , noteCause
   , noteChecked
   , noteTotals
+  , revertedTo
   , countNote
   , callName
   ) where
@@ -306,6 +307,17 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
       . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
       . bytes (forceBuf ready.state.calldata) . ((if evm2.reports == OnlyAnswer then 2 else if forget then 1 else 0) :)
 
+-- | The state after a reverted call: that before it, but later. What the call was
+-- and how it ended stays, the tests look at it. 'ready' is the 'VM' that was set
+-- up for the call.
+revertedTo :: VM Concrete -> VM Concrete -> VMResult Concrete -> VM Concrete
+revertedTo vm ready result = vm
+  & #block .~ ready.block
+  & #result ?~ result
+  & #state % #calldata .~ ready.state.calldata
+  & #state % #callvalue .~ ready.state.callvalue
+  & #state % #codeContract .~ ready.state.codeContract
+
 data NoAnswer
   = Missing (IO ()) -- ^ Do this and run the call again
   | Refused String
@@ -335,14 +347,9 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
                     & #env .~ vm.env
                     & #env % #contracts .~ contracts
         after
-          | reverted = vm
-              & #block .~ ready.block
-              & #result ?~ result
+          | reverted = revertedTo vm ready result
               & #logs .~ end.logs
               & #burned .~ end.burned
-              & #state % #calldata .~ ready.state.calldata
-              & #state % #callvalue .~ ready.state.callvalue
-              & #state % #codeContract .~ ready.state.codeContract
           | otherwise = end & #block % #number .~ Lit number & #block % #timestamp .~ Lit timestamp
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)

@@ -15,7 +15,7 @@ import EVM.Solidity
 import EVM.Types hiding (Env)
 
 import Echidna.Events (extractEvents)
-import Echidna.Exec (execTx, execTxWithCov)
+import Echidna.Exec (execTxOrThrow, execTxWithCov)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Solidity (SolException(..))
@@ -53,7 +53,7 @@ deployBytecodes' cs src initialVM = foldM deployOne initialVM cs
     coverageEnabled <- asks (.cfg.campaignConf.coverageEnabled)
     slot <- asks (.deploymentSlot)
     let deployTx = createTx (bytecode <> zeros) src dst unlimitedGasPerBlock (0, 0)
-    vm' <- if coverageEnabled then snd <$> runStateT (execTxWithCov slot deployTx) vm else snd <$> execTx vm deployTx
+    vm' <- if coverageEnabled then snd <$> runStateT (execTxWithCov slot deployTx) vm else snd <$> execTxOrThrow vm deployTx
     case vm'.result of
       Just (VMSuccess _) -> pure vm'
       _ -> do

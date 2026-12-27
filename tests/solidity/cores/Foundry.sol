@@ -144,3 +144,17 @@ contract Reserved {
     function invariant_small() external returns (bool) { assert(sum == 0); return true; }
     function invariant_view() external view { assert(sum == 0); }
 }
+
+// Calls that no engine here can run: evm2 leaves them to hevm because it does not
+// know the cheatcode, and hevm lacks some of the precompiled contracts.
+contract Precompiled {
+    address constant vm = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    uint256 count;
+
+    function ask(uint8 n) external {
+        address(uint160(n % 0x11 + 1)).call("");
+        vm.call(abi.encodeWithSignature("noSuchCheatcode()"));
+    }
+    function plain() external { count++; }
+    function boom() external { assert(count < 100); }
+}

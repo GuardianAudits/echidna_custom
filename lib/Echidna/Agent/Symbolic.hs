@@ -99,6 +99,7 @@ instance Agent SymbolicAgent where
           , rules = rulesOf Echidna
           , coreNumbers = Nothing
           , startFile = Nothing
+          , diedOf = Nothing
           , nowRunning = Nothing
           , newCoverage = False
           , ncallseqs = 0

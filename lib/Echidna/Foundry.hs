@@ -64,7 +64,7 @@ import Echidna.ABI qualified as Echidna (abiCalldata)
 import Echidna.Evm2 (startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
-import Echidna.Exec (execTx)
+import Echidna.Exec (execTxOrThrow)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.SourceMapping (lookupUsingCodehash)
@@ -193,7 +193,7 @@ functionsWithoutFallback env vm addr = do
       missing = head' [ n | n <- [maxBound :: Word32, maxBound - 1 ..], Set.notMember (FunctionSelector n) own ]
       calldata = BS.pack [ fromIntegral (missing `shiftR` bits) | bits <- [24, 16, 8, 0] ]
       probe = (basicTx "" [] (head' $ toList env.world.senders) addr env.cfg.txConf.txGas (0, 0)) { call = SolCalldata calldata }
-  (result, _) <- runReaderT (execTx vm probe) env
+  (result, _) <- runReaderT (execTxOrThrow vm probe) env
   pure $ case (source, result) of
     (Just _, VMFailure (Revert (ConcreteBuf ""))) -> Just (addr, own)
     _ -> Nothing

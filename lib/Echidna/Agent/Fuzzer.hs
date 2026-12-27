@@ -104,6 +104,7 @@ instance Agent FuzzerAgent where
           , rules = rulesFor env.cfg.campaignConf core
           , coreNumbers = Nothing
           , startFile = Nothing
+          , diedOf = Nothing
           , nowRunning = Nothing
           , newCoverage = False
           , ncallseqs = 0

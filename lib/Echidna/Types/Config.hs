@@ -230,6 +230,8 @@ data Env = Env
   -- coverage maps must not have it: it reports each place only once.
   , evm2 :: Maybe Evm2
 
+  -- | How many calls hevm could not run, see 'Echidna.Exec.unlessHevmStops'.
+  , hevmStopped :: IORef Int
   -- | Set when this process is a shard of a cluster.
   , cluster :: Maybe ClusterEnv
   -- | Set in a cluster, and for a run whose breaks are compared with one.

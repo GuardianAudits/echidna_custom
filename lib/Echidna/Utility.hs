@@ -1,5 +1,7 @@
 module Echidna.Utility where
 
+import Data.Char (isSpace)
+import Data.List (find)
 import Control.Monad (unless)
 import Control.Monad.Catch (bracket)
 import Data.String.AnsiEscapeCodes.Strip.Text (stripAnsiEscapeCodes)
@@ -44,3 +46,7 @@ withCurrentDirectory dir action =
   bracket getCurrentDirectory setCurrentDirectory $ \_ -> do
     setCurrentDirectory dir
     action
+
+-- | The first line of an error that says something.
+firstLine :: String -> String
+firstLine = maybe "" (take 200) . find (any (not . isSpace)) . lines

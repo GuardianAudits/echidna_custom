@@ -161,6 +161,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coveragePoints <- newPrimVar 0
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
+  hevmStopped <- newIORef 0
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
   medusishCorpusRef <- newIORef mempty
@@ -187,6 +188,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
              , coverageSlots, deploymentSlot
              , slitherInfo, useColor
              , evm2
+             , hevmStopped
              , cluster = Nothing
              , breakCollector = Nothing
              }

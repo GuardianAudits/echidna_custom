@@ -822,6 +822,10 @@ probe m s = do
     Just (_, _, err) -> Probe False False ("unreachable: " <> oneLine err) []
     Nothing -> Probe False False "unreachable" []
 
+-- | The workers of a shard that ended with an error, from the end of its status line.
+deadIn :: Probe -> Maybe String
+deadIn p = after "DEAD WORKERS: " =<< listToMaybe (reverse p.statusLines)
+
 data HubShard = HubShard
   { connected :: Bool
   , contact :: Maybe Int
@@ -945,7 +949,7 @@ describeStatus home m = do
         <> (if m.isolated then "" else ", hub " <> (if maybe False (isJust . lookup "alive" . keyValues) hubProbe then "running" else "NOT RUNNING"))
   let shown = maybe "-" show
       table = ["HOST", "CONFIG", "STATE", "ENGINE", "CALLS/S", "COVERAGE", "SENT", "RECEIVED", "MISMATCHES", "BREAKS", "LAST CONTACT"] :
-        [ [ s.host, s.config, p.condition, fromMaybe "-" (h >>= (.engine))
+        [ [ s.host, s.config, p.condition <> maybe "" (const ", WORKERS DEAD") (deadIn p), fromMaybe "-" (h >>= (.engine))
           , maybe "-" (printf "%.0f") (callRate p.statusLines)
           , maybe "-" (takeWhile isDigit) (listToMaybe (reverse p.statusLines) >>= after "cov: ")
           , shown ((.sent) <$> h), shown (h >>= (.received)), shown ((.mismatches) <$> h)
@@ -954,7 +958,8 @@ describeStatus home m = do
         | (s, p) <- probes, let h = Map.lookup s.name hub ]
       widths = foldr (zipWith max . map length) (repeat 0) table
       rows = [ dropWhileEnd isSpace $ unwords [ take w (c <> repeat ' ') <> " " | (w, c) <- zip widths row ] | row <- table ]
-  pure (title : rows <> showBreaks summary, stopped || all ((.running) . snd) probes)
+  let died = [ s.host <> ": dead workers: " <> why | (s, p) <- probes, Just why <- [deadIn p] ]
+  pure (title : rows <> died <> showBreaks summary, stopped || all ((.running) . snd) probes)
 
 -- | Interrupt the shards of this run, fetch what they wrote, then stop the hub
 -- and release the hosts. Can be repeated; a host that did not work stays

@@ -4,6 +4,7 @@
 
 module Echidna.Exec
   ( execTx
+  , execTxOrThrow
   , execTxWithCov
   , execQuestion
   , execTxWithCovObserving
@@ -16,12 +17,12 @@ module Echidna.Exec
 
 import Control.Monad (void, when)
 import Control.Monad.Catch (MonadThrow(..))
-import Control.Monad.Reader (MonadReader, ask, asks)
+import Control.Monad.Reader (MonadReader, ReaderT, ask, asks, runReaderT)
 import Control.Monad.ST (ST, stToIO, RealWorld)
-import Control.Monad.State.Strict (MonadState(get, put), execState, runStateT, MonadIO(liftIO), gets, modify', execStateT)
+import Control.Monad.State.Strict (MonadState(get, put), StateT(..), execState, MonadIO(liftIO), gets, modify', execStateT)
 import Data.Bits
 import Data.ByteString qualified as BS
-import Data.IORef (readIORef, newIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', readIORef, newIORef, writeIORef)
 import Data.Primitive.PrimArray (indexPrimArray)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, fromJust, isJust, isNothing)
@@ -32,7 +33,9 @@ import Data.Vector qualified as V
 import Optics.Core
 import Optics.State.Operators
 import System.Environment (lookupEnv, getEnvironment)
+import System.IO (hPutStrLn, stderr)
 import System.Process qualified as P
+import UnliftIO.Exception (tryAny)
 
 import EVM (bytecode, replaceCodeOfSelf, loadContract, exec1, clearTStorages, currentContract)
 import EVM.ABI
@@ -46,8 +49,8 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (askEvm2, callEvm2, countsIn, judgeIn, noteCompared, noteGas, noteRefused, sameOutcome, tellResult, workerOf)
-import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
+import Echidna.Evm2 (askEvm2, callEvm2, callName, countsIn, judgeIn, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
+import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom, showError)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeProgram, codeTypeOf, lookupUsingCodehashOrInsert)
 import Echidna.SymExec.Symbolic (forceBuf, forceWord)
@@ -60,7 +63,7 @@ import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (TxCall(..), Tx(call, dst, delay, gasprice), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
-import Echidna.Utility (getTimestamp, timePrefix)
+import Echidna.Utility (firstLine, getTimestamp, timePrefix)
 
 -- | Broad categories of execution failures: reversions, illegal operations, and ???.
 data ErrorClass = RevertE | IllegalE | UnknownE
@@ -266,13 +269,24 @@ logMsg msg = do
     time <- timePrefix <$> getTimestamp
     putStrLn $ time <> msg
 
--- | Execute a transaction "as normal".
+-- | Execute a transaction "as normal". One that hevm cannot run counts as reverted.
 execTx
-  :: (MonadIO m, MonadReader Env m, MonadThrow m)
+  :: (MonadIO m, MonadReader Env m)
   => VM Concrete
   -> Tx
   -> m (VMResult Concrete, VM Concrete)
 execTx vm tx = do
+  ((result, ()), vm') <- runStateT (unlessHevmStops () tx $ (, ()) <$> StateT (`execTxOrThrow` tx)) vm
+  pure (result, vm')
+
+-- | 'execTx' for those who have to know that hevm cannot run it: a deployment,
+-- and a comparison of the engines.
+execTxOrThrow
+  :: (MonadIO m, MonadReader Env m, MonadThrow m)
+  => VM Concrete
+  -> Tx
+  -> m (VMResult Concrete, VM Concrete)
+execTxOrThrow vm tx = do
   (res, vm') <- runStateT (execTxWith (fromEVM (exec defaultConfig)) tx) (resetTxTransientState vm)
   pure (res, clearTxBookkeeping vm')
 
@@ -332,26 +346,64 @@ data CoverageCache = CoverageCache
     -- when the unit is eligible for hit counts
   }
 
--- | Execute a transaction, logging coverage at every step.
+-- | Execute a transaction, logging coverage at every step. It is for deployments:
+-- when hevm cannot run it there is an error.
 execTxWithCov
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
   => CovSlot -- ^ private coverage slot of the calling agent
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxWithCov = execTxWithCovObserving (const $ pure ())
+execTxWithCov = execTxUsing execTxInHevm (const $ pure ())
 
 -- | Like 'execTxWithCov', and also shows the VM each time execution stops: at a
--- query, before it is answered, and at the end, before a revert is undone.
+-- query, before it is answered, and at the end, before a revert is undone. A
+-- call that hevm cannot run counts as reverted.
 execTxWithCovObserving
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
   => (VM Concrete -> IO ())
   -> CovSlot
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxWithCovObserving observe slot tx = do
+execTxWithCovObserving = execTxUsing $ \observe slot tx -> unlessHevmStops False tx $ execTxInHevm observe slot tx
+
+-- | Run something in hevm that hevm may not be able to run, because it lacks an
+-- instruction or a precompiled contract, or cannot reach the chain. No fuzz
+-- worker may end with that: the arguments of any suite can lead there. The call
+-- then counts as reverted. It is told at the 1st, 10th, 100th... time, and the
+-- status line has their number.
+unlessHevmStops
+  :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m)
+  => a -- ^ what else it gives then
+  -> Tx
+  -> StateT (VM Concrete) (ReaderT Env IO) (VMResult Concrete, a)
+  -> m (VMResult Concrete, a)
+unlessHevmStops nothing tx act = do
+  env <- ask
+  vm <- get
+  liftIO (tryAny $ runReaderT (runStateT act vm) env) >>= \case
+    Right (r, vm') -> r <$ put vm'
+    Left e -> do
+      ready <- execStateT (setupTx tx) vm
+      let result = VMFailure (Revert (ConcreteBuf ""))
+      put $ revertedTo vm ready result
+      liftIO $ do
+        n <- atomicModifyIORef' env.hevmStopped $ \n -> (n + 1, n + 1)
+        when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ hPutStrLn stderr $
+          "hevm cannot run a call, it counts as reverted (" <> show n <> "): " <> callName tx <> ", " <> firstLine (showError env e)
+      pure (result, nothing)
+
+-- | Run a call in evm2, or else like this in hevm.
+execTxUsing
+  :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
+  => ((VM Concrete -> IO ()) -> CovSlot -> Tx -> m (VMResult Concrete, Bool))
+  -> (VM Concrete -> IO ())
+  -> CovSlot
+  -> Tx
+  -> m (VMResult Concrete, Bool)
+execTxUsing inHevm observe slot tx = do
   env <- ask
   case env.evm2 of
-    Nothing -> execTxInHevm observe slot tx
+    Nothing -> inHevm observe slot tx
     Just evm2 -> do
       vm <- get
       let judge = judgeIn env evm2 slot
@@ -360,12 +412,12 @@ execTxWithCovObserving observe slot tx = do
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why
-          (r, grew) <- execTxInHevm observe slot tx
+          (r, grew) <- inHevm observe slot tx
           liftIO $ tellResult evm2 slot r
           pure (r, grew)
         Right (end, r, after, grew)
           | env.cfg.campaignConf.engine == CompareEngines -> do
-              (r', grew') <- execTxInHevm observe slot tx
+              (r', grew') <- inHevm observe slot tx
               vm' <- get
               liftIO $ noteCompared evm2 tx grew' $ sameOutcome (r, after) (r', vm')
               liftIO $ noteGas evm2 tx (after.burned - vm.burned) (vm'.burned - vm.burned)
