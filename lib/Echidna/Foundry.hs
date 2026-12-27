@@ -139,6 +139,7 @@ newCore env number vm seed = do
         . list address (toList env.world.senders)
         . list target targets.chosen
         . literals env.projectCode.literals
+        . enums env.projectCode
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
@@ -248,7 +249,7 @@ targetsOf env vm = do
   when (null used) $ throwIO $ userError "there is no function that a foundry worker may call, see callTestFunctions in the config"
   pure Targets
     { callable
-    , chosen = [ ((addr, NE.fromList signatures), declarations source signatures) | (addr, source, signatures) <- used ]
+    , chosen = [ ((addr, NE.fromList signatures), declarations env.projectCode source signatures) | (addr, source, signatures) <- used ]
     , leftOut = [ name | (addr, signatures) <- callable, signature@(name, _) <- toList signatures, (addr, signature) `Set.notMember` calls ]
     }
   where
@@ -272,10 +273,12 @@ methodOf source signature = find (\m -> (m.name, snd <$> m.inputs) == signature)
 -- | These functions and the events of the contract. The core learns values from
 -- results and events, and needs their types for that. Without the source only
 -- the arguments are known.
-declarations :: Maybe SolcContract -> [SolSignature] -> [Text]
-declarations source signatures = (function <$> signatures) <> foldMap (map event . Map.elems . (.eventMap)) source
+declarations :: ProjectCode -> Maybe SolcContract -> [SolSignature] -> [Text]
+declarations code source signatures = (function <$> signatures) <> foldMap (map event . Map.elems . (.eventMap)) source
   where
-    function signature = "function " <> encodeSig signature <> foldMap end (methodOf source signature)
+    function signature = fromMaybe (written signature) $ Map.lookup signature takesEnum
+    takesEnum = fold $ source >>= \contract -> Map.lookup contract.contractName code.withEnums
+    written signature = "function " <> encodeSig signature <> foldMap end (methodOf source signature)
     end m = (if m.mutability == Payable then " payable" else "")
       <> (if null m.output then "" else " returns " <> inBrackets (abiTypeSolidity . snd <$> m.output))
     event (Event name anonymity arguments) = "event " <> name <> inBrackets (argument <$> arguments)
@@ -293,6 +296,11 @@ literals found =
   list (num . fromInteger) (filter (< 2 ^ (256 :: Int)) $ Set.toList found.numbers)
   . list bytes (Set.toList found.strings)
   . word 0
+
+-- | What follows the literals: they pass on their finds, constants with a type
+-- are not read yet, and the enums.
+enums :: ProjectCode -> Words
+enums code = word 1 . word 0 . list (\(name, size) -> bytes name . word size) (Set.toList code.enums)
 
 functionsOf :: [ContractA] -> Functions
 functionsOf contracts = Map.fromList

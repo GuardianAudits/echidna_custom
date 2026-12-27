@@ -3,7 +3,7 @@
 -- They are the literals of the expressions, as in the tree of solc: what is in
 -- comments, pragmas, imports and inline assembly does not count.
 module Echidna.SourceAnalysis.Literals
-  ( Literals(..), literalsIn, literalsOf
+  ( Literals(..), literalsIn, literalsOf, enumsOf
   , ProjectCode(..), projectCode, readProjectCode, describeCode
   ) where
 
@@ -13,17 +13,20 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.UTF8 qualified as UTF8
 import Data.Char (chr, isAlpha, isAscii, isDigit, isHexDigit, isSpace)
 import Data.List (intercalate, isPrefixOf, isSuffixOf, partition, sortOn)
+import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Ord (Down(..))
 import Data.Ratio ((%))
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Numeric (readHex)
 import System.Directory (makeAbsolute)
 import System.Environment (lookupEnv)
 import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
+import EVM.ABI (AbiType)
 import EVM.Solidity (SourceCache(..))
 
 import Echidna.Solidity.Foundry (ProjectFolders(..), foundryPath, projectFolders)
@@ -49,6 +52,25 @@ literalsIn = foldMap (literalsOf . snd) . solidityFiles
 solidityFiles :: SourceCache -> [(FilePath, ByteString)]
 solidityFiles cache = [ file | file@(path, _) <- foldr (:) [] cache.files, ".sol" `isSuffixOf` path ]
 
+-- | The enums of a source file and how many values each has. One that stands in a
+-- contract is @Contract.Kind@.
+enumsOf :: ByteString -> [(ByteString, Int)]
+enumsOf = outside . tokens
+  where
+  outside = \case
+    Name kind : Name contract : rest | kind `elem` ["contract", "interface", "library"] ->
+      inside contract (0 :: Int) $ dropWhile (/= Sign '{') rest
+    Name "enum" : Name name : rest -> let (found, after) = members name rest in found : outside after
+    _ : rest -> outside rest
+    [] -> []
+  inside contract depth = \case
+    Name "enum" : Name name : rest -> let (found, after) = members (contract <> "." <> name) rest in found : inside contract depth after
+    Sign '{' : rest -> inside contract (depth + 1) rest
+    Sign '}' : rest -> if depth == 1 then outside rest else inside contract (depth - 1) rest
+    _ : rest -> inside contract depth rest
+    [] -> []
+  members name rest = let (values, after) = break (== Sign '}') rest in ((name, length [ () | Name _ <- values ]), drop 1 after)
+
 -- | The literals of the project itself. Those of libraries like forge-std are
 -- many, and hardly one of them means something to the contracts under test.
 data ProjectCode = ProjectCode
@@ -58,13 +80,18 @@ data ProjectCode = ProjectCode
   , files :: Int
   , leftOut :: [FilePath]
     -- ^ relative to the project
+  , enums :: Set (ByteString, Int)
+    -- ^ of all files, as in Foundry
+  , withEnums :: Map Text (Map (Text, [AbiType]) Text)
+    -- ^ by the name of the contract, see 'enumFunctions'
   } deriving (Eq, Show)
 
 instance Semigroup ProjectCode where
   a <> b = ProjectCode (a.literals <> b.literals) (a.from <> b.from) (a.files + b.files) (a.leftOut <> b.leftOut)
+    (a.enums <> b.enums) (a.withEnums <> b.withEnums)
 
 instance Monoid ProjectCode where
-  mempty = ProjectCode mempty mempty 0 mempty
+  mempty = ProjectCode mempty mempty 0 mempty mempty mempty
 
 -- | The code of the project at this path. More folders are those of
 -- foundryLiteralsFrom in the config, the file is that of the tested contract.
@@ -87,7 +114,9 @@ projectCode more tested absRoot known cache = ProjectCode
   { literals = foldMap (literalsOf . snd) own
   , from = rule <> concat [ ", " <> folder <> " of the tested contract" | folder <- ofTested ] <> concatMap (", " <>) more
   , files = length own
-  , leftOut = relative . fst <$> others }
+  , leftOut = relative . fst <$> others
+  , enums = foldMap (Set.fromList . enumsOf . snd) (solidityFiles cache)
+  , withEnums = mempty }
   where
   (own, others) = partition (\(path, _) -> isOwn path || path `isIn` (ofTested <> more)) (solidityFiles cache)
   ofTested
@@ -109,6 +138,7 @@ describeCode :: ProjectCode -> String
 describeCode code = show (Set.size code.literals.numbers) <> " numbers and " <> show (Set.size code.literals.strings)
   <> " strings from " <> show code.files <> " files (" <> code.from <> "), left out " <> show (length code.leftOut) <> " files"
   <> concatMap (\(folder, n) -> ", " <> folder <> " " <> show n) (take 3 $ sortOn (Down . snd) $ Map.toList byFolder)
+  <> "; " <> show (Set.size code.enums) <> " enums, which " <> show (sum $ Map.size <$> code.withEnums) <> " functions take"
   where
   byFolder = Map.fromListWith (+) [ (folderOf path, 1 :: Int) | path <- code.leftOut ]
   -- lib/forge-std, node_modules/@openzeppelin/contracts

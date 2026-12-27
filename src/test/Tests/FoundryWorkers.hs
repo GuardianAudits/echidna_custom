@@ -14,6 +14,7 @@ import Data.Maybe (isJust)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Vector qualified as V
 import System.Directory (listDirectory)
 import System.FilePath (takeExtension, (</>))
@@ -105,6 +106,22 @@ foundryWorkerTests = testGroup "Foundry workers"
       assertBool "too much ether" $ all ((<= env.cfg.txConf.maxValue) . (.value)) calls
       assertBool "too long a wait" $ all (\tx' -> fst tx'.delay <= env.cfg.txConf.maxTimeDelay && snd tx'.delay <= env.cfg.txConf.maxBlockDelay) calls
       assertBool "always the same waits" $ Set.size (Set.fromList $ (.delay) <$> calls) > 1000
+  , withCores "an argument that is an enum gets only values that the enum has" $ do
+      (env, vm, _) <- prepare "cores/Foundry.sol" "TakesEnums" FastEvm $ alone Foundry
+      targets <- targetsOf env vm
+      [ text | text <- foldMap snd targets.chosen, not ("{" `T.isPrefixOf` text) ] @?= ["function other(uint8)"]
+      evm2 <- maybe (assertFailure "no evm2") pure env.evm2
+      calls <- withCore env 0 vm 7 $ \core -> fmap concat $ replicateM 20 $ do
+        beginRun core >>= assertBool "the core failed" . isJust
+        made <- replicateM env.cfg.campaignConf.seqLen $ do
+          call <- nextCall core >>= \case { Just chosen -> pure chosen; _ -> assertFailure "no call" }
+          call <$ tellResult evm2 (env.coverageSlots V.! 0) (VMSuccess $ ConcreteBuf "")
+        made <$ endRun core
+      let kinds = Set.fromList $ [ kind | Tx { call = SolCall ("set", [AbiUInt 8 kind, _, _]) } <- calls ]
+            <> [ kind | Tx { call = SolCall ("orders", [AbiArrayDynamic _ orders]) } <- calls, AbiTuple fields <- toList orders, AbiUInt 8 kind : _ <- [toList fields] ]
+      kinds @?= Set.fromList [0, 1, 2]
+      Set.fromList [ size | Tx { call = SolCall ("set", [_, AbiUInt 8 size, _]) } <- calls ] @?= Set.fromList [0, 1]
+      assertBool "the others are numbers" $ Set.size (Set.fromList [ n | Tx { call = SolCall (_, args) } <- calls, AbiUInt 8 n <- [last args] ]) > 50
   , withCores "finds a failure behind a constant, a stored value and a kept sequence" $
       forM_ [1 .. 5] $ \seed -> finds "assertion" "Planted" seed failures ["tell"]
   , withCores "a seed gives the same campaign twice" $ do

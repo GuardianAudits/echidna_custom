@@ -37,7 +37,8 @@ import Echidna.Onchain as Onchain
 import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
-import Echidna.SourceAnalysis.Literals (readProjectCode)
+import Echidna.Solidity.Foundry (artifactFolder, enumFunctions)
+import Echidna.SourceAnalysis.Literals (ProjectCode(..), readProjectCode)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -100,16 +101,25 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
   isProject <- doesDirectoryExist (NE.head solFiles)
-  projectCode <- if Foundry `elem` campaignConf.cores
-    then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) (if isProject then NE.head solFiles else ".") buildOutput.sources
+  let root = if isProject then NE.head solFiles else "."
+      workersOfFoundry = Foundry `elem` campaignConf.cores
+  code <- if workersOfFoundry
+    then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) root buildOutput.sources
     else pure env0.projectCode
 
   -- deploy contracts
   vm <- loadSpecified env0 mainContract contracts
   breakCollector <- forM cfg.clusterConf $ \conf -> allTests >>= \ts -> newCollector vm ts conf
   cluster <- sequence $ if isShard then mkClusterEnv env0 vm <$> cfg.clusterConf <*> breakCollector else Nothing
+  -- the functions with enums, of the contracts that are called
+  withEnums <- if not workersOfFoundry then pure mempty else do
+    artifacts <- artifactFolder solConf.cryticArgs root
+    let called = if solConf.allContracts then mapMaybe (findSrcForReal env0.dapp) (Map.elems vm.env.contracts) else [mainContract]
+        -- hevm takes an enum for one
+        mayHaveOne contract = any (("uint8" `T.isInfixOf`) . encodeSig . \m -> (m.name, snd <$> m.inputs)) contract.abiMap
+    Map.fromList <$> forM (filter mayHaveOne $ nub called) (\contract -> (contract.contractName,) <$> enumFunctions artifacts contract)
   let
-    env = env0 { cluster, breakCollector, projectCode }
+    env = env0 { cluster, breakCollector, projectCode = code { withEnums } }
     deployedAddresses = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
     constants = enhanceConstants slitherInfo
                 <> timeConstants

@@ -11,6 +11,8 @@ module Echidna.Solidity.Foundry
   , FoundryBuild(..)
   , compilerFromVersion
   , ProjectFolders(..)
+  , artifactFolder
+  , enumFunctions
   , forgeOut
   , projectFolders
   , readFoundryBuilds
@@ -21,10 +23,11 @@ module Echidna.Solidity.Foundry
   ) where
 
 import Control.Exception (IOException, try)
-import Control.Monad (forM, guard)
+import Control.Monad (forM, guard, (>=>))
 import Data.Aeson
-  ( FromJSON(..), Value, eitherDecode, eitherDecodeFileStrict, withObject
+  ( FromJSON(..), Value(..), eitherDecode, eitherDecodeFileStrict, encode, withObject
   , (.:), (.:?), (.!=) )
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as Base16
@@ -44,7 +47,8 @@ import System.FilePath
 import System.Process (cwd, proc, readCreateProcessWithExitCode)
 import Text.Read (readMaybe)
 
-import EVM.Solidity (BuildOutput(..), Contracts(..), Reference(..), SolcContract(..))
+import EVM.ABI (AbiType)
+import EVM.Solidity (BuildOutput(..), Contracts(..), Reference(..), SolcContract(..), parseMethodInput)
 import EVM.Types (W256)
 
 data Compiler = Solc | Solar
@@ -122,6 +126,47 @@ restoreImmutableReferences args root original@(BuildOutput (Contracts contracts)
     deployed <- artifact .: "deployedBytecode"
     withObject "deployed bytecode" (\code ->
       (creation,,) <$> code .: "object" <*> code .:? "immutableReferences" .!= mempty) deployed
+
+-- | Where a Foundry project has its artifacts.
+artifactFolder :: [String] -> FilePath -> IO (Maybe FilePath)
+artifactFolder args root = do
+  isFoundry <- doesFileExist (root </> "foundry.toml")
+  if isFoundry then Just . (root </>) <$> maybe (forgeOut root) pure (foundryOutArg args) else pure Nothing
+
+-- | The functions of a contract that take an enum, as the compiler's ABI has
+-- them. Only there it stands which enum it is, for hevm it is a @uint8@. From
+-- the artifact in this folder; without one from crytic-compile's export, which
+-- is too large to be read once more when the project is.
+enumFunctions :: Maybe FilePath -> SolcContract -> IO (Map (Text, [AbiType]) Text)
+enumFunctions artifacts contract = do
+  files <- case artifacts of
+    Just folder -> pure [folder </> takeFileName (T.unpack $ T.dropEnd 1 source) </> T.unpack name <> ".json"]
+    Nothing -> do
+      exists <- doesDirectoryExist "crytic-export"
+      if exists then map ("crytic-export" </>) . filter ((== ".json") . takeExtension) <$> listDirectory "crytic-export" else pure []
+  Map.unions <$> traverse (fmap (maybe mempty withEnum . (>>= abiIn)) . readJson) files
+  where
+  (source, name) = T.breakOnEnd ":" contract.contractName
+  readJson path = do
+    exists <- doesFileExist path
+    if exists then either (const Nothing) Just <$> eitherDecodeFileStrict path else pure Nothing
+  -- the export has it as text
+  abiIn = parseMaybe $ withObject "contract" $ \file -> do
+    abi <- file .:? "contracts" >>= maybe (file .: "abi") ((.: Key.fromText contract.contractName) >=> (.: "abi"))
+    case abi of
+      String text -> either fail pure $ eitherDecode $ BSL.fromStrict $ TE.encodeUtf8 text
+      _ -> parseJSON abi
+  withEnum :: [Value] -> Map (Text, [AbiType]) Text
+  withEnum entries = Map.fromList
+    [ ((method, snd . parseMethodInput <$> inputs), TE.decodeUtf8 $ BSL.toStrict $ encode entry)
+    | entry <- entries
+    , Just (method, inputs) <- [parseMaybe function entry]
+    , "\"internalType\":\"enum " `BS.isInfixOf` BSL.toStrict (encode inputs) ]
+  function :: Value -> Parser (Text, [Value])
+  function = withObject "function" $ \entry -> do
+    kind <- entry .: "type"
+    guard $ kind == ("function" :: Text)
+    (,) <$> entry .: "name" <*> entry .: "inputs"
 
 -- | The out directory crytic-compile's @--foundry-out-directory@ names.
 foundryOutArg :: [String] -> Maybe FilePath

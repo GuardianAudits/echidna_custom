@@ -17,7 +17,7 @@ import EVM.Solidity (BuildOutput(..), SourceCache(..))
 import Common (overrideQuiet)
 import Echidna.Config (defaultConfig)
 import Echidna.Solidity.Foundry (ProjectFolders(..))
-import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), literalsIn, literalsOf, projectCode)
+import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), literalsIn, literalsOf, enumsOf, projectCode)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Config (EConfig(..))
 
@@ -46,6 +46,12 @@ literalTests = testGroup "Literals of the source"
       literalsOf "assembly (\"memory-safe\") { if 9 { mstore(10, \"}\") } } 11" @?= Literals (Set.fromList [11]) mempty
       -- cut off in the middle
       mapM_ (\source -> literalsOf source @?= mempty) ["", "/* 1", "assembly { 1", "pragma 1", "/"]
+  , testCase "enums and how many values they have" $
+      enumsOf (BS8.unlines
+        [ "import { A } from './A.sol'; enum Size { Small, /* no */ Large } // enum No { A }"
+        , "struct S { Size size; } abstract contract Vault is Base(1), IVault { function f() external { if (a) { b; } }"
+        , "enum Kind { Open } string s = 'enum No { A }'; } function free() pure { } enum Last { A1, _b, c } interface I { enum Kind { A, B } }" ])
+      @?= [("Size", 2), ("Vault.Kind", 1), ("Last", 3), ("I.Kind", 2)]
   , testCase "the code of the project" $ do
       let folders = ProjectFolders { out = "out", src = "fuzzing", test = "./lib/fuzzing/" }
           cache = SourceCache { files = Map.fromList $ zip [0 ..] $ zip paths [ BS8.pack (show n) | n <- [1 :: Int ..] ], asts = mempty }

@@ -177,3 +177,18 @@ contract Precompiled {
     function plain() external { count++; }
     function boom() external { assert(count < 100); }
 }
+
+// Only a value that the enum has gets past the decoder of the arguments.
+enum Size { Small, Large }
+
+library Kinds {
+    enum Kind { Open, Closed, Settled }
+}
+
+contract TakesEnums {
+    struct Order { Kinds.Kind kind; uint256 amount; }
+
+    function set(Kinds.Kind kind, Size size, uint8 plain) external {}
+    function orders(Order[] calldata list) external {}
+    function other(uint8 plain) external {}
+}
