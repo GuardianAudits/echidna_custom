@@ -1,15 +1,23 @@
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
-module Tests.Cores (coreTests, Campaign, prepare, fuzzAs) where
+module Tests.Cores (coreTests, Campaign, prepare, prepareFor, fuzzAs) where
 
-import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (when)
+import Control.Concurrent (forkFinally, isEmptyMVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent.STM (TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
+import Control.Exception (throwIO)
+import Control.Monad (forM, forM_, void, when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Random.Strict (evalRandT, mkStdGen)
 import Control.Monad.Reader (runReaderT)
+import Control.Monad.State.Strict (runStateT)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
-import Data.IORef (newIORef, readIORef)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
+import Data.Map.Strict qualified as Map
+import Data.Maybe (listToMaybe)
 import Data.Primitive.PrimVar (readPrimVar)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -25,6 +33,7 @@ import Echidna.ABI (GenDict)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Execution (updateTests)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
@@ -32,8 +41,8 @@ import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
-import Echidna.Types.Test (EchidnaTest(..))
-import Echidna.Types.Worker (WorkerType(..))
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail)
+import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.UI.Report (ppCampaign)
 
 coreTests :: TestTree
@@ -104,6 +113,49 @@ coreTests = testGroup "Kinds of workers"
       several <- report [Echidna, Medusish]
       map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
         ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
+  , testCase "a failure belongs to the first worker that found it" $ do
+      env@(theEnv, vm, dict) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf -> conf { workers = Just 2, shrinkLimit = 200, testLimit = 4000 }
+      fuzzAs 0 env
+      failed <- filter didFail <$> traverse readIORef theEnv.testRefs
+      let calls = concat $ take 1 [ test.reproducer | test <- failed, not (null test.reproducer) ]
+      assertBool "no failure to replay" $ not (null calls)
+      -- both replay it at the same time in a new campaign
+      (again, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf -> conf { workers = Just 2, shrinkLimit = 200 }
+      owners <- newIORef Map.empty
+      told <- atomically $ dupTChan again.eventQueue
+      ends <- forM [0, 1] $ \number -> do
+        bus <- newBroadcastTChanIO
+        stateRef <- newIORef initialWorkerState
+        end <- newEmptyMVar
+        void $ forkFinally (runAgent (FuzzerAgent number number vm dict [("", pure $ Just calls)] 200 stateRef True) bus again) (putMVar end)
+        pure end
+      let watch = do
+            tests <- traverse readIORef again.testRefs
+            modifyIORef' owners $ Map.unionWith Set.union $
+              Map.fromList [ (show test.testType, Set.fromList $ toList test.workerId) | test <- tests, didFail test ]
+            running <- or <$> traverse isEmptyMVar ends
+            when running $ threadDelay 100 >> watch
+      watch
+      traverse takeMVar ends >>= mapM_ (either throwIO pure)
+      seen <- readIORef owners
+      assertBool "nothing failed" $ not (Map.null seen)
+      Map.filter ((/= 1) . Set.size) seen @?= Map.empty
+      events <- allOf told
+      let falsified = [ show test.testType | (_, WorkerEvent _ _ (TestFalsified test)) <- events ]
+      sort falsified @?= Map.keys seen
+  , testCase "what a worker made of a test that is no longer its own is dropped" $ do
+      (env, _, dict) <- prepare "cores/Cores.sol" "Steps" Hevm id
+      testRef <- maybe (assertFailure "no tests") pure $ listToMaybe env.testRefs
+      let change by = modifyIORef' testRef $ \test -> test { state = Large by, workerId = Just by }
+          state = initialWorkerState { genDict = dict } :: WorkerState
+          update f = void $ evalRandT (runReaderT (runStateT (updateTests f) state) env) (mkStdGen 1)
+          this test = test.testType
+      first <- this <$> readIORef testRef
+      -- another worker finds the failure, then a third one takes over its shrinking
+      forM_ [1, 2] $ \other -> do
+        update $ \test -> if this test /= first then pure Nothing else
+          Just test { state = Large 99, workerId = Just 0 } <$ liftIO (change other)
+        (.workerId) <$> readIORef testRef >>= (@?= Just other)
   , testCase "an echidna worker finds the same beside another kind" $ when Evm2.available $ do
       let corpusOf cores workersBefore = do
             campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
@@ -131,15 +183,23 @@ type Campaign = (Env, VM Concrete, GenDict)
 
 -- | A contract of this file, deployed.
 prepare :: FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepare path contract engine change = do
+prepare = prepareFor "assertion"
+
+-- | The same for tests of another mode.
+prepareFor :: String -> FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
+prepareFor testMode path contract engine change = do
   let file = path :| []
       conf = overrideQuiet defaultConfig
-        { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
+        { solConf = defaultConfig.solConf { testMode, disableSlither = True }
         , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }
         }
   buildOutput <- compileContracts conf.solConf file
   (vm, env, dict) <- prepareContract conf file buildOutput (Just contract) 7
   pure (env, vm, dict)
+
+-- | All events that came into this channel.
+allOf :: TChan a -> IO [a]
+allOf channel = atomically (tryReadTChan channel) >>= maybe (pure []) (\event -> (event :) <$> allOf channel)
 
 -- | Fuzz with one worker, to the limit of the campaign.
 fuzzAs :: Int -> Campaign -> IO ()

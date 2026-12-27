@@ -177,7 +177,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
 
       closeOptimizationTest test =
         case test.testType of
-          OptimizationTest _ _ ->
+          OptimizationTest _ _ | isOpen test ->
             test { state = Large 0
                  , workerId = Just workerId
                  }

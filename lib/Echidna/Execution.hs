@@ -13,7 +13,7 @@ import Control.Monad.State.Strict
   (MonadState(..), StateT(..), gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
-import Data.IORef (newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
 import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
@@ -359,9 +359,9 @@ failuresInHevm txs vm = do
       -- another worker can have found a failure while hevm ran
       now <- liftIO $ readIORef ref
       case answer of
-        Right (value, vm') | isOpen now -> recordAnswer txs now vm value vm' >>= \case
-          Nothing -> pure Nothing
-          Just test' -> Just (show test.testType) <$ liftIO (writeIORef ref test')
+        Right (value, vm') | isOpen now -> do
+          changed <- recordAnswer txs ref now vm value vm'
+          pure $ if changed then Just (show test.testType) else Nothing
         _ -> pure Nothing
   breaks <- forM (if null txs then Nothing else env.breakCollector) $ \collector -> collectMissed collector txs vm
   pure [ (name, length txs) | name <- catMaybes (tests <> [join breaks]) ]
@@ -437,8 +437,8 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
-    updateTests $ \test ->
-      if otherFunction lastCall test then pure Nothing else updateOpenTest vm0 vm (reverse executedSoFar) test
+    forTests $ \testRef test ->
+      unless (otherFunction lastCall test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     chosen <- maybe (pure Nothing) fst (List.uncons choices)
@@ -472,19 +472,36 @@ otherFunction (Just (SolCall (called, _))) test
   | AssertionTest False (name, _) _ <- test.testType = called /= name
 otherFunction _ _ = False
 
+forTests
+  :: (MonadIO m, MonadReader Env m)
+  => (IORef EchidnaTest -> EchidnaTest -> m ())
+  -> m ()
+forTests f = do
+  testRefs <- asks (.testRefs)
+  forM_ testRefs $ \testRef -> liftIO (readIORef testRef) >>= f testRef
+
+-- | Write what a worker made of a test, unless the test has changed hands since
+-- the worker read it. That can be long ago: it may have asked hevm in between.
+-- So a failure belongs to the first worker that found it, and only that one
+-- shrinks it. 'False' when nothing was written.
+replaceTest :: IORef EchidnaTest -> EchidnaTest -> EchidnaTest -> IO Bool
+replaceTest testRef before after = atomicModifyIORef' testRef $ \now ->
+  if stillMine now then (after, True) else (now, False)
+  where
+  stillMine now
+    | isOpen before = isOpen now && not (now.value `isBetterThan` after.value)
+    | otherwise = now.workerId == before.workerId
+  isBetterThan (IntValue x) (IntValue y) = x > y
+  isBetterThan _ _ = False
+
 -- | Update tests based on the return value from the given function.
 -- Nothing skips the update.
 updateTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => (EchidnaTest -> m (Maybe EchidnaTest))
   -> m ()
-updateTests f = do
-  testRefs <- asks (.testRefs)
-  forM_ testRefs $ \testRef -> do
-    test <- liftIO $ readIORef testRef
-    f test >>= \case
-      Just test' -> liftIO $ writeIORef testRef test'
-      Nothing -> pure ()
+updateTests f = forTests $ \testRef test ->
+  f test >>= mapM_ (liftIO . replaceTest testRef test)
 
 findFailedTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
@@ -500,18 +517,19 @@ updateOpenTest
   => VM Concrete -- ^ VM before the potential reproducer
   -> VM Concrete -- ^ VM after applying potential reproducer
   -> [Tx] -- ^ potential reproducer
-  -> EchidnaTest
-  -> m (Maybe EchidnaTest)
-updateOpenTest vm0 fastVm reproducer test = do
+  -> IORef EchidnaTest
+  -> EchidnaTest -- ^ what was in there
+  -> m ()
+updateOpenTest vm0 fastVm reproducer testRef test = do
   case test.state of
     Open -> do
       slots <- asks (.coverageSlots)
       slot <- gets (.covSlot)
       (vm, testValue, vm') <- confirmed =<< checkETestWith (execQuestion (slots V.! slot)) test fastVm
-      recordAnswer reproducer test vm testValue vm'
+      void $ recordAnswer reproducer testRef test vm testValue vm'
     _ ->
       -- not an open test, skip
-      pure Nothing
+      pure ()
   where
   -- What evm2 found counts only when hevm ends the whole sequence the same way.
   confirmed (value, vm') = do
@@ -538,17 +556,23 @@ updateOpenTest vm0 fastVm reproducer test = do
     (IntValue new, IntValue old) -> new > old
     _ -> True
 
--- | What the answer of an open test changes: a failure or a better value.
+-- | What the answer of an open test changes: a failure or a better value. It is
+-- told once, by the worker that was first. 'False' when nothing changed.
 recordAnswer
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => [Tx] -- ^ potential reproducer
+  -> IORef EchidnaTest
   -> EchidnaTest
   -> VM Concrete -- ^ VM after the reproducer
   -> TestValue
   -> VM Concrete -- ^ VM after the check
-  -> m (Maybe EchidnaTest)
-recordAnswer reproducer test vm testValue vm' = do
-  let result = getResultFromVM vm'
+  -> m Bool
+recordAnswer reproducer testRef test vm testValue vm' = do
+  let
+    result = getResultFromVM vm'
+    record test' tell = do
+      first <- liftIO $ replaceTest testRef test test'
+      first <$ when first tell
   case testValue of
     BoolValue False -> do
       workerId <- Just <$> gets (.workerId)
@@ -558,9 +582,9 @@ recordAnswer reproducer test vm testValue vm' = do
                        , result
                        , workerId
                        }
-      pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
-      asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
-      pure $ Just test'
+      record test' $ do
+        pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
+        asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
 
     IntValue value' | value' > value -> do
       let test' = test { reproducer
@@ -568,8 +592,7 @@ recordAnswer reproducer test vm testValue vm' = do
                        , vm = Just (compactVMForReport vm)
                        , result
                        }
-      pushWorkerEvent (TestOptimized (test' { Test.vm = Nothing }))
-      pure $ Just test'
+      record test' $ pushWorkerEvent (TestOptimized (test' { Test.vm = Nothing }))
       where
       value =
         case test.value of
@@ -579,4 +602,4 @@ recordAnswer reproducer test vm testValue vm' = do
 
     _ ->
       -- no luck with fuzzing this time
-      pure Nothing
+      pure False
