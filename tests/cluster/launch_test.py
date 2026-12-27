@@ -355,7 +355,7 @@ class Cluster(Hosts):
             self.host(h)
         with open(os.path.join(self.suite, ".env"), "w") as f:
             f.write("KEY=" + SECRET + "\n")
-        self.write_pool("one", "two workers=2 rts=-M2G,-A16m", "three", "four", "five")
+        self.write_pool("one", "two workers=2 rts=-M2G,-A16m arenas=2", "three", "four", "five")
         # somebody else's Echidna
         other = os.path.join(self.dir, "other")
         os.mkdir(other)
@@ -398,6 +398,7 @@ class Cluster(Hosts):
             for secret in ("token", "env"):
                 self.assertEqual(stat.S_IMODE(os.stat(os.path.join(s["dir"], secret)).st_mode), 0o600)
             self.assertIn(url, open(os.path.join(s["dir"], "env")).read())
+            self.assertEqual("MALLOC_ARENA_MAX=2" in open(os.path.join(s["dir"], "env")).read(), s["host"] == "two")
             self.assertFalse(os.path.exists(os.path.join(s["dir"], "suite/.env")))
         commands = [open(os.path.join(s["dir"], "run.sh")).read().replace("'", "") for s in manifest["shards"]]
         self.assertIn("--workers 2", commands[1])
@@ -409,7 +410,7 @@ class Cluster(Hosts):
         self.eventually("calls/s", lambda: " - " not in self.control("--cluster-status", run).stdout, 60)
         s = self.control("--cluster-status", run)
         self.assertEqual(s.returncode, 0, s.stdout)
-        self.assertRegex(s.stdout, r"three +relay-3-fire.yaml +running +\d+ +\d+ +\d+ +\d+ +0 +1 +\d+ s ago")
+        self.assertRegex(s.stdout, r"three +relay-3-fire.yaml +running +(?:evm2 +)?\d+ +\d+ +\d+ +\d+ +0 +1 +\d+ s ago")
 
         # the hub dies and comes back
         def pids(of):

@@ -174,9 +174,12 @@ those they have, except the connection, are kept. All other options go to every
 shard. The pool file has a host per line, the preferred ones first:
 
 ```
-host1 workers=6 mem=9G rts=-M8G
+host1 workers=6 mem=9G rts=-M8G arenas=2
 host2 dir=/data/echidna-runs     # default: echidna-runs in the home directory
 ```
+
+`arenas` sets `MALLOC_ARENA_MAX` for the shard. It saves memory in slow suites and
+slows down fast ones, see [Memory](cores.md#memory).
 
 A host is taken if it is x86-64 Linux, runs no fuzzer and no other cluster, has
 a load below half of its cores, 5 GB of disk and enough free memory: `mem` if

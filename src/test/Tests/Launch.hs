@@ -30,17 +30,17 @@ import Echidna.Types.Tx (Tx(..), TxCall(..))
 launchTests :: TestTree
 launchTests = testGroup "Cluster launcher"
   [ testCase "pool file" $ do
-      parsePool "# all hosts\ncon1 workers=6 mem=9G rts=-M8G,-A16m dir=/data/runs # big\n\nuser@con2\n" @?= Right
-        [ PoolHost { host = "con1", workers = Just 6, mem = Just "9G", rts = Just "-M8G -A16m", dir = "/data/runs" }
-        , PoolHost { host = "user@con2", workers = Nothing, mem = Nothing, rts = Nothing, dir = "echidna-runs" } ]
+      parsePool "# all hosts\ncon1 workers=6 mem=9G rts=-M8G,-A16m arenas=2 dir=/data/runs # big\n\nuser@con2\n" @?= Right
+        [ PoolHost { host = "con1", workers = Just 6, mem = Just "9G", rts = Just "-M8G -A16m", arenas = Just 2, dir = "/data/runs" }
+        , PoolHost { host = "user@con2", workers = Nothing, mem = Nothing, rts = Nothing, arenas = Nothing, dir = "echidna-runs" } ]
       let refused what = assertBool what (isLeft (parsePool what))
       mapM_ refused [ "", "# none", "con1\ncon1", "-oProxyCommand=x", "a;b", "$(x)", "con1 workers=0", "con1 workers=x"
-                    , "con1 mem=lots", "con1 cores=3", "con1 rts=;x", "con1 rts=-RTS", "con1 dir=../x", "con1 dir=-x" ]
+                    , "con1 mem=lots", "con1 cores=3", "con1 rts=;x", "con1 rts=-RTS", "con1 arenas=0", "con1 dir=../x", "con1 dir=-x" ]
   , testCase "which hosts can take a shard" $ do
       let gb n = n * 1024 * 1024
           free = Facts { machine = "m", system = "Linux-x86_64", cores = 6, load = 0.5, memTotal = gb 11, memFree = gb 10
                        , disk = gb 50, lockedBy = Nothing, busyWith = [], missingTools = [] }
-          host = PoolHost { host = "a", workers = Nothing, mem = Nothing, rts = Nothing, dir = "d" }
+          host = PoolHost { host = "a", workers = Nothing, mem = Nothing, rts = Nothing, arenas = Nothing, dir = "d" }
           fits h f = judge h f == Nothing
       fits host free @?= True
       fits host free { memFree = gb 5 } @?= False   -- less than half

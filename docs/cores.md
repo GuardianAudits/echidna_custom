@@ -78,3 +78,21 @@ foundry cores: 4/4 work, runs 1050 (970 from 260 saved states), calls 108243, se
 
 `4/4 work` counts the workers whose core still chooses calls. `sequences` is the
 corpus of the cores, which is not the number of files.
+
+## Memory
+
+What the Rust library and hevm take from the C library is not part of the Haskell
+heap, so `+RTS -M` does not limit it. glibc gives threads memory parts (arenas) of
+their own, which it does not give back well. In a big suite with 8 workers and
+about 300 calls per second this was 1.1 GB after 8 minutes, and 0.5 GB with
+`MALLOC_ARENA_MAX=2` in the environment, at the same speed.
+
+It is not the default because workers of a fast suite then wait for each other. A
+small suite with 8 foundry workers on 8 cores made so many calls per second:
+
+| `MALLOC_ARENA_MAX` | 1 | 2 | 4 | 8 | not set |
+|---|---|---|---|---|---|
+| calls per second | 32,000 | 52,000 | 63,000 | 73,000 | 80,000 |
+
+So set it only where memory is short and calls are slow. For the shards of a
+cluster it is `arenas=2` in the pool file.

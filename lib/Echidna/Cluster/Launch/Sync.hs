@@ -260,7 +260,7 @@ data Replayer = Replayer { process :: ProcessHandle, input :: Handle }
 
 startReplayer :: FilePath -> Manifest -> FilePath -> IO Replayer
 startReplayer new m config = do
-  let slot = PoolHost { host = "", workers = Just 1, mem = Nothing, rts = Nothing, dir = "" }
+  let slot = PoolHost { host = "", workers = Just 1, mem = Nothing, rts = Nothing, arenas = Nothing, dir = "" }
       suite = new </> "bundle" </> "suite"
   encodeFile (new </> "replay.json") $ object ["isolated" .= True, "shard" .= ("replay" :: Text), "allowUnproven" .= True]
   output <- openFile (new </> "replay.log") WriteMode

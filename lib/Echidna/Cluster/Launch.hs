@@ -92,7 +92,7 @@ launchOptionsParser = LaunchOptions
   <$> strOption (long "cluster-configs" <> metavar "PREFIX"
         <> help "Start one shard for every YAML file with this prefix, each on a host of its own")
   <*> strOption (long "cluster-pool" <> metavar "FILE"
-        <> help "Hosts to choose from, in order of preference: one per line, optionally followed by workers=, mem=, rts= and dir=")
+        <> help "Hosts to choose from, in order of preference: one per line, optionally followed by workers=, mem=, rts=, arenas= and dir=")
   <*> switch (long "cluster-isolated" <> help "Start the shards without connecting them")
   <*> switch (long "cluster-dry-run" <> help "Check the hosts and show the plan, but start nothing")
   <*> switch (long "cluster-allow-launcher" <> help "Allow a shard on this host, if it is in the pool")
@@ -282,6 +282,9 @@ data PoolHost = PoolHost
     -- ^ Memory cap as systemd takes it
   , rts :: Maybe String
     -- ^ Options for the Haskell runtime
+  , arenas :: Maybe Int
+    -- ^ In how many parts the C library may split its memory. Fewer waste less of
+    -- it, but the workers wait for each other. Nothing: as many as it likes
   , dir :: FilePath
   } deriving (Eq, Show, Generic, ToJSON, FromJSON)
 
@@ -297,13 +300,14 @@ parsePool content = do
     [] -> Right Nothing
     host : columns -> either (Left . (("pool line " <> show n <> ": ") <>)) (Right . Just) $ do
       unless (validHost host) $ Left $ "invalid host name " <> show host
-      foldr (\c acc -> acc >>= column c) (Right (PoolHost host Nothing Nothing Nothing "echidna-runs")) columns
+      foldr (\c acc -> acc >>= column c) (Right (PoolHost host Nothing Nothing Nothing Nothing "echidna-runs")) columns
   column c h = case break (== '=') c of
     ("workers", '=':v) | Just w <- readMaybe v, w > (0 :: Int) -> Right (h { workers = Just w } :: PoolHost)
     ("mem", '=':v) | validMem v -> Right h { mem = Just v }
-    ("dir", '=':v) | plainPath v -> Right (PoolHost h.host h.workers h.mem h.rts v)
-    ("rts", '=':v) | Right r <- validRts v -> Right (PoolHost h.host h.workers h.mem (Just r) h.dir)
-    _ -> Left $ "invalid column " <> show c <> ", expected workers=N, mem=SIZE, rts=-OPTION,-OPTION or dir=PATH"
+    ("dir", '=':v) | plainPath v -> Right (PoolHost h.host h.workers h.mem h.rts h.arenas v)
+    ("rts", '=':v) | Right r <- validRts v -> Right (PoolHost h.host h.workers h.mem (Just r) h.arenas h.dir)
+    ("arenas", '=':v) | Just n <- readMaybe v, n > (0 :: Int) -> Right h { arenas = Just n }
+    _ -> Left $ "invalid column " <> show c <> ", expected workers=N, mem=SIZE, rts=-OPTION,-OPTION, arenas=N or dir=PATH"
   validMem v = let (digits, suffix) = span isDigit v
                in not (null digits) && suffix `elem` ["", "K", "M", "G", "T", "%"]
 
@@ -760,7 +764,7 @@ startShard base m environment token s = do
   void $ orThrow (s.host <> ": cannot start the shard") $
     remote m.ssh s.host startScript
       [s.dir, s.unit, fromMaybe "90%" s.slot.mem, shardScript (shardCommand m s.config s.slot "../section.json"), LBS.unpack (encode section), m.run]
-      (token <> "\n" <> environment)
+      (token <> "\n" <> environment <> foldMap (\n -> "MALLOC_ARENA_MAX=" <> show n <> "\n") s.slot.arenas)
   where
   -- what the config file says about the cluster, with the connection filled in
   clusterSection = do
