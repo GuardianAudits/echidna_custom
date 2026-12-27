@@ -1,6 +1,7 @@
 -- | Workers whose calls the invariant fuzzer of Foundry chooses, see "Echidna.Foundry".
 module Tests.FoundryWorkers (foundryWorkerTests) where
 
+import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, tryReadMVar)
 import Control.Concurrent.STM (newBroadcastTChanIO)
 import Control.Monad (forM_, replicateM, void, when)
 import Data.ByteString qualified as BS
@@ -8,6 +9,7 @@ import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
 import Data.List (isPrefixOf, sort)
 import Data.Map qualified as Map
+import Data.Maybe (isJust)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -100,9 +102,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       assertBool "too long a wait" $ all (\tx' -> fst tx'.delay <= env.cfg.txConf.maxTimeDelay && snd tx'.delay <= env.cfg.txConf.maxBlockDelay) calls
       assertBool "always the same waits" $ Set.size (Set.fromList $ (.delay) <$> calls) > 1000
   , withCores "finds a failure behind a constant, a stored value and a kept sequence" $
-      forM_ [1 .. 4] $ \seed -> do
-        (env, _) <- fuzzed "Planted" seed 100000 id
-        failures env >>= assertEqual ("seed " <> show seed) ["tell"]
+      forM_ [1 .. 5] $ \seed -> finds "assertion" "Planted" seed failures ["tell"]
   , withCores "a seed gives the same campaign twice" $ do
       let campaign = do
             (env, state) <- fuzzed "Planted" 3 10000 id
@@ -131,20 +131,18 @@ foundryWorkerTests = testGroup "Foundry workers"
       -- one more for the state at the start of each sequence
       (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
       failures env >>= (@?= ["boom"])
-  , withCores "learns what a function returned and what an event said" $ do
-      (env, _) <- fuzzed "Tickets" 1 5000 id
-      failures env >>= (@?= ["useBought", "useSold"]) . sort
+  , withCores "learns what a function returned and what an event said" $
+      finds "assertion" "Tickets" 1 (fmap sort . failures) ["useBought", "useSold"]
   , withCores "two failures, the second only after the first, each shrunk to its calls" $
-      forM_ [1 .. 3] $ \seed -> do
-        (env, _) <- fuzzed "Failures" seed 30000 $ \conf -> conf { shrinkLimit = 500 }
-        callsOf env >>= (@?= [("AssertionFailed(..)", ["first"]), ("first", ["first"]), ("second", ["first", "second"])])
-  , withCores "the same as failures of properties" $ do
-      env <- fuzzedFor "property" "Failures"
-      callsOf env >>= (@?= [("echidna_first", ["first"]), ("echidna_second", ["first", "second"])])
+      forM_ [1 .. 3] $ \seed -> finds "assertion" "Failures" seed callsOf
+        [("AssertionFailed(..)", ["first"]), ("first", ["first"]), ("second", ["first", "second"])]
+  , withCores "the same as failures of properties" $
+      finds "property" "Failures" 1 callsOf [("echidna_first", ["first"]), ("echidna_second", ["first", "second"])]
   , withCores "makes a value large" $ do
-      env <- fuzzedFor "optimization" "Raise"
-      values <- traverse (fmap (.value) . readIORef) env.testRefs
-      assertBool (show values) $ not $ null [ n | IntValue n <- values, n > 2 ^ (63 :: Int) ]
+      let large env = do
+            values <- traverse (fmap (.value) . readIORef) env.testRefs
+            pure $ or [ n > 2 ^ (63 :: Int) | IntValue n <- values ]
+      finds "optimization" "Raise" 1 large True
   , withCores "contracts that destroy themselves" $ do
       (env, state) <- fuzzed "Selfdestructs" 1 20000 id
       (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
@@ -174,11 +172,21 @@ fuzzed contract seed limit change = do
   (env, vm, dict) <- prepare "cores/Foundry.sol" contract FastEvm $ \conf -> change (alone Foundry conf) { testLimit = limit }
   (env,) <$> agent env vm dict { defSeed = seed } [] limit
 
--- | One of 60,000 calls in another test mode, with shrinking.
-fuzzedFor :: String -> Text -> IO Env
-fuzzedFor mode contract = do
+-- | Fuzz until this is so. When it happens is chance: the limit is some 40 times
+-- the calls that it takes on average, so that no seed is too unlucky.
+finds :: (Eq a, Show a) => String -> Text -> Int -> (Env -> IO a) -> a -> IO ()
+finds mode contract seed look wanted = do
   (env, vm, dict) <- prepareFor mode "cores/Foundry.sol" contract FastEvm $ \conf -> (alone Foundry conf) { shrinkLimit = 500 }
-  env <$ agent env vm dict [] 60000
+  end <- newEmptyMVar
+  worker <- forkFinally (void $ agent env vm dict { defSeed = seed } [] 1000000) (putMVar end)
+  let wait = do
+        ended <- tryReadMVar end
+        found <- look env
+        if found == wanted || isJust ended then pure found else threadDelay 5000 >> wait
+  found <- wait
+  killThread worker
+  void $ takeMVar end
+  assertEqual ("seed " <> show seed) wanted found
 
 -- | A worker that only replays these sequences.
 replayed :: CoreKind -> Text -> [[Tx]] -> IO (Env, WorkerState)

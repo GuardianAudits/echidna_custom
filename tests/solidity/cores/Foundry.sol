@@ -85,7 +85,7 @@ contract Failures {
         if (key == 314159265358979323) { stage = 1; emit AssertionFailed("first"); }
     }
     function second(uint256 key) external {
-        if (stage == 1 && key == 141421356237309504) { stage = 2; assert(false); }
+        if (stage == 1 && key == 141421356237309504) { stage = 2; emit AssertionFailed("second"); }
     }
 
     function echidna_first() external view returns (bool) { return stage == 0; }
