@@ -16,10 +16,12 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit ((@?=), assertBool, testCase)
 import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), property, testProperty, resize)
 
+import EVM.ABI (abiValueType)
 import EVM.Solidity (SourceCache(..))
 import EVM.Types (Addr, W256)
 
 import Echidna.ABI (abiCalldata, calldataLengthOf)
+import Echidna.Foundry (decodeExact)
 import Echidna.Output.Corpus (findTxs, loadTxs)
 import Echidna.Output.Source (CoverageSnapshot(..), coverageLineHits, ppCoveredCode)
 import Echidna.Types.Coverage (CoverageFileType(..))
@@ -51,6 +53,9 @@ encodingJSONTests =
     , testProperty "the length of calldata is right without encoding it" $ property $ do
         args <- resize 12 arbitrary
         pure $ calldataLengthOf args === BS.length (abiCalldata "f()" (V.fromList args))
+    , testProperty "arguments that are decoded one by one are the same" $ property $ do
+        args <- resize 12 arbitrary
+        pure $ decodeExact (abiValueType <$> args) (BS.drop 4 $ abiCalldata "f()" $ V.fromList args) === args
     , testCase "coverage output escapes invalid source bytes" $ do
         let sourceCache = SourceCache
               { files = Map.singleton 0 ("Bad.sol", BS.pack [0x63, 0x6f, 0xfd, 0x0a, 0x6f, 0x6b])

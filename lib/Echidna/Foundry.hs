@@ -23,6 +23,7 @@ module Echidna.Foundry
   , Targets(..)
   , targetsOf
   , decodeCall
+  , decodeExact
   , calldataOf
   , onlyCalls
   ) where
@@ -31,7 +32,7 @@ import Control.Exception (bracket, throwIO)
 import Control.Monad (forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (evalStateT)
-import Data.Binary.Get (runGetOrFail)
+import Data.Binary.Get (runGet, runGetOrFail)
 import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -339,7 +340,7 @@ beginRun foundry = do
 nextCall :: FoundryCore -> IO (Maybe Tx)
 nextCall foundry = do
   next <- fromCore foundry (c_coreNext foundry.core) $ \case
-    0 -> Just <$> getCallAs foundry
+    0 -> Just <$> getChosen foundry
     _ -> pure Nothing
   forM (join next) $ \(tx, calldata) -> tx <$ writeIORef foundry.worker.asked (Just (foundry.core, calldata))
 
@@ -428,11 +429,15 @@ onlyCalls leftOut = go (0, 0)
 -- * Calls
 
 getCall :: FoundryCore -> Reader Tx
-getCall foundry = fst <$> getCallAs foundry
+getCall foundry = fst <$> getCallAs foundry (pure False)
 
--- | A call and its calldata.
-getCallAs :: FoundryCore -> Reader (Tx, ByteString)
-getCallAs foundry = do
+-- | The next call and its calldata. Here the core also says whether that is the
+-- exact encoding of arguments of the function.
+getChosen :: FoundryCore -> Reader (Tx, ByteString)
+getChosen foundry = getCallAs foundry ((== 1) <$> word64)
+
+getCallAs :: FoundryCore -> Reader Bool -> Reader (Tx, ByteString)
+getCallAs foundry isExact = do
   src <- getAddress
   dst <- getAddress
   value <- getNum
@@ -440,7 +445,11 @@ getCallAs foundry = do
   blocks <- getNum
   gasprice <- getNum
   calldata <- getBytes
-  pure (Tx { call = decodeCall foundry.functions dst calldata, src, dst, gas = foundry.gasOfCall, gasprice, value, delay = (time, blocks) }, calldata)
+  exact <- isExact
+  let call = case Map.lookup (dst, selectorOf calldata) foundry.functions of
+        Just (name, types) | exact -> SolCall (name, decodeExact types $ BS.drop 4 calldata)
+        _ -> decodeCall foundry.functions dst calldata
+  pure (Tx { call, src, dst, gas = foundry.gasOfCall, gasprice, value, delay = (time, blocks) }, calldata)
 
 putCall :: Tx -> Words
 putCall tx = address tx.src . address tx.dst . num tx.value . num (fst tx.delay) . num (snd tx.delay)
@@ -462,6 +471,23 @@ decodeCall functions dst calldata = fromMaybe (SolCalldata calldata) $ do
   case runGetOrFail (getAbi $ AbiTupleType $ V.fromList types) (LBS.fromStrict encoded) of
     Right (_, _, args@(AbiTuple values)) | encodeAbiValue args == encoded -> Just $ SolCall (name, V.toList values)
     _ -> Nothing
+
+-- | The arguments in calldata that the core calls an exact encoding of these
+-- types. Each one is decoded when somebody looks at it, for most calls nobody
+-- does.
+decodeExact :: [AbiType] -> ByteString -> [AbiValue]
+decodeExact types encoded = zipWith argument types (scanl (+) 0 $ headSize <$> types)
+  where
+  -- a dynamic one stands behind the others, and an offset in its place
+  headSize type' = if isDynamic type' then 32 else staticSize type'
+  argument type' at = decode type' $ if isDynamic type' then offset else at
+    where offset = BS.foldl' (\n byte -> n * 256 + fromIntegral byte) 0 $ BS.take 32 $ BS.drop at encoded
+  decode type' at = runGet (getAbi type') $ LBS.fromStrict $ BS.drop at encoded
+  isDynamic type' = abiKind type' == Dynamic
+  staticSize = \case
+    AbiArrayType n type' -> n * staticSize type'
+    AbiTupleType fields -> sum (staticSize <$> fields)
+    _ -> 32
 
 -- * Lists of words, see "Echidna.Evm2.Words"
 
