@@ -6,12 +6,12 @@ module Tests.Cores (coreTests) where
 import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
 import Control.Monad (forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
-import Control.Monad.Random.Strict (MonadRandom, Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
+import Control.Monad.Random.Strict (MonadRandom(..), Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
 import Control.Monad.Reader (ReaderT, runReaderT)
 import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, runStateT, state)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
-import Data.IORef (modifyIORef, newIORef, readIORef, writeIORef)
+import Data.IORef (modifyIORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (genericLength, isInfixOf, isPrefixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map qualified as Map
@@ -334,6 +334,25 @@ coreTests = testGroup "Kinds of workers"
         tests <- traverse readIORef env.testRefs
         let failed = [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]
         assertEqual ("seed " <> show seed) ["guess", "narrow", "top"] $ sort failed
+  , testCase "a failure that hevm does not confirm is kept with the calls that were chosen" $
+      when Evm2.available $ withSolcVersion (Just (>= solcV (0,8,25))) $
+        -- one of the two also compares the whole sequence with hevm
+        forM_ [0, 1] $ \engineCheck -> withSystemTempDirectory "unconfirmed" $ \dir -> do
+          campaign@(_, vm, _) <- prepareFile "basic/engines-failures.sol" 7 "Failures" FastEvm $ \conf ->
+            conf { cores = [Medusish], corpusDir = Just dir, engineCheck }
+          chosenRef <- newIORef []
+          let chosen choose = do
+                tx <- choose
+                tx <$ liftIO (modifyIORef' chosenRef (<> [tx]))
+              anyNumber = call "real" . (* 5) <$> getRandomR (1, 10 ^ (9 :: Int))
+              onlyInEvm2 = (call "evm2Only" 0) { call = SolCall ("evm2Only", []) }
+          _ <- asWorker (rulesOf Medusish) campaign $
+            callseqDeciding Generated (pure ()) vm $ map chosen [anyNumber, anyNumber, anyNumber, pure onlyInEvm2]
+          expected <- readIORef chosenRef
+          length expected @?= 4
+          kept <- map snd <$> loadTxs (dir </> "unconfirmed")
+          assertBool "nothing was kept" $ not (null kept)
+          forM_ kept (@?= expected)
   , testCase "without Slither the sum of two numbers of the source is found" $ when Evm2.available $
       forM_ [1, 2, 3] $ \seed -> do
         campaign@(env, _, _) <- prepareFile "cores/Planted.sol" seed "Planted" FastEvm $ \conf ->
