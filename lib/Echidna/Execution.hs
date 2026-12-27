@@ -52,7 +52,7 @@ import Echidna.Types.Core (Rules(invariants), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.Signature (FunctionName, isInvariant)
+import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM)
 import Echidna.Types.Test qualified as Test
@@ -365,8 +365,9 @@ keepSequence txs = do
   -- Even if this takes a bit of time, this is okay as finding new coverage
   -- is expected to be infrequent in the long term
   liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp ->
-    -- Corpus is a bit too lazy, force the evaluation to reduce the memory usage
-    let !corp' = force $ Set.insert (ncallseqs + 1, txs) corp
+    -- Corpus is a bit too lazy, force the evaluation to reduce the memory usage.
+    -- What was in it before has been evaluated already.
+    let !corp' = Set.insert (ncallseqs + 1, force txs) corp
     in (corp', ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
