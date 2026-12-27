@@ -28,6 +28,7 @@ struct Given<'a> {
     exchange: Option<u64>,
     longest_wait: Option<u64>,
     max_value: Option<u64>,
+    saved_states: bool,
     rejects: bool,
     items: &'a [&'a str],
     /// What comes behind the exchange.
@@ -41,6 +42,7 @@ const USUAL: Given = Given {
     exchange: None,
     longest_wait: None,
     max_value: None,
+    saved_states: false,
     rejects: false,
     items: &[SET],
     more: &[],
@@ -56,8 +58,9 @@ impl Given<'_> {
         maybe(&mut out, self.longest_wait);
         out.u64(self.max_value.is_some() as u64);
         self.max_value.iter().for_each(|most| out.word(&U256::from(*most)));
-        // gas price and the three limits, saved states, inner calls
-        out.0.extend([0; 6]);
+        // gas price and the three limits
+        out.0.extend([0; 4]);
+        out.0.extend([self.saved_states as u64, 0]);
         out.u64(self.rejects as u64);
         out.u64(0);
         out.u64(SENDERS.len() as u64);
@@ -536,7 +539,7 @@ fn a_sequence_that_was_given_is_the_next_run() {
     let mut worker = Worker::new(base(&sum()), USUAL);
     let call = solution();
     assert_eq!(worker.import(&[]), [0, 0]);
-    assert_eq!(worker.import(&vec![call.clone(); DEPTH as usize + 1]), [0, 0]);
+    assert_eq!(worker.import(&vec![call.clone(); LONGEST * DEPTH as usize + 1]), [0, 0]);
     let nobody = Call { sender: Address::ZERO, ..call.clone() };
     assert_eq!(worker.import(&[nobody]), [0, 0]);
     assert_eq!(worker.import(&[call.clone()]), [0, 1]);
@@ -880,6 +883,161 @@ fn a_run_says_which_file_it_replays() {
     assert_eq!(first.import(&vec![solution(); 5]), [0, 1]);
     assert_eq!(first.begin_at(), None);
     assert_eq!(first.working().mail.file().unwrap().len(), 5);
+}
+
+/// Counts its calls in slot 0, goes through a loop as many times, and writes its argument into one of
+/// 32 other slots. So slot 0 says whether a sequence is complete, and a long one reaches new counts.
+fn counter() -> Vec<u8> {
+    // PUSH0, SLOAD, PUSH1 1, ADD, DUP1, PUSH0, SSTORE,
+    // 8: JUMPDEST, PUSH1 1, SWAP1, SUB, DUP1, PUSH1 8, JUMPI, POP,
+    // PUSH1 4, CALLDATALOAD, DUP1, PUSH1 31, AND, PUSH1 1, ADD, SSTORE, STOP
+    hex!("5f54600101805f555b60019003806008575060043580601f166001015500").to_vec()
+}
+
+/// The states that an answer of `evm2_core_call` wants to be kept and dropped.
+fn states_of(answer: &[u64]) -> (Option<u64>, Vec<u64>) {
+    let input = &mut reader_of(&answer[1..]);
+    let skip = |input: &mut Reader<'_>, words: usize| (0..words).for_each(|_| _ = input.u64());
+    // how it ended and gas left, then block and time
+    skip(input, 2);
+    (input.word(), input.word(), input.bytes());
+    many(input, |log| (log.address(), many(log, Reader::word), log.bytes()));
+    many(input, |change| {
+        let (_, flags) = (change.address(), change.u64());
+        (change.word(), change.u64());
+        if flags & 1 != 0 {
+            change.bytes();
+        }
+        many(change, |slot| (slot.word(), slot.word()));
+    });
+    many(input, |code| (code.u64(), code.u64(), code.bytes()));
+    many(input, |block| (block.u64(), block.u64(), many(block, Reader::u64)));
+    many(input, |edge| skip(edge, 3));
+    // the last instruction, the numbers of the codes, new coverage
+    skip(input, 4);
+    let keep = (input.u64() != 0).then(|| input.u64());
+    let drop = many(input, Reader::u64);
+    assert!(input.is_empty());
+    (keep, drop)
+}
+
+/// A worker whose caller keeps the states, as Echidna does.
+struct Keeper {
+    worker: Worker,
+    kept: HashMap<u64, (crate::probe::Saved, U256, U256, Vec<Call>)>,
+    dropped: Vec<u64>,
+    last: Option<u64>,
+}
+
+impl Keeper {
+    fn new(worker: Worker) -> Self {
+        Self { worker, kept: HashMap::default(), dropped: Vec::new(), last: None }
+    }
+
+    /// A run. Gives back the state that it started from, and all calls from the state after setUp.
+    fn run(&mut self) -> (Option<u64>, Vec<Call>) {
+        let worker = &mut self.worker;
+        let machine = unsafe { &mut *worker.machine };
+        (worker.block, worker.time) = (U256::ZERO, U256::ZERO);
+        machine.reset(crate::Patch::default());
+        let answer = take(|len| unsafe { evm2_core_begin(worker.core, len) });
+        let input = &mut reader_of(&answer[1..]);
+        let from = (input.u64() != 0).then(|| input.u64());
+        let mut calls = many(input, read_core_call);
+        if let Some(number) = from {
+            let (saved, block, time, led_here) = &self.kept[&number];
+            assert_eq!(&calls, led_here);
+            machine.restore(saved);
+            (worker.block, worker.time) = (*block, *time);
+        }
+        loop {
+            let next = worker.next();
+            if next == [1] {
+                break;
+            }
+            calls.push(read_core_call(&mut reader_of(&next[1..])));
+            let input = worker.input(&next);
+            let answer = worker.run(&input);
+            assert_eq!(answer[0], 0, "{}", error(&answer));
+            let (keep, drop) = states_of(&answer);
+            for number in drop {
+                assert!(self.kept.remove(&number).is_some() && Some(number) != from);
+                self.dropped.push(number);
+            }
+            if let Some(number) = keep {
+                assert!(self.last < Some(number), "a number comes once");
+                self.last = keep;
+                self.kept.insert(number, (machine.save(), worker.block, worker.time, calls.clone()));
+            }
+        }
+        assert_eq!(worker.end()[0], 0);
+        (from, calls)
+    }
+}
+
+/// The calls of a run, and the most of a run with those before its saved state.
+const LENGTHS: [usize; 2] = [DEPTH as usize, LONGEST * DEPTH as usize];
+
+#[test]
+fn a_run_goes_on_from_a_state_that_was_kept() {
+    let mut worker = Keeper::new(Worker::new(base(&counter()), Given { saved_states: true, longest_wait: Some(9), ..USUAL }));
+    let [mut from_setup, mut longest] = [0, 0];
+    for _ in 0..600 {
+        let (from, calls) = worker.run();
+        // The machine is where these calls lead from the state after setUp.
+        assert_eq!(worker.worker.first_slot(), U256::from(calls.len()));
+        let waited = calls.iter().filter_map(|call| call.wait_seconds).sum::<U256>();
+        assert_eq!(worker.worker.time, waited);
+        assert!(from.is_some() || calls.len() == DEPTH as usize);
+        from_setup += from.is_none() as usize;
+        longest = longest.max(calls.len());
+    }
+    assert!((1..300).contains(&from_setup), "{from_setup} of 600 runs");
+    assert_eq!(longest, LENGTHS[1]);
+    assert!(!worker.dropped.is_empty());
+    assert_eq!(worker.worker.stats()[8], worker.kept.len() as u64);
+}
+
+/// What the core keeps of a run from a saved state has the calls before that state, also when the
+/// state itself is long gone.
+#[test]
+fn a_find_is_complete_without_the_state_that_it_started_from() {
+    let base = Arc::new(base(&counter()));
+    let [mut first, second] =
+        [0, 1].map(|worker| Worker::beside(&base, Given { worker, workers: 2, saved_states: worker == 1, ..USUAL }));
+    let mut second = Keeper::new(second);
+    let mut finds = Vec::new();
+    for _ in 0..600 {
+        let (from, calls) = second.run();
+        while let Some(find) = first.working().mail.receive() {
+            assert_eq!(find.calls()[..], calls[..find.calls().len()]);
+            finds.push((from, find));
+        }
+    }
+    finds.retain(|(from, _)| from.is_some_and(|from| second.dropped.contains(&from)));
+    assert!(!finds.is_empty(), "no find from a state that is gone");
+    for (_, find) in &finds {
+        let calls = find.calls();
+        assert!(calls.len() > DEPTH as usize);
+        // The first worker replays it whole, and its next run has the usual length again.
+        second.worker.working().mail.send(Found::clone(find));
+        assert_eq!(first.whole_run(), calls);
+        assert_eq!(first.first_slot(), U256::from(calls.len()));
+        assert_eq!(first.whole_run().len(), DEPTH as usize);
+    }
+}
+
+#[test]
+fn a_file_may_be_as_long_as_a_run_with_a_saved_state() {
+    let [usual, longest] = LENGTHS;
+    for saved_states in [false, true] {
+        let mut worker = Worker::new(base(&counter()), Given { saved_states, ..USUAL });
+        assert_eq!(worker.import(&vec![solution(); longest + 1]), [0, 0]);
+        assert_eq!(worker.import(&vec![solution(); longest]), [0, 1]);
+        assert_eq!(worker.whole_run().len(), longest);
+        assert_eq!(worker.first_slot(), U256::from(longest));
+        assert_eq!(worker.whole_run().len(), usual, "also when it is made from the file");
+    }
 }
 
 #[test]

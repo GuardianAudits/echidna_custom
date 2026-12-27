@@ -21,16 +21,21 @@ Known differences from Foundry:
 - more than 65,536 calls of a run rejected by vm.assume: Foundry stops the whole test with an error. The
   interface has no error, so the module ends the run and keeps nothing of it: next_call gives None right
   after a rejected call, which happens in no other case. Session::gave_up of the driver says it.
-- a call after which a check fails: Foundry looks at the check first, and does not count the state after
-  that call or save it (invariant/mod.rs:1478-1505). The module is told before the host checks, so it does.
+- a call after which a check fails: Foundry looks at the check first. If it broke the last invariant that
+  still held, the test ends, and the state after that call is not counted or saved (invariant/mod.rs:1478-1505).
+  The module is told before the host checks, so it counts and saves it. As long as one invariant holds, both do.
 - the slots of a saved state, which only count against their common limit: here those with a value after
   setUp and those written since; Foundry counts the slots in its cache.
 - calls that one target makes into another are not reused as calls of their own (corpus.rs:1449-1472), so
   Wants::inner_calls is never set. It makes no difference with one target.
 - driver/src/session.rs: the machine does not take a payment from the sender, as Echidna does not. Senders never get poorer.
 
+- shim/src/edge.rs: an immutable may have any size, because Solar writes it into an operand of its own size;
+  Foundry only knows the 32 bytes of solc. shim/testdata has an example.
+
 Further differences when Echidna drives the core (evm2/src/cores.rs):
-- every run starts after setUp and has as many calls as Echidna says; no saved states.
+- every run has as many calls of its own as Echidna says. The states that runs start from are Echidna's;
+  the core only knows their numbers and the calls that led there.
 - a call that vm.assume ends counts as reverted and keeps its place, as in hevm.
 - a failed test does not end a run, and the core hears nothing of it, nor of the value of an optimization test.
 - a call that evm2 cannot do runs in hevm. The core only learns whether it reverted and what it returned.

@@ -105,6 +105,10 @@ struct Working {
     mail: Mail,
 }
 
+/// How many runs long a sequence can be: before a saved state are at most the calls of four runs
+/// (foundry-core/core/src/snapshot.rs, `MAX_PREFIX_DEPTHS`), and then comes a run.
+const LONGEST: usize = 5;
+
 enum Next {
     Call(Call),
     Finished,
@@ -130,8 +134,8 @@ enum Next {
 ///   9. how many values the dictionary holds (maybe word); nothing: Foundry's limit, 9,830,400
 ///   10. how many addresses (maybe word); nothing: 15,728,640
 ///   11. how many literals (maybe word); nothing: 6,553,600
-///   12. runs from saved states (flag). 0 for now, 1 is refused until Echidna can do it, see
-///       `evm2_core_begin`.
+///   12. runs from saved states (flag), as in Foundry. The core says which states the caller keeps:
+///       see `evm2_core_call` and `evm2_core_begin`.
 ///   13. calls between contracts are reused as calls of their own (flag). 0 for now, 1 is refused.
 ///   14. a call that `vm.assume` ends is *rejected*, as in Foundry (flag). 0 for now: it counts as
 ///       reverted, see `evm2_core_tell_plain`.
@@ -226,7 +230,8 @@ pub unsafe extern "C" fn evm2_core_new(base: *const Base, input: *const u64, len
 /// worker. A worker that stops leaves its sequence to another one.
 ///
 /// Input: list of call. The first one starts from the state after setUp. A sequence is left out if it
-/// is empty, longer than a run, or has no call that this core could have made itself. Its other calls
+/// is empty, longer than the longest one that a run from a saved state can leave (five times setting
+/// 4), or has no call that this core could have made itself. Its other calls
 /// (another target, function or sender) run as they are, because the state that they lead to may be
 /// what the sequence is about. They also turn up in runs that are made from the sequence, always
 /// with the same arguments. The caller has to leave out sequences that create a contract, and to add
@@ -249,9 +254,11 @@ pub unsafe extern "C" fn evm2_core_import(core: *mut Hosted, input: *const u64, 
 ///
 /// Answer: 0, then
 /// 1. the saved state to start from (maybe word): a number that an answer of `evm2_core_call` gave.
-///    Without setting 12 always nothing, and the run starts from the state after setUp.
+///    It was not dropped since, and is not dropped during this run. Nothing: the run starts from the
+///    state after setUp, as always without setting 12.
 /// 2. the calls that lead to that state from the state after setUp (list of call), for an Echidna
-///    that did not keep it. They are not told to the core. Without setting 12 always empty.
+///    that did not keep it. They are not told to the core. Without waits (settings 5 and 6) reverted
+///    calls are left out, because they change nothing.
 /// 3. the sequence of the start corpus that this run replays (maybe word): which call of
 ///    `evm2_core_import` gave it, counted from 0, also those calls that answered 0. Of a sequence
 ///    that was given twice it is the first one. The number means the same in all workers, because
@@ -311,7 +318,9 @@ pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) 
 /// - 0, then the result, the changes and Echidna's coverage. The core was told. Behind all that
 ///   follows what the core says, which a caller who does not need it may leave unread:
 ///   1. the call reached something new for Foundry (flag)
-///   2. keep the state after this call under this number (maybe word). Only with setting 12.
+///   2. keep the state after this call, with its block, under this number (maybe word). Only with
+///      setting 12. No number comes twice. A failed test makes no difference: Foundry keeps such a
+///      state too, as long as one of its tests still holds.
 ///   3. drop the states with these numbers (list of word). Only with setting 12.
 /// - 1, 2: an account or a slot of the live chain is missing. The core was not told. Learn it and
 ///   call again with the same input.
@@ -546,7 +555,7 @@ impl Working {
     }
 
     fn import(&mut self, sequence: Vec<Call>) -> bool {
-        let fits = sequence.len() <= self.depth as usize && self.core.takes(&sequence);
+        let fits = sequence.len() <= LONGEST * self.depth as usize && self.core.takes(&sequence);
         if fits {
             let mut words = Writer::default();
             sequence.iter().for_each(|call| write_core_call(&mut words, call));
@@ -580,6 +589,7 @@ impl Working {
             // that it has time for calls of its own.
             let calls = found.calls();
             self.replayed = calls.len();
+            self.left = self.left.max(calls.len() as u32);
             self.core.import(calls);
         }
         self.core.begin_run()
@@ -761,10 +771,11 @@ fn settings(input: &mut Reader<'_>) -> Result<(Settings, U256, U256, bool), Stri
     }
     let (saved_states, inner_calls, rejects) = (input.u64(), input.u64(), input.u64() != 0);
     let functions_to_raise = input.u64();
-    if (saved_states, inner_calls, functions_to_raise) != (0, 0, 0) {
-        return Err("saved states, inner calls and optimization are not connected yet".into());
+    if (inner_calls, functions_to_raise) != (0, 0) {
+        return Err("inner calls and optimization are not connected yet".into());
     }
-    (settings.saved_states, settings.inner_calls, settings.optimization) = (false, false, false);
+    settings.saved_states = saved_states != 0;
+    (settings.inner_calls, settings.optimization) = (false, false);
     Ok((settings, seed, max_value, rejects))
 }
 
