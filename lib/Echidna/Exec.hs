@@ -7,6 +7,7 @@ module Echidna.Exec
   , execTxOrThrow
   , execTxWithCov
   , execQuestion
+  , execQuestions
   , execTxWithCovObserving
   , execTxForWorker
   , initialVM
@@ -49,8 +50,9 @@ import EVM.GetCode qualified as GetCode
 import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
+import Echidna.ABI (abiCalldata, encodeSig)
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (askEvm2, callEvm2, callName, countsIn, judgeIn, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
+import Echidna.Evm2 (askAll, askEvm2, callEvm2, callName, countsIn, judgeIn, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom, showError)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
 import Echidna.SourceMapping (codeProgram, codeTypeOf, lookupUsingCodehashOrInsert)
@@ -59,11 +61,12 @@ import Echidna.Transaction
 import Echidna.Types (ExecException(..), fromEVM, emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (Env(..), EConfig(..), UIConf(..), OperationMode(..), OutputFormat(Text))
+import Echidna.Types.Signature (SolSignature)
 import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry, isJumpOp, newCovEntry, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
-import Echidna.Types.Tx (TxCall(..), Tx(call, dst, delay, gasprice), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
+import Echidna.Types.Tx (TxConf(..), TxCall(..), Tx(call, dst, delay, gasprice), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
 import Echidna.Utility (firstLine, getTimestamp, timePrefix)
 
 -- | Broad categories of execution failures: reversions, illegal operations, and ???.
@@ -302,6 +305,17 @@ clearTxBookkeeping vm =
      , constraints = mempty
      , keccakPreImgs = mempty
      }
+
+-- | What these functions of a contract return, called from this sender in the
+-- same state. 'Nothing' for one that does more than return, 'execQuestion' has
+-- to run it.
+execQuestions :: (MonadIO m, MonadReader Env m) => CovSlot -> VM Concrete -> Addr -> Addr -> [SolSignature] -> m [Maybe BS.ByteString]
+execQuestions slot vm sender target signatures = do
+  env <- ask
+  case env.evm2 of
+    Just evm2 | env.cfg.campaignConf.engine == FastEvm, not (null signatures) ->
+      liftIO $ askAll env evm2 slot vm sender target env.cfg.txConf.txGas [ abiCalldata (encodeSig s) mempty | s <- signatures ]
+    _ -> pure $ Nothing <$ signatures
 
 -- | Run a call whose changes nobody needs, only its answer, in evm2 if it can.
 execQuestion

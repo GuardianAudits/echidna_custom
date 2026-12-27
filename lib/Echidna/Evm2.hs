@@ -13,6 +13,7 @@ module Echidna.Evm2
   , workerOf
   , replayEvm2
   , askEvm2
+  , askAll
   , countsIn
   , judgeIn
   , handInCounts
@@ -232,6 +233,42 @@ askEvm2 env evm2 slot vm tx =
     Right (_, result, after, _) -> pure $ Just (result, after)
     Left why -> Nothing <$ noteRefused evm2 why
 
+-- | Ask a contract many things at once, each about the state in the 'VM': what
+-- the function with this calldata returns. 'Nothing' when it does not simply
+-- return: it reverted, emitted an event, or needs what evm2 does not have. Then
+-- 'askEvm2' says more. It is one step into Rust that builds no 'VM', for the
+-- questions after every call, which nearly always just return.
+askAll :: Env -> Evm2 -> CovSlot -> VM Concrete -> Addr -> Addr -> Word64 -> [ByteString] -> IO [Maybe ByteString]
+askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.slotIx of
+  Just ref | not env.cfg.allEvents, not (hasSelfdestructed vm target), Map.member (LitAddr target) vm.env.contracts -> do
+    shared <- sharedFor env evm2 vm
+    worker <- workerFor shared ref (countsIn env slot) (judgeIn env evm2 slot)
+    sync evm2 shared worker vm.env.contracts
+    let input = blockWords vm.block . address sender . address target . (gas :) . num 0
+          . (fromIntegral (length questions) :) . \end -> foldr bytes end questions
+    withWords input $ \p n -> alloca $ \len -> do
+      out <- c_machineCheck worker.machine p n len
+      size <- peek len
+      answers <- flip evalStateT out $ word64 >>= \case
+        0 -> times getOne
+        -- the machine broke and is a new one
+        _ -> none <$ lift (hold worker shared.start)
+      answers <$ c_free out size
+  _ -> pure none
+  where
+  none = Nothing <$ questions
+  getOne = word64 >>= \case
+    0 -> do
+      output <- getBytes
+      quiet <- null <$> getLogs
+      pure $ if quiet then Just output else Nothing
+    1 -> Nothing <$ getBytes <* getLogs
+    2 -> Nothing <$ getBytes
+    _ -> Nothing <$ (word64 >>= \case
+      1 -> void getAddress
+      2 -> getAddress >> void getNum
+      _ -> void getBytes)
+
 -- | Where the machine of a fuzz worker counts. When the engines are compared,
 -- hevm runs every call and counts it.
 countsIn :: Env -> CovSlot -> Maybe CovSlot
@@ -301,11 +338,18 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
     supported = not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
       && Map.member (LitAddr tx.dst) vm0.env.contracts
       && case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False }
-    input ready forget = num (forceWord ready.block.number) . num (forceWord ready.block.timestamp)
-      . address (forceAddr ready.block.coinbase) . num ready.block.baseFee . num ready.block.prevRandao
-      . num (fromIntegral ready.block.gaslimit)
-      . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
+    input ready forget = blockWords ready.block . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
       . bytes (forceBuf ready.state.calldata) . ((if evm2.reports == OnlyAnswer then 2 else if forget then 1 else 0) :)
+
+blockWords :: Block -> Words
+blockWords block = num (forceWord block.number) . num (forceWord block.timestamp)
+  . address (forceAddr block.coinbase) . num block.baseFee . num block.prevRandao . num (fromIntegral block.gaslimit)
+
+getLogs :: Reader [Expr Log]
+getLogs = times $ do
+  a <- getAddress
+  topics <- times getNum
+  LogEntry (WAddr (LitAddr a)) <$> (ConcreteBuf <$> getBytes) <*> pure (Lit <$> topics)
 
 -- | The state after a reverted call: that before it, but later. What the call was
 -- and how it ended stays, the tests look at it. 'ready' is the 'VM' that was set
@@ -333,10 +377,7 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     number <- getNum
     timestamp <- getNum
     output <- ConcreteBuf <$> getBytes
-    logs <- times $ do
-      a <- getAddress
-      topics <- times getNum
-      LogEntry (WAddr (LitAddr a)) <$> (ConcreteBuf <$> getBytes) <*> pure (Lit <$> topics)
+    logs <- getLogs
     learned <- lift $ readIORef shared.learned
     changes <- times $ getChange learned
     let !contracts = foldl' (\m (a, c) -> Map.insert (LitAddr a) c m) vm.env.contracts changes
