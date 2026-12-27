@@ -61,7 +61,7 @@ import Echidna.Cluster.Hub.State (HubConf(..), LogRecord, applyRecord, emptyHub,
 import Echidna.Cluster.Launch.Scripts
 import Echidna.Cluster.Setup (loadToken)
 import Echidna.Solidity (compileContracts)
-import Echidna.Solidity.Foundry (forgeOut, foundryOutArg)
+import Echidna.Solidity.Foundry (forgeOut, foundryOutArg, keepProjectFolders)
 import Echidna.Types.Cluster (validShardName)
 import Echidna.Types.Config (EConfig(..))
 import Echidna.Types.Solidity (SolConf(..))
@@ -662,6 +662,8 @@ prepare suite home file configs = do
       -- the build the hosts will use, not an old one in the default directory
       let args = maybe cfg.solConf.cryticArgs words cryticArgs
       output <- compileContracts (cfg.solConf { cryticArgs = args } :: SolConf) (pure file)
+      -- the hosts have no forge that could tell, but the workers need the folders
+      keepProjectFolders file
       checkSources (bundle </> "suite") [ path | (path, _) <- Map.elems output.sources.files ]
       pure output
   digest <- dropWhileEnd isSpace <$> orThrow "cannot pack the suite" (local sealScript [bundle, home </> "bundle.tar.gz"])

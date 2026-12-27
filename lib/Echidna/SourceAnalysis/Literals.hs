@@ -15,15 +15,14 @@ import Data.Char (chr, isAlpha, isAscii, isDigit, isHexDigit, isSpace)
 import Data.List (intercalate, isPrefixOf, isSuffixOf, partition, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
 import Data.Ord (Down(..))
 import Data.Ratio ((%))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Numeric (readHex)
 import System.Directory (makeAbsolute)
-import System.Environment (lookupEnv)
 import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
 import EVM.ABI (AbiType)
@@ -99,9 +98,7 @@ readProjectCode :: [FilePath] -> FilePath -> FilePath -> SourceCache -> IO Proje
 readProjectCode more tested root cache = do
   absRoot <- makeAbsolute root
   folders <- projectFolders root
-  profile <- fromMaybe "default" <$> lookupEnv "FOUNDRY_PROFILE"
-  let code = projectCode more tested absRoot folders cache
-  pure code { from = maybe "" (const $ "profile " <> profile <> ", ") folders <> code.from }
+  pure $ projectCode more tested absRoot folders cache
 
 -- | Like Foundry it takes what lies in the folders for sources and tests. See
 -- LiteralsCollector::process in crates/evm/fuzz/src/strategies/literals.rs;
@@ -125,7 +122,7 @@ projectCode more tested absRoot known cache = ProjectCode
     | parts (takeDirectory tested) == root = [relative tested]
     | otherwise = [relative $ takeDirectory tested]
   (rule, isOwn) = case known of
-    Just folders -> ("folders " <> folders.src <> " and " <> folders.test, (`isIn` [folders.src, folders.test]))
+    Just folders -> ("profile " <> T.unpack folders.profile <> ", folders " <> folders.src <> " and " <> folders.test, (`isIn` [folders.src, folders.test]))
     Nothing -> ("no foundry.toml that forge can read, all but " <> intercalate ", " libraries, not . (`isIn` libraries))
   libraries = ["lib", "node_modules", "script"]
   isIn path = any $ \folder -> parts folder `isPrefixOf` parts path

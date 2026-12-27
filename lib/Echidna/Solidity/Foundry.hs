@@ -15,6 +15,7 @@ module Echidna.Solidity.Foundry
   , enumFunctions
   , forgeOut
   , projectFolders
+  , keepProjectFolders
   , readFoundryBuilds
   , restoreImmutableReferences
   , foundryOutArg
@@ -25,8 +26,8 @@ module Echidna.Solidity.Foundry
 import Control.Exception (IOException, try)
 import Control.Monad (forM, guard, (>=>))
 import Data.Aeson
-  ( FromJSON(..), Value(..), eitherDecode, eitherDecodeFileStrict, encode, withObject
-  , (.:), (.:?), (.!=) )
+  ( FromJSON(..), ToJSON(..), Value(..), eitherDecode, eitherDecodeFileStrict, encode, encodeFile, object, withObject
+  , (.=), (.:), (.:?), (.!=) )
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString qualified as BS
@@ -41,6 +42,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory, makeAbsolute)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath
   (joinPath, normalise, splitDirectories, takeBaseName, takeExtension, takeFileName, (</>))
@@ -177,20 +179,25 @@ foundryOutArg args = listToMaybe $ mapMaybe outDir (zip args (drop 1 args <> [""
 
 -- | The folders of the active profile, as they are written in foundry.toml.
 data ProjectFolders = ProjectFolders
-  { out :: FilePath
+  { profile :: Text
+  , out :: FilePath
   , src, test :: FilePath
   } deriving (Eq, Show)
 
 instance FromJSON ProjectFolders where
   parseJSON = withObject "forge config" $ \o -> ProjectFolders
-    <$> o .:? "out" .!= standard.out
+    <$> o .:? "profile" .!= standard.profile
+    <*> o .:? "out" .!= standard.out
     <*> o .:? "src" .!= standard.src
     <*> o .:? "test" .!= standard.test
     where standard = standardFolders
 
+instance ToJSON ProjectFolders where
+  toJSON folders = object ["profile" .= folders.profile, "out" .= folders.out, "src" .= folders.src, "test" .= folders.test]
+
 -- | Those of Foundry when foundry.toml does not name others.
 standardFolders :: ProjectFolders
-standardFolders = ProjectFolders { out = "out", src = "src", test = "test" }
+standardFolders = ProjectFolders { profile = "default", out = "out", src = "src", test = "test" }
 
 -- | The active profile's out directory, as @forge config@ resolves it, or
 -- Foundry's default when forge can't tell.
@@ -203,11 +210,25 @@ projectFolders root = do
   isFoundry <- doesFileExist (root </> "foundry.toml")
   if isFoundry then askForge root else pure Nothing
 
+-- | Write down what forge says, for a host that has a copy of the project but no
+-- forge, or not the environment of the build.
+keepProjectFolders :: FilePath -> IO ()
+keepProjectFolders root = projectFolders root >>= mapM_ (encodeFile $ root </> foldersFile)
+
+foldersFile :: FilePath
+foldersFile = ".foundry-folders.json"
+
 askForge :: FilePath -> IO (Maybe ProjectFolders)
 askForge root = do
+  kept <- doesFileExist (root </> foldersFile)
+  if kept then either (const Nothing) Just <$> eitherDecodeFileStrict (root </> foldersFile) else runForgeConfig root
+
+runForgeConfig :: FilePath -> IO (Maybe ProjectFolders)
+runForgeConfig root = do
+  profile <- maybe standardFolders.profile T.pack <$> lookupEnv "FOUNDRY_PROFILE"
   result <- try (readCreateProcessWithExitCode (proc "forge" ["config", "--json"]) { cwd = Just root } "")
   pure $ case result :: Either IOException (ExitCode, String, String) of
-    Right (ExitSuccess, answer, _) | Right folders <- eitherDecode (BSL.pack answer) -> Just folders
+    Right (ExitSuccess, answer, _) | Right folders <- eitherDecode (BSL.pack answer) -> Just folders { profile }
     _ -> Nothing
 
 -- | Every readable build-info file in a directory.

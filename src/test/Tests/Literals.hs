@@ -11,12 +11,14 @@ import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text.Encoding (encodeUtf8)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 
 import EVM.Solidity (BuildOutput(..), SourceCache(..))
 
 import Common (overrideQuiet)
 import Echidna.Config (defaultConfig)
-import Echidna.Solidity.Foundry (ProjectFolders(..))
+import Echidna.Solidity.Foundry (ProjectFolders(..), projectFolders)
 import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), literalsIn, literalsOf, enumsOf, projectCode)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Config (EConfig(..))
@@ -53,7 +55,7 @@ literalTests = testGroup "Literals of the source"
         , "enum Kind { Open } string s = 'enum No { A }'; } function free() pure { } enum Last { A1, _b, c } interface I { enum Kind { A, B } }" ])
       @?= [("Size", 2), ("Vault.Kind", 1), ("Last", 3), ("I.Kind", 2)]
   , testCase "the code of the project" $ do
-      let folders = ProjectFolders { out = "out", src = "fuzzing", test = "./lib/fuzzing/" }
+      let folders = ProjectFolders { profile = "fuzzing", out = "out", src = "fuzzing", test = "./lib/fuzzing/" }
           cache = SourceCache { files = Map.fromList $ zip [0 ..] $ zip paths [ BS8.pack (show n) | n <- [1 :: Int ..] ], asts = mempty }
           paths = [ "/home/p/contracts/Vault.sol", "fuzzing/Fuzz.sol", "lib/fuzzing/Test.sol", "/home/p/lib/forge-std/Test.sol"
                   , "fuzzing2/Fuzz.sol", "script/Deploy.sol", "/home/shared/A.sol", "fuzzing/Old.vy" ]
@@ -66,10 +68,16 @@ literalTests = testGroup "Literals of the source"
       foundFor "/home/p/fuzzing2/Fuzz.sol" [] (Just folders) @?=
         ([2, 3, 5], 3, ["contracts/Vault.sol", "lib/forge-std/Test.sol", "script/Deploy.sol", "/home/shared/A.sol"])
       projectCode [] "Fuzz.sol" "/home/p" (Just folders) cache @?=
-        (projectCode [] "fuzzing/Fuzz.sol" "/home/p" (Just folders) cache) { from = "folders fuzzing and ./lib/fuzzing/, Fuzz.sol of the tested contract" }
+        (projectCode [] "fuzzing/Fuzz.sol" "/home/p" (Just folders) cache) { from = "profile fuzzing, folders fuzzing and ./lib/fuzzing/, Fuzz.sol of the tested contract" }
       -- without a foundry.toml
       found [] Nothing @?= ([1, 2, 5, 7], 4, ["lib/fuzzing/Test.sol", "lib/forge-std/Test.sol", "script/Deploy.sol"])
       found ["lib/fuzzing"] Nothing @?= ([1, 2, 3, 5, 7], 5, ["lib/forge-std/Test.sol", "script/Deploy.sol"])
+  , testCase "a copy of a project brings the folders that forge named" $
+      withSystemTempDirectory "folders" $ \dir -> do
+        writeFile (dir </> ".foundry-folders.json") "{\"profile\":\"ci\",\"out\":\"build\",\"src\":\"contracts\",\"test\":\"fuzzing\"}"
+        projectFolders dir >>= (@?= Nothing)
+        writeFile (dir </> "foundry.toml") "[profile.default]"
+        projectFolders dir >>= (@?= Just ProjectFolders { profile = "ci", out = "build", src = "contracts", test = "fuzzing" })
   , testCase "the same as in the tree of solc" $ do
       let conf = overrideQuiet defaultConfig
       build <- compileContracts conf.solConf ("cores/Literals.sol" :| [])

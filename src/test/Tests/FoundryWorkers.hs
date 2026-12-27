@@ -8,7 +8,7 @@ import Control.Monad (forM_, replicateM, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
-import Data.List (isInfixOf, isPrefixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, partition, sort)
 import Data.Map qualified as Map
 import Data.Maybe (isJust)
 import Data.Primitive.PrimVar (readPrimVar)
@@ -81,12 +81,14 @@ foundryWorkerTests = testGroup "Foundry workers"
   , testCase "functions and events as the core gets them" $ do
       (env, vm, _) <- prepare "cores/Foundry.sol" "Declared" Hevm $ alone Foundry
       targets <- targetsOf env vm
-      sort (foldMap snd targets.chosen) @?=
+      let (json, texts) = partition ("{" `T.isPrefixOf`) (foldMap snd targets.chosen)
+      -- a function that takes an enum is given as the compiler wrote it
+      assertBool (show json) $ length json == 1 && all (\part -> any (part `T.isInfixOf`) json) ["\"name\":\"pay\"", "\"stateMutability\":\"payable\"", "\"internalType\":\"enum "]
+      sort texts @?=
         [ "event Moved(address indexed,uint256)"
         , "event Raw(bytes32) anonymous"
         , "function look() returns (uint256)"
         , "function many(bytes4,string,bool[2][]) returns ((uint256,address[]))"
-        , "function pay((uint256,address[])[],uint8) payable returns (uint256,bytes)"
         , "function plain(uint8,int96)"
         ]
   , withCores "calls of the core are functions with arguments" $ do
