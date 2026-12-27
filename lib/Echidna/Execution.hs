@@ -54,7 +54,7 @@ import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Signature (FunctionName, isInvariant)
 import Echidna.Types.Test
-import Echidna.Test (checkETest, checkETestWith, compactVMForReport, getResultFromVM)
+import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM)
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
@@ -493,8 +493,15 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
+    dapp <- asks (.dapp)
+    -- Nearly always no assertion failed. Then nobody asks what function it was,
+    -- and the arguments of a call that a core chose are not even decoded.
+    let calm = not (null executedSoFar) && not (assertionFailed dapp vm)
+        cannotFail test = case test.testType of
+          AssertionTest OnAssertion _ _ | calm -> True
+          _ -> otherFunction lastCall test
     forTests $ \testRef test ->
-      unless (otherFunction lastCall test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
+      unless (cannotFail test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
     interval <- gets (.rules.invariants)
     let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
         -- a call that reverted changes only the time. Foundry:

@@ -256,6 +256,19 @@ checkOptimization run vm f a = do
   vm' <- runTx run vm f s a
   pure (getIntFromResult vm'.result, vm')
 
+-- | Whether an assertion failed in the last call, whatever function it called.
+assertionFailed :: DappInfo -> VM Concrete -> Bool
+assertionFailed dappInfo vm = eventFailure || isAssertionFailure
+  where
+  events = extractEvents False dappInfo vm
+  eventFailure = mayHaveFailed dappInfo vm && (checkAssertionEvent events || checkPanicEvent "1" events)
+  -- Whether the last transaction executed opcode 0xfe, meaning an assertion failure.
+  isAssertionFailure = case vm.result of
+    Just (VMFailure (UnrecognizedOpcode 0xfe)) -> True
+    Just (VMFailure (Revert (ConcreteBuf msg))) -> "assertion failed" `BS.isPrefixOf` BS.drop txtOffset msg
+    _ -> False
+  txtOffset = 4+32+32 -- selector + offset + length
+
 checkStatefulAssertion
   :: (MonadReader Env m, MonadThrow m)
   => FailsOn
@@ -273,22 +286,14 @@ checkStatefulAssertion failsOn vm sig addr = do
     -- Whether the last transaction executed a function on the contract `addr`.
     isCorrectAddr = LitAddr addr == vm.state.codeContract
     isCorrectTarget = isCorrectFn && isCorrectAddr
-    -- Whether the last transaction executed opcode 0xfe, meaning an assertion failure.
-    isAssertionFailure = case vm.result of
-      Just (VMFailure (UnrecognizedOpcode 0xfe)) -> True
-      Just (VMFailure (Revert (ConcreteBuf msg))) -> "assertion failed" `BS.isPrefixOf` BS.drop txtOffset msg
-      _ -> False
-    txtOffset = 4+32+32 -- selector + offset + length
     -- Test always passes if it doesn't target the last executed contract and function.
     -- Otherwise it passes if it doesn't cause an assertion failure.
-    events = extractEvents False dappInfo vm
-    eventFailure = mayHaveFailed dappInfo vm && (checkAssertionEvent events || checkPanicEvent "1" events)
     reverted = case vm.result of
       Just (VMFailure AssumeCheatFailed) -> False
       Just (VMFailure _) -> True
       _ -> False
     -- The target comes last, it takes a hash.
-    isFailure = (eventFailure || isAssertionFailure || (failsOn == OnAssertionOrRevert && reverted))
+    isFailure = (assertionFailed dappInfo vm || (failsOn == OnAssertionOrRevert && reverted))
       && isCorrectTarget
   pure (BoolValue (not isFailure), vm)
 

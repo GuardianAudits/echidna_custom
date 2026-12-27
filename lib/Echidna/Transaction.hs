@@ -12,7 +12,7 @@ import Control.Monad.State.Strict (MonadState, gets, modify', execState)
 import Data.ByteString qualified as BS
 import qualified Data.List.NonEmpty as NE
 import Data.Map (Map, toList)
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
@@ -225,10 +225,11 @@ mutateTx tx = pure tx
 setupTx :: (MonadIO m, MonadState (VM Concrete) m) => Tx -> m ()
 setupTx = setupTxAs Nothing
 
--- | 'setupTx' when the calldata of a call is known already. To make it from the
--- arguments takes about as long as a cheap call runs.
+-- | 'setupTx' for a call with this calldata. It does not look at the function and
+-- the arguments then: to decode and encode them takes about as long as a cheap
+-- call runs.
 setupTxAs :: (MonadIO m, MonadState (VM Concrete) m) => Maybe BS.ByteString -> Tx -> m ()
-setupTxAs _ tx@Tx{call = NoCall} = fromEVM $ do
+setupTxAs Nothing tx@Tx{call = NoCall} = fromEVM $ do
   resetState
   modify' $ \vm -> vm
     { state = vm.state
@@ -277,16 +278,16 @@ setupTxAs known tx@Tx{call} = fromEVM $ do
   where
     incrementBalance = #env % #contracts % ix (LitAddr tx.dst) % #balance %= (\v -> Lit $ forceWord v + tx.value)
     encode (n, vs) = abiCalldata (encodeSig (n, abiValueType <$> vs)) $ V.fromList vs
-    isCall = case call of
+    isCall = isJust known || case call of
       SolCall _ -> True
       SolCalldata _ -> True
       _ -> False
-    isCreate = case call of
+    isCreate = isNothing known && case call of
       SolCreate _ -> True
       _ -> False
-    calldata = case call of
+    calldata = flip fromMaybe known $ case call of
       SolCreate bc -> bc
-      SolCall cd -> fromMaybe (encode cd) known
+      SolCall cd -> encode cd
       SolCalldata cd -> cd
     subState vm = let
         initialAccessedAddrs = Set.fromList $

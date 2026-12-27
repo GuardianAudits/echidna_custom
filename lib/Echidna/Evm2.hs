@@ -301,13 +301,18 @@ withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
 callEvm2
   :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe CoreKind -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
-callEvm2 env evm2 machineOf counts judge entryOf tx vm0
-  | Just ref <- machineOf, supported = do
+callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
+  started <- maybe (pure Nothing) readIORef machineOf
+  -- of a call that a core chose; the call itself is not decoded yet
+  calldata <- maybe (pure Nothing) (fmap (fmap snd) . readIORef . (.asked)) started
+  callWith calldata
+  where
+  callWith calldata
+   | Just ref <- machineOf, supported = do
       shared <- sharedFor env evm2 vm0
       worker <- workerFor shared ref counts judge
       let vm = vm0 & #traces .~ emptyEvents
       sync evm2 shared worker vm.env.contracts
-      calldata <- fmap snd <$> readIORef worker.asked
       ready <- execStateT (setupTxAs calldata tx) vm
       let alone = evm2.reports == AllCoverage
       forget <- (|| alone) <$> readIORef worker.alone
@@ -334,11 +339,11 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0
                 forM_ asked $ const $ writeIORef worker.asked Nothing
                 pure (Right done)
       run
-  | otherwise = pure (Left "kind of call")
-  where
+   | otherwise = pure (Left "kind of call")
+   where
     supported = not env.cfg.allEvents && not (hasSelfdestructed vm0 tx.dst)
       && Map.member (LitAddr tx.dst) vm0.env.contracts
-      && case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False }
+      && (isJust calldata || case tx.call of { SolCall _ -> True; SolCalldata _ -> True; _ -> False })
     input ready forget = blockWords ready.block . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
       . bytes (forceBuf ready.state.calldata) . ((if evm2.reports == OnlyAnswer then 2 else if forget then 1 else 0) :)
 
