@@ -280,6 +280,7 @@ coreTests = testGroup "Kinds of workers"
       near 0.25 $ share (== learned) (etherOf "pays")
       near 0.25 $ share (== 2 ^ (64 :: Int) - 1) (etherOf "pays")
       near 0.5 $ share (`notElem` [learned, 2 ^ (64 :: Int) - 1]) (etherOf "pays")
+      near 0.25 $ share (== learned) (etherOf "paysOrder")
       Set.fromList (etherOf "free") @?= Set.singleton 0
       near 0.25 $ share (== learned) times
       let ofRandom = [ time | time <- times, time `notElem` [0, learned, (2 ^ (64 :: Int) - 1) `mod` (env.cfg.txConf.maxTimeDelay + 1)] ]

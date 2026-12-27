@@ -471,7 +471,7 @@ mkWorld SolConf{sender, testMode} mainContract sigMap maybeContract slitherInfo 
     eventMap = Map.unions $ map (.eventMap) contracts
     payableSigs = filterResults maybeContract slitherInfo.payableFunctions
     payableInAbi = Set.fromList
-      [ selector | contract <- contracts, (selector, method) <- Map.toList contract.abiMap, method.mutability == Payable ]
+      [ signatureOf method | contract <- contracts, method <- Map.elems contract.abiMap, method.mutability == Payable ]
     assertSigs = filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts)
     as = if isAssertionMode testMode then filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts) else []
     cs = if isFoundryMode testMode then [] else filterResults maybeContract slitherInfo.constantFunctions \\ as
@@ -507,7 +507,11 @@ groupFunctions testMode mainContract contracts callable = MedusaFunctions
   properties = Set.fromList
     [ signatureOf m | isAssertionMode testMode, m <- Map.elems mainContract.abiMap
     , "invariant_" `T.isPrefixOf` m.name, null m.inputs, (snd <$> m.output) == [AbiBoolType] ]
-  signatureOf m = (m.name, snd <$> m.inputs)
+
+-- | By this a function is known, not by its selector: hevm's is wrong when an
+-- argument is a struct.
+signatureOf :: Method -> SolSignature
+signatureOf method = (method.name, snd <$> method.inputs)
 
 -- | This function is used to filter the lists of function names according to the supplied
 -- contract name (if any) and returns a list of hashes

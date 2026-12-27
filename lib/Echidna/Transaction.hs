@@ -185,7 +185,7 @@ genValueFor :: MonadRandom m => GenDict -> W256 -> World -> SolCall -> m W256
 genValueFor dict maxValue world call = case dict.valueRule of
   EchidnaValues -> genValue maxValue dict.dictValues world.payableSigs call
   -- fuzzing/fuzzer_worker_sequence_generator.go:311-315
-  MedusaValues | selectorOf call `Set.member` world.payableInAbi -> medusaUpTo maxValue dict
+  MedusaValues | signatureCall call `Set.member` world.payableInAbi -> medusaUpTo maxValue dict
                | otherwise -> pure 0
 
 -- | An integer of 64 bits by Medusa's rule, up to a limit. What is above it is

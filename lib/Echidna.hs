@@ -1,7 +1,7 @@
 module Echidna where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (forM, unless, when)
+import Control.Monad (forM, unless)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)

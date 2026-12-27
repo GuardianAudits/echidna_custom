@@ -19,7 +19,7 @@ data World = World
   , highSignatureMap :: SignatureMap
   , lowSignatureMap  :: Maybe SignatureMap
   , payableSigs      :: [FunctionSelector]
-  , payableInAbi     :: Set FunctionSelector
+  , payableInAbi     :: Set SolSignature
   , medusaFunctions  :: MedusaFunctions
   , assertSigs       :: [FunctionSelector]
   , eventMap         :: EventMap
