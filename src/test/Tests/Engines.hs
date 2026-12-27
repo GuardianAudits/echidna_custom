@@ -1,16 +1,17 @@
 -- | The evm2 engine next to hevm. Empty in a build without the engine.
 module Tests.Engines (engineTests) where
 
-import Control.Monad (unless)
+import Control.Monad (forM, unless)
 import Data.Foldable (toList)
 import Data.IORef (readIORef)
 import Data.List (isInfixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Primitive.PrimArray (readPrimArray)
 import Data.Text (Text)
 import Data.Vector.Unboxed qualified as VU
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase)
 
 import EVM.Solidity (CodeType)
 import EVM.Types (W256)
@@ -21,6 +22,7 @@ import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Coverage (CovEntry(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Worker (WorkerType(..))
@@ -75,18 +77,12 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       , ("hevm was not asked", noted "hevm does not confirm the failure")
       , ("the difference did not show in a checked sequence", noted "checked in hevm, DIFFERENT")
       ]
-  , countsOfBoth "hit counts, hevm and evm2 the same" "basic/engines-counts.sol" "Counts" $ \_ hevm evm2 -> do
-      let units = Map.unionWith (++) (pure <$> hevm) (pure <$> evm2)
-          differ = Map.keys $ Map.filter (\case [h, e] -> h /= e; _ -> True) units
-      unless (null differ) $ assertFailure $ "different counts: " <> show differ
-      assertBool "nothing was in a failed call" $ any (VU.any (> 0) . snd) hevm
-  , countsOfBoth "hit counts of calls that run out of gas" "basic/engines-counts-gas.sol" "CountsGas" $ \broken hevm evm2 -> do
-      Map.keys evm2 @?= Map.keys hevm
-      let less = Map.filter (VU.any (/= 0)) $ Map.intersectionWith (\h e -> VU.zipWith (-) (fst h) (fst e)) hevm evm2
-      assertBool "no frame was noted" $ broken > 0
-      Map.size less @?= 1
-      assertBool "more is missing than one entry for each frame" $ all (VU.all (\n -> n >= 0 && n <= broken)) less
-      (snd <$> evm2) @?= (snd <$> hevm)
+  , sameInBoth "hit counts, hevm and evm2 the same" "basic/engines-counts.sol" "Counts" $ \_ counts ->
+      assertBool "nothing was in a failed call" $ any (VU.any (> 0) . snd) counts
+  , sameInBoth "hit counts of calls that run out of gas" "basic/engines-counts-gas.sol" "CountsGas" $ \_ _ -> pure ()
+  , sameInBoth "inner calls that stop inside a block" "basic/engines-counts-stops.sol" "Stops" $ \twice counts -> do
+      assertBool "nothing was in a failed call" $ any (VU.any (> 0) . snd) counts
+      assertBool "no call had to run twice" $ twice > 0
   ]
   where
   run name file contract config =
@@ -95,11 +91,16 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
 -- | For each unit how often every pc ran, and how often in failed calls.
 type Counts = Map (CodeType, W256) (VU.Vector Int, VU.Vector Int)
 
+-- | For each unit and pc the call depths it ran at and the results of the
+-- calls that ended there, as the coverage has them.
+type Marks = Map (Bool, W256) [Int]
+
 -- | Fuzz a little, then run the sequences that were kept in each engine, and
--- nothing else. The check gets the number of frames that stopped inside a
--- block in evm2, the counts of hevm and those of evm2.
-countsOfBoth :: String -> FilePath -> Text -> (Int -> Counts -> Counts -> IO ()) -> TestTree
-countsOfBoth name file contract check = testCase name $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+-- nothing else. Both must count every pc as often and mark the same ones, also
+-- where an inner call stopped in the middle of a block of code. The check gets
+-- the number of calls that evm2 ran twice, and the counts.
+sameInBoth :: String -> FilePath -> Text -> (Int -> Counts -> IO ()) -> TestTree
+sameInBoth name file contract check = testCase name $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
   conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/engines-counts.yaml"
   let using engine testLimit = conf { campaignConf = conf.campaignConf { engine, testLimit } } :: EConfig
   (found, _) <- runContract file (Just contract) (using Hevm conf.campaignConf.testLimit) FuzzWorker
@@ -108,14 +109,30 @@ countsOfBoth name file contract check = testCase name $ withSolcVersion (Just (>
   let replay engine = do
         (env, _) <- runContractOn corpus file (Just contract) (using engine 0) FuzzWorker
         counts <- snapshotHitCounts env.coverageSlots
+        marks <- marksOf env
         notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
-        pure (fmap (\snap -> (snap.execs, snap.failedExecs)) counts, notes)
-  (hevm, _) <- replay Hevm
-  (evm2, notes) <- replay FastEvm
+        pure (fmap (\snap -> (snap.execs, snap.failedExecs)) counts :: Counts, marks, notes)
+  (hevm, hevmMarks, _) <- replay Hevm
+  (evm2, evm2Marks, notes) <- replay FastEvm
   let times text = sum $ Map.filterWithKey (\what _ -> text `isInfixOf` what) notes
+      differ :: (Ord k, Eq a) => Map k a -> Map k a -> [k]
+      differ a b = Map.keys $ Map.filter (\case [x, y] -> x /= y; _ -> True) $ Map.unionWith (++) (pure <$> a) (pure <$> b)
   -- those that end with INVALID at the top go to hevm
   assertBool "evm2 did not run most of the calls" $ 2 * times "given to hevm" < sum (length . snd <$> corpus)
-  check (times "stopped inside a block") hevm evm2
+  unless (null $ differ hevm evm2) $ assertFailure $ "different counts: " <> show
+    [ (unit, take 8 [ (pc, h, e) | (pc, h, e) <- zip3 [0 :: Int ..] (VU.toList $ at hevm) (VU.toList $ at evm2), h /= e ])
+    | unit <- differ hevm evm2, let at counts = maybe mempty fst (Map.lookup unit counts) ]
+  unless (null $ differ hevmMarks evm2Marks) $ assertFailure $ "different marks: " <> show
+    [ (unit, take 8 [ (i `div` 2, h, e) | (i, h, e) <- zip3 [0 :: Int ..] (at hevmMarks) (at evm2Marks <> repeat 0), h /= e ])
+    | unit <- differ hevmMarks evm2Marks, let at marks = Map.findWithDefault (repeat 0) unit marks ]
+  check (times "calls run twice") hevm
+
+-- | The marks of the units that have any.
+marksOf :: Env -> IO Marks
+marksOf env = fmap (Map.filter (any (/= 0)) . Map.unions) $
+  forM [(False, env.coverageRefRuntime), (True, env.coverageRefInit)] $ \(creation, ref) -> do
+    entries <- readIORef ref
+    Map.mapKeys (\key -> (creation, key)) <$> traverse (\entry -> forM [0 .. 2 * entry.len - 1] (readPrimArray entry.bits)) entries
 
 -- | Whether the engine printed a line with this text.
 noted :: String -> (Env, WorkerState) -> IO Bool

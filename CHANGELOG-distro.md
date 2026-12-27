@@ -5,6 +5,14 @@ plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
 Without a `cluster` section or a `--cluster-...` option it fuzzes like that
 Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
+## Unreleased
+
+### Fixed
+
+* With evm2, an inner call that stops in the middle of a block of code, for example because it runs out of gas, is marked and counted up to the instruction that fails, as with hevm. Before, the whole block was left out: lines that are only reached that way were missing from the coverage, `coverageHitCounts` was too low there, and a block that had run to its end earlier in the same call was lost with it. On a suite where a mock burns the gas of its caller, 11 of 100 calls had such a call inside
+* Most of these stops are seen where they happen. For the others the call runs a second time, and the totals at the end of the log count them: `calls run twice`
+* Code that only runs deeper than 64 calls is counted with evm2 too, and code that starts with `JUMPDEST` no longer counts its first block twice
+
 ## 4.5.2.2
 
 ### Fuzz in evm2

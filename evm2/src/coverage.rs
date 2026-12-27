@@ -112,17 +112,29 @@ pub struct Unit {
 pub struct Seen {
     pub units: Vec<Unit>,
     numbers: HashMap<(bool, B256), u32>,
+    /// The codes that Echidna has not been sent yet. One that only runs
+    /// deeper than the depths that are marked is never new, and still counted.
+    pub unsent: Vec<u32>,
     /// New in this call: (unit, block, depth) and (unit, from, to).
     pub blocks: Vec<(u32, u32, u16)>,
     pub edges: Vec<(u32, u32, u32)>,
+    /// New in this call, where a frame stopped inside a block: (unit, block,
+    /// depth, the last instruction it reached, the one known before).
+    pub parts: Vec<(u32, u32, u16, u32, Option<u32>)>,
+    /// How far a block is known at a depth at which no frame has finished it.
+    reached: HashMap<(u32, u32, u16), u32>,
     /// Whether to count how often each block is entered.
     pub counting: bool,
     /// Blocks entered in the running call: (unit, block).
     entered: Vec<(u32, u32)>,
-    /// Frames that stopped inside a block, where the block is not counted: in
-    /// the running call, and in finished calls since Echidna took the counts.
-    broken_in_call: u64,
-    broken: u64,
+    /// Frames of the running call that stopped inside a block: (unit, block,
+    /// the last instruction they reached).
+    stopped: Vec<(u32, u32, u32)>,
+    /// The same for finished calls since Echidna took the counts: how many
+    /// frames, and how many of them in calls that reverted.
+    stops: HashMap<(u32, u32, u32), (u64, u64)>,
+    /// Calls since then that ran twice, see `Machine::call`.
+    pub twice: u64,
     /// Calls since Echidna took the counts.
     waiting: u32,
     /// Too many codes: forget everything before the next call.
@@ -140,17 +152,19 @@ impl Seen {
             let code = codes.get(creation, hash, bytes);
             let marks = vec![Mark::default(); code.blocks.len()];
             self.units.push(Unit { code, sent: false, marks, edges: vec![0; 1024] });
+            self.unsent.push(number);
         }
         number
     }
 
-    /// Enters the block at `pc`, coming from block `from` of the same frame. Returns the block.
+    /// Enters the block at `pc`, coming from block `from` of the same frame.
+    /// Returns the block, and whether it is new at this depth.
     #[inline]
-    pub fn enter(&mut self, number: u32, depth: u16, from: u32, pc: usize) -> u32 {
+    pub fn enter(&mut self, number: u32, depth: u16, from: u32, pc: usize) -> (u32, bool) {
         let unit = &mut self.units[number as usize];
-        let Some(&at) = unit.code.index.get(pc) else { return from };
+        let Some(&at) = unit.code.index.get(pc) else { return (from, false) };
         if at == NONE {
-            return from;
+            return (from, false);
         }
         let mark = &mut unit.marks[at as usize];
         if self.counting {
@@ -159,7 +173,8 @@ impl Seen {
             }
             mark.in_call += 1;
         }
-        if depth < 64 && mark.depths >> depth & 1 == 0 {
+        let fresh = depth < 64 && mark.depths >> depth & 1 == 0;
+        if fresh {
             mark.depths |= 1 << depth;
             self.blocks.push((number, at, depth));
         }
@@ -174,28 +189,42 @@ impl Seen {
                 }
             }
         }
-        at
+        (at, fresh)
     }
 
-    /// The block was not finished; it counts when it is reached again.
-    pub fn retract(&mut self, unit: u32, block: u32, depth: u16) {
-        let entry = (unit, block, depth);
-        if let Some(at) = self.blocks.iter().rposition(|known| *known == entry) {
-            self.blocks.swap_remove(at);
-            self.units[unit as usize].marks[block as usize].depths &= !(1 << depth);
-        }
-    }
-
-    /// The frame stopped somewhere inside this block, its last one. Nobody
-    /// knows where, so this entry is not counted.
-    pub fn uncount(&mut self, unit: u32, block: u32) {
-        if !self.counting {
+    /// A frame stopped at the instruction `at` and did not finish `block`,
+    /// the last one it entered; `fresh` is what `enter` said then. As in hevm
+    /// the block counts up to that instruction, for this one time.
+    pub fn cut(&mut self, number: u32, block: u32, depth: u16, fresh: bool, at: u32) {
+        let unit = &mut self.units[number as usize];
+        let Some(&whole) = unit.code.blocks.get(block as usize) else { return };
+        if at == whole.last {
             return;
         }
-        if let Some(mark) = self.units[unit as usize].marks.get_mut(block as usize) {
-            mark.in_call = mark.in_call.saturating_sub(1);
+        let mark = &mut unit.marks[block as usize];
+        if fresh {
+            // Nothing has finished it at this depth. A frame that finished it
+            // before this one entered it keeps what it reported.
+            mark.depths &= !(1 << depth);
+            if let Some(known) = self.blocks.iter().rposition(|known| *known == (number, block, depth)) {
+                self.blocks.swap_remove(known);
+            }
         }
-        self.broken_in_call += 1;
+        // Not inside: the instruction that leads here failed, the block was never reached.
+        let inside = (whole.start..whole.last).contains(&at);
+        if self.counting {
+            mark.in_call = mark.in_call.saturating_sub(1);
+            if inside {
+                self.stopped.push((number, block, at));
+            }
+        }
+        if inside && depth < 64 && mark.depths >> depth & 1 == 0 {
+            let before = self.reached.get(&(number, block, depth)).copied();
+            if before.is_none_or(|before| before < at) {
+                self.reached.insert((number, block, depth), at);
+                self.parts.push((number, block, depth, at, before));
+            }
+        }
     }
 
     /// The call is over and stays: its entries go to the totals.
@@ -211,7 +240,11 @@ impl Seen {
                 mark.reverted += entries;
             }
         }
-        self.broken += std::mem::take(&mut self.broken_in_call);
+        for stop in self.stopped.drain(..) {
+            let (frames, reverts) = self.stops.entry(stop).or_default();
+            *frames += 1;
+            *reverts += reverted as u64;
+        }
         self.waiting += 1;
     }
 
@@ -221,7 +254,13 @@ impl Seen {
         for (unit, block) in self.entered.drain(..) {
             self.units[unit as usize].marks[block as usize].in_call = 0;
         }
-        self.broken_in_call = 0;
+        self.stopped.clear();
+        for (unit, block, depth, _, before) in self.parts.drain(..).rev() {
+            match before {
+                Some(at) => self.reached.insert((unit, block, depth), at),
+                None => self.reached.remove(&(unit, block, depth)),
+            };
+        }
         for (unit, block, depth) in self.blocks.drain(..) {
             self.units[unit as usize].marks[block as usize].depths &= !(1 << depth);
         }
@@ -237,29 +276,45 @@ impl Seen {
             unit.marks.iter_mut().for_each(|mark| mark.depths = 0);
             unit.edges.fill(0);
         }
+        self.reached.clear();
     }
 
     /// The counts since the last time, by instruction, only between calls:
-    /// broken frames, number of units, then for each unit its number and the
-    /// number of blocks, and for each block the entries, those in reverted
-    /// calls, the number of instructions and their pcs.
+    /// calls that ran twice, number of units, then for each unit its number
+    /// and the number of pieces, and for each piece the entries, those in
+    /// reverted calls, the number of instructions and their pcs. A piece is a
+    /// block, or a block up to the instruction where frames stopped in it.
     pub fn take_counts(&mut self, out: &mut Vec<u64>) {
-        out.push(std::mem::take(&mut self.broken));
+        out.push(std::mem::take(&mut self.twice));
         self.waiting = 0;
+        // A code that Echidna has not been sent keeps its counts until it has.
+        let units = &self.units;
+        let mut parts: HashMap<u32, Vec<(Block, u64, u64)>> = HashMap::default();
+        self.stops.retain(|&(number, block, at), &mut (frames, reverts)| {
+            let unit = &units[number as usize];
+            if unit.sent {
+                let part = Block { last: at, ..unit.code.blocks[block as usize] };
+                parts.entry(number).or_default().push((part, frames, reverts));
+            }
+            !unit.sent
+        });
         let counted: Vec<usize> = (0..self.units.len())
-            // A code that Echidna has not been sent keeps its counts until it has.
-            .filter(|at| self.units[*at].sent && self.units[*at].marks.iter().any(|mark| mark.done != 0))
+            .filter(|at| self.units[*at].sent)
+            .filter(|at| parts.contains_key(&(*at as u32)) || self.units[*at].marks.iter().any(|mark| mark.done != 0))
             .collect();
         out.push(counted.len() as u64);
         for number in counted {
             let Unit { code, marks, .. } = &mut self.units[number];
+            let parts = parts.remove(&(number as u32)).unwrap_or_default();
             out.push(number as u64);
-            out.push(marks.iter().filter(|mark| mark.done != 0).count() as u64);
-            for (mark, block) in marks.iter_mut().zip(&code.blocks).filter(|(mark, _)| mark.done != 0) {
-                out.push(std::mem::take(&mut mark.done));
-                out.push(std::mem::take(&mut mark.reverted));
-                out.push(code.pcs(*block).count() as u64);
-                out.extend(code.pcs(*block).map(u64::from));
+            out.push((marks.iter().filter(|mark| mark.done != 0).count() + parts.len()) as u64);
+            let whole = marks.iter_mut().zip(&code.blocks).filter(|(mark, _)| mark.done != 0);
+            let whole = whole.map(|(mark, block)| (*block, std::mem::take(&mut mark.done), std::mem::take(&mut mark.reverted)));
+            for (piece, entries, reverted) in whole.chain(parts) {
+                out.push(entries);
+                out.push(reverted);
+                out.push(code.pcs(piece).count() as u64);
+                out.extend(code.pcs(piece).map(u64::from));
             }
         }
     }
@@ -301,27 +356,101 @@ mod tests {
         seen.keep(false);
         enter(&mut seen);
         seen.keep(true);
-        let block = enter(&mut seen);
-        seen.uncount(unit, block);
+        // a frame that stops at the second instruction, in a call that does not stay
+        let (block, fresh) = enter(&mut seen);
+        seen.cut(unit, block, 0, fresh, 2);
         seen.undo();
-        let block = enter(&mut seen);
-        seen.uncount(unit, block);
+        // and in calls that stay
+        for reverted in [false, true] {
+            let (block, fresh) = enter(&mut seen);
+            seen.cut(unit, block, 0, fresh, 2);
+            seen.keep(reverted);
+        }
+        // one that stops at the last instruction has run the whole block
+        let (block, fresh) = enter(&mut seen);
+        seen.cut(unit, block, 0, fresh, 4);
         seen.keep(false);
 
         let mut out = Vec::new();
         seen.take_counts(&mut out);
-        // one broken frame, one unit: number 0, one block: 3 entries, 1 reverted, 3 instructions
-        assert_eq!(out, [1, 1, 0, 1, 3, 1, 3, 0, 2, 4]);
+        // no call ran twice; one unit, number 0, two pieces: the block 4 times, once
+        // reverted, 3 instructions; its first two instructions twice, once reverted
+        assert_eq!(out, [0, 1, 0, 2, 4, 1, 3, 0, 2, 4, 2, 1, 2, 0, 2]);
         out.clear();
         seen.take_counts(&mut out);
         assert_eq!(out, [0, 0]);
     }
 
+    /// What a call reports as new: blocks, and (last instruction, depth) of
+    /// blocks in which a frame stopped. The lists are empty after it.
+    fn news(seen: &mut Seen) -> (Vec<(u32, u32, u16)>, Vec<(u32, u16)>) {
+        let parts = seen.parts.drain(..).map(|(_, _, depth, at, _)| (at, depth)).collect();
+        (seen.blocks.drain(..).collect(), parts)
+    }
+
+    #[test]
+    fn a_block_is_known_as_far_as_a_frame_came() {
+        let code = [op::PUSH1, 0, op::PUSH1, 0, op::REVERT, op::JUMPDEST, op::STOP];
+        let mut seen = Seen::default();
+        let unit = seen.unit(&Codes::default(), false, B256::ZERO, &code);
+        let stop = |seen: &mut Seen, depth: u16, at: u32| {
+            let (block, fresh) = seen.enter(unit, depth, START, 0);
+            seen.cut(unit, block, depth, fresh, at);
+        };
+        // up to the first instruction; then the same and less are not new, more is
+        stop(&mut seen, 0, 0);
+        assert_eq!(news(&mut seen), (vec![], vec![(0, 0)]));
+        stop(&mut seen, 0, 0);
+        assert_eq!(news(&mut seen), (vec![], vec![]));
+        stop(&mut seen, 0, 2);
+        assert_eq!(news(&mut seen), (vec![], vec![(2, 0)]));
+        stop(&mut seen, 0, 0);
+        assert_eq!(news(&mut seen), (vec![], vec![]));
+        // each depth on its own
+        stop(&mut seen, 1, 0);
+        assert_eq!(news(&mut seen), (vec![], vec![(0, 1)]));
+        // the last instruction is the whole block; after that nothing is new there
+        stop(&mut seen, 0, 4);
+        assert_eq!(news(&mut seen), (vec![(unit, 0, 0)], vec![]));
+        stop(&mut seen, 0, 2);
+        assert_eq!(news(&mut seen), (vec![], vec![]));
+        assert_eq!(seen.enter(unit, 0, START, 0), (0, false));
+        // a call that does not stay leaves nothing known
+        stop(&mut seen, 2, 2);
+        seen.undo();
+        stop(&mut seen, 2, 0);
+        assert_eq!(news(&mut seen), (vec![], vec![(0, 2)]));
+        // and all of it is new again for a call that has to report everything
+        seen.forget();
+        stop(&mut seen, 0, 0);
+        assert_eq!(news(&mut seen), (vec![], vec![(0, 0)]));
+    }
+
+    #[test]
+    fn finished_first_and_stopped_later_in_one_call() {
+        let code = [op::PUSH1, 0, op::PUSH1, 0, op::REVERT];
+        let mut seen = Seen::default();
+        let unit = seen.unit(&Codes::default(), false, B256::ZERO, &code);
+        // twice in one call at the same depth; the second frame stops half way
+        assert_eq!(seen.enter(unit, 1, START, 0), (0, true));
+        let (block, fresh) = seen.enter(unit, 1, START, 0);
+        seen.cut(unit, block, 1, fresh, 2);
+        assert_eq!(news(&mut seen), (vec![(unit, 0, 1)], vec![]));
+        // the other way round the block is new with the frame that finishes it
+        let (block, fresh) = seen.enter(unit, 2, START, 0);
+        seen.cut(unit, block, 2, fresh, 2);
+        assert_eq!(seen.enter(unit, 2, START, 0), (0, true));
+        assert_eq!(news(&mut seen), (vec![(unit, 0, 2)], vec![(2, 2)]));
+    }
+
     #[test]
     fn counts_wait_for_the_code() {
         let mut seen = Seen { counting: true, ..Seen::default() };
-        let unit = seen.unit(&Codes::default(), false, B256::ZERO, &[op::STOP]);
+        let unit = seen.unit(&Codes::default(), false, B256::ZERO, &[op::PUSH0, op::STOP]);
         seen.enter(unit, 0, START, 0);
+        seen.keep(false);
+        let (block, fresh) = seen.enter(unit, 0, START, 0);
+        seen.cut(unit, block, 0, fresh, 0);
         seen.keep(false);
         let mut out = Vec::new();
         seen.take_counts(&mut out);
@@ -329,6 +458,7 @@ mod tests {
         seen.units[unit as usize].sent = true;
         out.clear();
         seen.take_counts(&mut out);
-        assert_eq!(out, [0, 1, 0, 1, 1, 0, 1, 0]);
+        // the block once, both instructions; and once only the first
+        assert_eq!(out, [0, 1, 0, 2, 1, 0, 2, 0, 1, 1, 0, 1, 0]);
     }
 }

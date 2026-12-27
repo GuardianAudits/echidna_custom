@@ -263,21 +263,23 @@ fn call(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
         return out;
     }
     let seen = machine.seen();
-    let mut fresh: Vec<u32> = seen.blocks.iter().map(|b| b.0).chain(seen.edges.iter().map(|e| e.0)).chain([done.last.0]).collect();
-    fresh.sort_unstable();
-    fresh.dedup();
-    fresh.retain(|unit| !std::mem::replace(&mut seen.units[*unit as usize].sent, true));
+    let fresh = std::mem::take(&mut seen.unsent);
     out.u64(fresh.len() as u64);
     for unit in fresh {
+        seen.units[unit as usize].sent = true;
         let code = &seen.units[unit as usize].code;
         out.u64(unit as u64);
         out.u64(code.creation as u64);
         out.bytes(&code.bytes);
     }
-    out.u64(seen.blocks.len() as u64);
-    for (unit, block, depth) in std::mem::take(&mut seen.blocks) {
+    // Blocks, and blocks up to the instruction where a frame stopped in them.
+    out.u64((seen.blocks.len() + seen.parts.len()) as u64);
+    let blocks = std::mem::take(&mut seen.blocks).into_iter().map(|(unit, block, depth)| (unit, block, depth, None));
+    let parts = std::mem::take(&mut seen.parts).into_iter().map(|(unit, block, depth, at, _)| (unit, block, depth, Some(at)));
+    for (unit, block, depth, at) in blocks.chain(parts) {
         let code = &seen.units[unit as usize].code;
-        let block = code.blocks[block as usize];
+        let mut block = code.blocks[block as usize];
+        block.last = at.unwrap_or(block.last);
         out.u64(unit as u64);
         out.u64(depth as u64);
         out.u64(code.pcs(block).count() as u64);

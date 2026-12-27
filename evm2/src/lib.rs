@@ -59,6 +59,8 @@ pub enum Unsupported {
     SelfDestruct,
     /// It ended with an error that hevm describes in more detail.
     Stopped(InstrStop),
+    /// It ran differently the second time, see `Machine::call`.
+    Changed,
 }
 
 impl fmt::Display for Unsupported {
@@ -147,8 +149,16 @@ impl Database for Db {
 #[derive(Default, Clone)]
 struct Frame {
     unit: u32,
-    /// The block this frame is in.
+    /// The block this frame is in, and whether it was new at this depth when
+    /// the frame entered it.
     block: u32,
+    fresh: bool,
+    /// Which frame of the call this is, in the order they start.
+    number: u32,
+    /// Every instruction is watched, not only `WATCHED`.
+    stepped: bool,
+    /// The instruction it stopped at with an error, if that one was watched.
+    stopped: Option<u32>,
     /// hevm's `overrideCaller` and `resetCaller`: they belong to the frame that called `prank`.
     prank: Option<Address>,
     once: bool,
@@ -164,6 +174,20 @@ struct Watcher {
     /// The slots that were read and written since `record()`, in this order.
     accesses: Option<Accesses>,
     abort: Option<Unsupported>,
+    /// Frames started in this run.
+    started: u32,
+    /// Frames of this run that stopped with an error at an instruction that
+    /// was not watched, so that nobody knows which one it was.
+    lost: Vec<u32>,
+    /// Frames to watch at every instruction: those lost in the run before
+    /// this one of the same call. `all`: every frame, for tests.
+    find: Vec<u32>,
+    all: bool,
+    /// Whether the frame that runs now is one of them.
+    stepping: bool,
+    /// Every instruction that started while `all` was set: (unit, depth, pc).
+    #[cfg(test)]
+    trace: Vec<(u32, u16, u32)>,
 }
 
 #[derive(Default)]
@@ -190,19 +214,61 @@ impl Watcher {
     #[inline]
     fn enter(&mut self, pc: usize, depth: u16) {
         let frame = &mut self.frames[depth as usize];
-        frame.block = self.seen.enter(frame.unit, depth, frame.block, pc);
+        (frame.block, frame.fresh) = self.seen.enter(frame.unit, depth, frame.block, pc);
     }
 
-    /// A frame that ran out of gas or did something forbidden stopped
-    /// somewhere in its last block. That block does not count as reached.
-    fn broke_off(&mut self, depth: u16, stop: InstrStop) {
+    /// Before a run of a call.
+    fn begin(&mut self) {
+        (self.started, self.stepping) = (0, false);
+        self.lost.clear();
+        // a run that was given up leaves frames that never ended
+        self.frames.iter_mut().for_each(|frame| frame.running = false);
+    }
+
+    /// Whether a frame with so little gas is to be watched at every
+    /// instruction from now on: it may stop at any of them. If so, the frame
+    /// leaves its loop and comes back to this instruction with all hooks.
+    #[inline]
+    fn low(&mut self, interp: &mut Interpreter<'_, '_, T>) -> bool {
+        if interp.gas().remaining() >= LOW_GAS {
+            return false;
+        }
+        let frame = &mut self.frames[interp.message().depth as usize];
+        if std::mem::replace(&mut frame.stepped, true) {
+            return false;
+        }
+        self.stepping = true;
+        interp.set_stop(InstrStop::Reload);
+        true
+    }
+
+    /// The end of a frame, after which its caller has `left` gas. One that
+    /// ran out of gas or did something forbidden stopped inside its last
+    /// block. As in hevm that block counts up to the instruction that failed,
+    /// so it has to be known.
+    fn ended(&mut self, depth: u16, stop: InstrStop, left: u64) {
         use InstrStop::*;
-        if let Some(frame) = self.frames.get_mut(depth as usize)
-            && std::mem::take(&mut frame.running)
-            && !matches!(stop, Stop | Return | SelfDestruct | Revert | InvalidFEOpcode | OpcodeNotFound | InvalidJump)
-        {
-            self.seen.retract(frame.unit, frame.block, depth);
-            self.seen.uncount(frame.unit, frame.block);
+        // The caller goes on, watched as it was, or more if the call took its gas.
+        let caller = depth.checked_sub(1).and_then(|depth| self.frames.get_mut(depth as usize));
+        self.stepping = caller.is_some_and(|caller| {
+            caller.stepped |= left < LOW_GAS;
+            caller.stepped
+        });
+        let Some(frame) = self.frames.get_mut(depth as usize) else { return };
+        // These end a block, or come after the code of a creation has returned.
+        let whole = matches!(
+            stop,
+            Stop | Return | SelfDestruct | Revert | InvalidJump | CreateContractSizeLimit | CreateContractStartingWithEF
+        );
+        if !std::mem::take(&mut frame.running) || whole {
+            return;
+        }
+        match frame.stopped {
+            Some(at) => self.seen.cut(frame.unit, frame.block, depth, frame.fresh, at),
+            // Nobody watched that instruction: the call runs again, see
+            // `Machine::call`, unless the block is known and nothing is counted.
+            None if frame.fresh || self.seen.counting => self.lost.push(frame.number),
+            None => {}
         }
     }
 
@@ -321,10 +387,25 @@ fn is_precompile(address: &Address) -> bool {
 /// cheatcodes and the console, so it goes back.
 const WARM: u64 = 100;
 
-const WATCHED: [u8; 5] = [op::JUMPDEST, op::JUMPI, op::SLOAD, op::SSTORE, op::EXTCODESIZE];
+/// The instructions with a hook. The last ones are there only for `step_end`:
+/// what a frame stops at with an error more often than at anything else.
+const WATCHED: [u8; WATCHED_LEN] = [op::JUMPDEST, op::JUMPI, op::SLOAD, op::SSTORE, op::EXTCODESIZE, op::INVALID];
+const WATCHED_LEN: usize = 6;
+
+/// What JUMPI costs, in every version of the EVM.
+const JUMPI_GAS: u64 = 10;
+
+/// A frame with less gas than this is watched at every instruction. Most
+/// frames that run out of gas come here first, in a loop that burns it or
+/// with the little that a call left them, and then nothing has to run twice.
+/// Only the speed depends on the number.
+const LOW_GAS: u64 = 1000;
 
 impl Inspector<T> for Watcher {
     fn inspector_config(&self) -> InspectorConfig {
+        if self.stepping {
+            return InspectorConfig::new();
+        }
         InspectorConfig::new().with_steps(OpcodeSet::from_iter(WATCHED))
     }
 
@@ -333,16 +414,33 @@ impl Inspector<T> for Watcher {
         let depth = message.depth;
         let code = &message.code;
         let unit = self.seen.unit(&self.base.codes, message.kind.is_create(), code.hash_slow(), code.original_byte_slice());
-        *self.frame(depth) = Frame { unit, block: coverage::START, running: true, ..Frame::default() };
-        self.enter(0, depth);
+        let number = self.started;
+        self.started += 1;
+        let stepped = self.all || self.find.binary_search(&number).is_ok() || interp.gas().remaining() < LOW_GAS;
+        self.stepping = stepped;
+        *self.frame(depth) = Frame { unit, block: coverage::START, running: true, number, stepped, ..Frame::default() };
+        // A JUMPDEST is seen on its own, here as well.
+        if interp.opcode() != op::JUMPDEST {
+            self.enter(0, depth);
+        }
     }
 
     #[inline]
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        match interp.opcode() {
+        #[cfg(test)]
+        if self.all {
+            let depth = interp.message().depth;
+            self.trace.push((self.frames[depth as usize].unit, depth, interp.pc() as u32));
+        }
+        let opcode = interp.opcode();
+        if matches!(opcode, op::JUMPDEST | op::JUMPI) && self.low(interp) {
+            return;
+        }
+        match opcode {
             op::JUMPDEST => self.enter(interp.pc(), interp.message().depth),
-            // Not taken. A JUMPDEST right behind it is seen on its own.
-            op::JUMPI if interp.stack().peek(1).is_some_and(|c| c.is_zero()) => {
+            // Not taken, if it has the gas to run at all. A JUMPDEST right
+            // behind it is seen on its own.
+            op::JUMPI if interp.stack().peek(1).is_some_and(|c| c.is_zero()) && interp.gas().remaining() >= JUMPI_GAS => {
                 let next = interp.pc() + 1;
                 if interp.original_bytecode_slice().get(next) != Some(&op::JUMPDEST) {
                     self.enter(next, interp.message().depth)
@@ -369,6 +467,14 @@ impl Inspector<T> for Watcher {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Where a frame stops with an error, if it is at a watched instruction.
+    #[inline]
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if interp.result().is_err() {
+            self.frames[interp.message().depth as usize].stopped = Some(interp.pc() as u32);
         }
     }
 
@@ -429,12 +535,12 @@ impl Inspector<T> for Watcher {
         None
     }
 
-    fn call_end(&mut self, _: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
-        self.broke_off(message.depth, result.stop);
+    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.ended(message.depth, result.stop, interp.gas().remaining().saturating_add(result.gas.remaining()));
     }
 
-    fn create_end(&mut self, _: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
-        self.broke_off(message.depth, result.stop);
+    fn create_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.ended(message.depth, result.stop, interp.gas().remaining().saturating_add(result.gas.remaining()));
     }
 
     fn selfdestruct(&mut self, _: &Address, _: &Address, _: &U256, _: &mut Evm<'_, T>) {
@@ -569,6 +675,13 @@ impl Machine {
             logs: Vec::new(),
             accesses: None,
             abort: None,
+            started: 0,
+            lost: Vec::new(),
+            find: Vec::new(),
+            all: false,
+            stepping: false,
+            #[cfg(test)]
+            trace: Vec::new(),
         };
         Self {
             evm,
@@ -588,8 +701,12 @@ impl Machine {
         self.evm.set_database(evm2::evm::Db::new(Db { base: self.base.clone(), patch, missing: self.missing.clone() }));
     }
 
+    fn watcher(&mut self) -> &mut Watcher {
+        self.watcher.as_mut().expect("between calls")
+    }
+
     fn seen(&mut self) -> &mut Seen {
-        &mut self.watcher.as_mut().expect("between calls").seen
+        &mut self.watcher().seen
     }
 
     /// From now on count how often each block is entered.
@@ -610,7 +727,26 @@ impl Machine {
     pub fn call(&mut self, block: Block, tx: Tx, ask: bool) -> Result<Done, Unsupported> {
         self.changes.clear();
         self.seen().before_call();
-        let result = self.run(block, tx);
+        let mut result = self.run(block, &tx);
+        // Inner frames stopped with an error where nobody watched. The call
+        // runs again with every instruction of those frames watched, which
+        // costs time only there. Nothing of the first run stays.
+        let mut lost = std::mem::take(&mut self.watcher().lost);
+        if let (Ok(first), false, false) = (&result, ask, lost.is_empty()) {
+            let first = (first.stop, first.gas_left);
+            lost.sort_unstable();
+            self.watcher().find = lost;
+            self.seen().undo();
+            self.seen().twice += 1;
+            self.evm.state_mut().clear_transaction_state();
+            result = self.run(block, &tx);
+            let watcher = self.watcher();
+            watcher.find.clear();
+            let same = watcher.lost.is_empty() && result.as_ref().is_ok_and(|done| (done.stop, done.gas_left) == first);
+            if !same && result.is_ok() {
+                result = Err(Unsupported::Changed);
+            }
+        }
         match &result {
             Ok(_) if ask => self.seen().undo(),
             Ok(done) if done.stop.is_success() => {
@@ -627,7 +763,7 @@ impl Machine {
         result
     }
 
-    fn run(&mut self, block: Block, tx: Tx) -> Result<Done, Unsupported> {
+    fn run(&mut self, block: Block, tx: &Tx) -> Result<Done, Unsupported> {
         let mut env = self.evm.block().clone();
         (env.number, env.timestamp) = (block.number, block.timestamp);
         (env.beneficiary, env.basefee, env.gas_limit) = (block.coinbase, block.base_fee, block.gas_limit);
@@ -660,11 +796,12 @@ impl Machine {
             call_target: tx.target,
             code_address: tx.target,
             caller: tx.sender,
-            input: MessageInput::from(tx.input),
+            input: MessageInput::from(tx.input.clone()),
             value: tx.value,
             code,
             ..Default::default()
         };
+        self.watcher().begin();
         self.evm.set_inspector(self.watcher.take().expect("between calls"));
         let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
         let watcher = self.watcher.insert(*self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above"));
@@ -698,9 +835,239 @@ impl Machine {
     pub fn new_blocks(&mut self) -> usize {
         let seen = self.seen();
         seen.edges.clear();
-        for (unit, ..) in &seen.blocks {
-            seen.units[*unit as usize].sent = true;
+        for unit in std::mem::take(&mut seen.unsent) {
+            seen.units[unit as usize].sent = true;
         }
-        seen.blocks.drain(..).count()
+        seen.blocks.drain(..).count() + seen.parts.drain(..).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// An instruction of a code.
+    type Place = (Vec<u8>, u32);
+
+    /// The codes of a test are at the addresses behind this one. (The first ones are precompiles.)
+    const FIRST: u8 = 0xa0;
+
+    /// A machine with these codes at the addresses `FIRST` + 1, 2, ...
+    fn machine(codes: &[Vec<u8>]) -> Machine {
+        let mut base = Base::default();
+        for (at, code) in codes.iter().enumerate() {
+            let info = AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code)));
+            let account = Account { info: Some(info), storage: HashMap::default(), complete: true };
+            base.accounts.insert(Address::with_last_byte(FIRST + at as u8 + 1), account);
+        }
+        Machine::new(Arc::new(base))
+    }
+
+    /// What the last call reported as new: instruction and depth.
+    fn covered(machine: &mut Machine) -> BTreeSet<(Place, u16)> {
+        let seen = machine.seen();
+        let blocks = seen.blocks.iter().map(|&(unit, block, depth)| (unit, block, depth, None));
+        let parts = seen.parts.iter().map(|&(unit, block, depth, at, _)| (unit, block, depth, Some(at)));
+        let mut out = BTreeSet::new();
+        for (unit, block, depth, at) in blocks.chain(parts) {
+            let code = &seen.units[unit as usize].code;
+            let mut block = code.blocks[block as usize];
+            block.last = at.unwrap_or(block.last);
+            out.extend(code.pcs(block).map(|pc| ((code.bytes.clone(), pc), depth)));
+        }
+        machine.new_blocks();
+        out
+    }
+
+    /// How often each instruction ran, from the counts that a machine hands in.
+    fn counted(machine: &mut Machine) -> BTreeMap<Place, u64> {
+        let words = machine.take_counts();
+        let mut words = words.into_iter().skip(1);
+        let mut next = || words.next().unwrap();
+        let mut out = BTreeMap::new();
+        for _ in 0..next() {
+            let code = machine.seen().units[next() as usize].code.bytes.clone();
+            for _ in 0..next() {
+                let (entries, _reverted, pcs) = (next(), next(), next());
+                for _ in 0..pcs {
+                    *out.entry((code.clone(), next() as u32)).or_default() += entries;
+                }
+            }
+        }
+        out
+    }
+
+    /// Calls the first code with each of the inputs in two machines. One watches
+    /// every instruction: what starts there is what hevm marks and counts,
+    /// the instruction that fails included. The other works as in a campaign
+    /// and has to report the same coverage after every call, and the same
+    /// counts at the end. Returns how many calls it had to run twice.
+    fn same_as_watching_all(codes: &[Vec<u8>], counting: bool, inputs: impl Iterator<Item = u64>) -> u64 {
+        let (mut all, mut fast) = (machine(codes), machine(codes));
+        all.watcher().all = true;
+        if counting {
+            fast.count();
+        }
+        let (mut truth, mut reported) = (BTreeSet::new(), BTreeSet::new());
+        let mut counts = BTreeMap::<Place, u64>::new();
+        let mut twice = 0;
+        for input in inputs {
+            let tx = Tx {
+                sender: Address::with_last_byte(0xee),
+                target: Address::with_last_byte(FIRST + 1),
+                input: U256::from(input).to_be_bytes_vec().into(),
+                value: U256::ZERO,
+                gas: 10_000_000,
+                gas_price: U256::ZERO,
+            };
+            let block = Block { gas_limit: U256::MAX, ..Block::default() };
+            let end = |machine: &mut Machine| machine.call(block, tx.clone(), false).map(|done| (done.stop, done.gas_left)).ok();
+            let (slow, done) = (end(&mut all), end(&mut fast));
+            assert_eq!(done, slow, "input {input}");
+            assert!(done.is_some(), "input {input}");
+            for (unit, depth, pc) in std::mem::take(&mut all.watcher().trace) {
+                let code = all.seen().units[unit as usize].code.bytes.clone();
+                // behind the end there is a STOP that is no instruction of the code
+                if (pc as usize) < code.len() {
+                    *counts.entry((code.clone(), pc)).or_default() += 1;
+                    // as in hevm, which has a bit for each of the first 64 depths
+                    if depth < 64 {
+                        truth.insert(((code, pc), depth));
+                    }
+                }
+            }
+            twice += std::mem::take(&mut fast.seen().twice);
+            reported.append(&mut covered(&mut fast));
+            assert!(reported == truth, "input {input}: only reported {:?}, missing {:?}",
+                reported.difference(&truth).map(|((_, pc), depth)| (pc, depth)).collect::<Vec<_>>(),
+                truth.difference(&reported).map(|((_, pc), depth)| (pc, depth)).collect::<Vec<_>>());
+        }
+        if counting {
+            let counted = counted(&mut fast);
+            let differ: Vec<_> = counts.iter().filter(|(place, n)| counted.get(*place) != Some(n)).map(|((_, pc), n)| (pc, n)).collect();
+            assert!(differ.is_empty() && counted.len() == counts.len(), "counts differ at {differ:?}");
+        }
+        twice
+    }
+
+    /// Calls the code number `to`: `first` times with all the gas, then once with the gas in its input.
+    fn caller(call: u8, to: u8, first: usize) -> Vec<u8> {
+        let mut code = Vec::new();
+        for n in 0..=first {
+            // no output, no input, and no value
+            code.extend([op::PUSH0; 4]);
+            if call == op::CALL {
+                code.push(op::PUSH0);
+            }
+            code.extend([op::PUSH1, FIRST + to]);
+            if n < first { code.push(op::GAS) } else { code.extend([op::PUSH0, op::CALLDATALOAD]) }
+            code.extend([call, op::POP]);
+        }
+        code.push(op::STOP);
+        code
+    }
+
+    /// A loop that runs three times and falls out of a JUMPI.
+    const LOOP: [u8; 15] = [
+        op::PUSH1, 3, op::JUMPDEST, op::PUSH1, 1, op::SWAP1, op::SUB, op::DUP1, op::PUSH0, op::MSTORE, op::DUP1,
+        op::PUSH1, 2, op::JUMPI,
+        // the block that goes on behind it starts with a second byte for the test of the counts
+        op::POP,
+    ];
+    /// Adds one to slot 0.
+    const STORE: [u8; 8] = [op::PUSH0, op::SLOAD, op::PUSH1, 1, op::ADD, op::PUSH0, op::SSTORE, op::PUSH0];
+    /// An event of 32 bytes, then the end.
+    const LOG: [u8; 5] = [op::PUSH1, 32, op::PUSH0, op::LOG0, op::STOP];
+    /// An event of 16384 bytes, which costs more gas than a frame has when it is watched for having little.
+    const LONG_LOG: [u8; 6] = [op::PUSH2, 0x40, 0, op::PUSH0, op::LOG0, op::STOP];
+
+    /// Gas from nothing to more than enough, and down again in other steps.
+    fn sweep(most: u64) -> impl Iterator<Item = u64> {
+        (0..300).chain((300..most).step_by(41)).chain((0..most).rev().step_by(17))
+    }
+
+    #[test]
+    fn out_of_gas_at_every_instruction() {
+        let victim = [&LOOP[..], &STORE, &LOG].concat();
+        for counting in [true, false] {
+            let codes = [caller(op::CALL, 2, 0), victim.clone()];
+            assert!(same_as_watching_all(&codes, counting, sweep(30_000)) > 0);
+        }
+    }
+
+    #[test]
+    fn finished_first_then_out_of_gas_at_the_same_depth() {
+        let victim = [&LOOP[..], &STORE, &LOG].concat();
+        for counting in [true, false] {
+            same_as_watching_all(&[caller(op::CALL, 2, 1), victim.clone()], counting, sweep(30_000));
+        }
+    }
+
+    #[test]
+    fn at_two_depths_in_one_call() {
+        // the first code hands its input to the third, which calls the victim, and then calls it itself
+        let mut top = vec![op::CALLDATASIZE, op::PUSH0, op::PUSH0, op::CALLDATACOPY];
+        top.extend([op::PUSH0, op::PUSH0, op::PUSH1, 32, op::PUSH0, op::PUSH0, op::PUSH1, FIRST + 3, op::GAS, op::CALL, op::POP]);
+        top.extend(caller(op::CALL, 2, 0));
+        let codes = [top, [&LOOP[..], &STORE, &LOG].concat(), caller(op::CALL, 2, 0)];
+        same_as_watching_all(&codes, true, sweep(30_000));
+    }
+
+    #[test]
+    fn deeper_than_the_depths_that_are_marked() {
+        // 70 codes hand the input on, the last one calls the victim: counted there, not marked
+        let hand_on = |to: u8| {
+            let mut code = vec![op::CALLDATASIZE, op::PUSH0, op::PUSH0, op::CALLDATACOPY];
+            code.extend([op::PUSH0, op::PUSH0, op::PUSH1, 32, op::PUSH0, op::PUSH0, op::PUSH1, FIRST + to, op::GAS, op::CALL, op::STOP]);
+            code
+        };
+        let mut codes: Vec<Vec<u8>> = (2..=70).map(hand_on).collect();
+        codes.push(caller(op::CALL, 71, 0));
+        codes.push([&LOOP[..], &STORE, &LOG].concat());
+        assert!(same_as_watching_all(&codes, true, (0..300).chain((300..30_000).step_by(499))) > 0);
+    }
+
+    #[test]
+    fn a_write_in_a_static_call() {
+        // at SSTORE, which is watched, and at LOG0, which is not
+        let stores = [&LOOP[..], &STORE, &LOG].concat();
+        assert_eq!(same_as_watching_all(&[caller(op::STATICCALL, 2, 0), stores], true, [1_000_000, 1_000_000].into_iter()), 0);
+        let logs = [&LOOP[..], &LOG].concat();
+        assert_eq!(same_as_watching_all(&[caller(op::STATICCALL, 2, 0), logs.clone()], true, [1_000_000, 1_000_000].into_iter()), 2);
+        same_as_watching_all(&[caller(op::STATICCALL, 2, 0), logs], true, sweep(3_000));
+    }
+
+    #[test]
+    fn other_ways_to_stop() {
+        let ample = || [1_000_000, 1_000_000, 1_000_000].into_iter();
+        let run = |victim: &[u8], counting| same_as_watching_all(&[caller(op::CALL, 2, 0), victim.to_vec()], counting, ample());
+        // the stack is empty at the second POP
+        let underflow = [op::JUMPDEST, op::PUSH1, 1, op::POP, op::POP, op::STOP];
+        assert_eq!(run(&underflow, true), 3);
+        // 0x0c is no instruction
+        let unknown = [op::JUMPDEST, op::PUSH1, 1, op::POP, 0x0c, op::PUSH1, 1, op::STOP];
+        assert_eq!(run(&unknown, true), 3);
+        // these end a block, nothing has to be found
+        assert_eq!(run(&[op::PUSH1, 1, op::POP, op::INVALID], true), 0);
+        assert_eq!(run(&[op::PUSH1, 7, op::JUMP, op::JUMPDEST, op::STOP], true), 0);
+        assert_eq!(run(&[op::PUSH0, op::PUSH0, op::REVERT], true), 0);
+        // The gas ends at LOG0, in a block that was finished before: without counts there is nothing to find.
+        assert_eq!(same_as_watching_all(&[caller(op::CALL, 2, 1), LONG_LOG.to_vec()], false, [5_000].into_iter()), 0);
+        assert_eq!(same_as_watching_all(&[caller(op::CALL, 2, 1), LONG_LOG.to_vec()], true, [5_000].into_iter()), 1);
+        // With little gas the frame is watched from its start.
+        assert_eq!(same_as_watching_all(&[caller(op::CALL, 2, 0), LOG.to_vec()], true, [100, 100].into_iter()), 0);
+    }
+
+    #[test]
+    fn a_creation_that_stops() {
+        // the second code creates a contract from what is behind it: the loop, and 32 bytes of memory as the code
+        let init = [&LOOP[..], &[op::PUSH1, 32, op::PUSH0, op::RETURN]].concat();
+        let mut maker = vec![op::PUSH1, init.len() as u8, op::PUSH1, 13, op::PUSH0, op::CODECOPY];
+        maker.extend([op::PUSH1, init.len() as u8, op::PUSH0, op::PUSH0, op::CREATE, op::POP, op::STOP]);
+        assert_eq!(maker.len(), 13);
+        maker.extend(init);
+        let gas = (0..200).chain((200..32_000).step_by(997)).chain(32_000..33_000).chain((33_000..41_000).step_by(11));
+        assert!(same_as_watching_all(&[caller(op::CALL, 2, 0), maker], true, gas) > 0);
     }
 }

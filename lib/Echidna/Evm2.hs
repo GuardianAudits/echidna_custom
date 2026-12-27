@@ -435,8 +435,8 @@ getCoverage env evm2 worker entryOf result = do
           pure $ not (old `testBit` depth)
 
 -- | Add what the machine has counted to the hit counts of its worker. Only the
--- worker's own thread may do this. A block in which a frame stopped half way
--- is not counted for that time; the number of those frames is noted.
+-- worker's own thread may do this. A frame that stopped half way in a block
+-- comes as a piece of its own: the block up to the instruction that failed.
 takeCounts :: Evm2 -> Worker -> IO ()
 takeCounts evm2 worker = forM_ worker.counts $ \slot -> do
   units <- readIORef worker.units
@@ -445,17 +445,17 @@ takeCounts evm2 worker = forM_ worker.counts $ \slot -> do
     out <- c_machineCounts worker.machine len
     size <- peek len
     flip evalStateT out $ do
-      broken <- int
-      when (broken > 0) $ lift $ atomicModifyIORef' evm2.notes $ \m ->
-        (Map.insertWith (+) "evm2: frames that stopped inside a block, not counted there" broken m, ())
+      twice <- int
+      when (twice > 0) $ lift $ atomicModifyIORef' evm2.notes $ \m ->
+        (Map.insertWith (+) "evm2: calls run twice, to see where an inner call stopped" twice m, ())
       nUnits <- int
       replicateM_ nUnits $ do
         unit <- int
         target <- case IntMap.lookup unit units of
           Just (Just entry) | entry.countsEligible -> lift $ Just . fst <$> slotEntryFor slot entry
           _ -> pure Nothing
-        nBlocks <- int
-        replicateM_ nBlocks $ do
+        nPieces <- int
+        replicateM_ nPieces $ do
           entries <- int
           reverted <- int
           nPcs <- int

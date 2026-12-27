@@ -43,7 +43,7 @@ fn main() {
     if counting {
         machine.count();
     }
-    // words, broken frames
+    // words, calls that ran twice
     let mut counts = (0, 0);
 
     let mut paths = Vec::new();
@@ -113,6 +113,6 @@ fn main() {
     println!("blocks {}", blocks);
     if counting {
         let taken = machine.take_counts();
-        println!("counts: {} words, {} broken frames", counts.0 + taken.len(), counts.1 + taken[0]);
+        println!("counts: {} words, {} calls ran twice", counts.0 + taken.len(), counts.1 + taken[0]);
     }
 }
