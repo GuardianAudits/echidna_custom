@@ -55,7 +55,7 @@ use crate::{
     is_precompile,
     observed::{self, Collector, collected, collector},
 };
-use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_dyn_abi::{DynSolType, DynSolValue, Specifier};
 use alloy_json_abi::{AbiItem, JsonAbi, StateMutability};
 use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256, map::HashMap};
 use foundry_core::{
@@ -77,6 +77,8 @@ pub struct Hosted {
 /// A core at work. Nothing in it points into the machine.
 struct Working {
     core: Core,
+    /// The types of the arguments of each function that it may call.
+    arguments: HashMap<(Address, [u8; 4]), DynSolType>,
     /// Copied for each call; the copy collects what the call did.
     collector: Collector,
     /// The same for the calls of a file. It also collects what they compare, for the first worker.
@@ -284,7 +286,9 @@ pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize)
 ///
 /// Answer:
 /// - 0, then the call. Its value is cut to setting 7. The waits come before the call and stay also
-///   if it reverts, as in Echidna.
+///   if it reverts, as in Echidna. Behind the call: 1 if its calldata is exactly what the ABI writes
+///   for the arguments of a function given above. 0 if not, or if that is not known: Foundry also
+///   changes single bytes of the calldata, and the call of a file can have any.
 /// - 1: the run has its calls. The replay of a given sequence ends with the sequence.
 /// - 2: the run is over, because more than 65,536 of its calls were rejected. Only with setting 14.
 ///
@@ -297,6 +301,7 @@ pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) 
             Next::Call(call) => {
                 out.u64(0);
                 write_core_call(&mut out, &call);
+                out.u64(core.is_encoding(&call) as u64);
             }
             Next::Finished => out.u64(1),
             Next::GivenUp => out.u64(2),
@@ -532,11 +537,13 @@ impl Working {
         let excluded_senders = if senders.is_empty() { no_senders() } else { vec![] };
         let build = Build { targets, senders, literals, excluded_senders, libraries, fixtures, enums };
         let (depth, worker, workers) = (settings.depth, settings.worker as usize, settings.workers as usize);
+        let arguments = arguments(&build.targets)?;
         let core = Core::new(Start { state: state(base), build, settings, seed })?;
         let wants = core.wants();
         let finds = workers > 1 && passes_on;
         Ok(Self {
             core,
+            arguments,
             collector: collector(&wants),
             file_collector: collector(&Wants { compared: true, ..wants }),
             max_value,
@@ -612,6 +619,14 @@ impl Working {
         call.value = call.value.map(|value| value.min(self.max_value));
         self.handed = Some(call.clone());
         Ok(Next::Call(call))
+    }
+
+    /// Whether the calldata comes out the same when its arguments are read and written again.
+    fn is_encoding(&self, call: &Call) -> bool {
+        let Some((selector, encoded)) = call.calldata.split_first_chunk::<4>() else { return false };
+        let types = self.arguments.get(&(call.target, *selector));
+        let arguments = types.and_then(|types| types.abi_decode_params(encoded).ok());
+        arguments.is_some_and(|arguments| fits(&arguments) && arguments.abi_encode_params() == encoded)
     }
 
     fn call(&mut self, machine: &mut Machine, input: Reader<'_>) -> Result<Writer, String> {
@@ -809,6 +824,32 @@ fn target(input: &mut Reader<'_>) -> Result<Target, String> {
         .map_err(|why| format!("a function or event of {name}: {why}"))?;
     let abi_json = serde_json::to_string(&abi).map_err(|why| why.to_string())?;
     Ok(Target { address, name, abi_json, only: vec![], never: vec![], storage_layout_json: None })
+}
+
+fn arguments(targets: &[Target]) -> Result<HashMap<(Address, [u8; 4]), DynSolType>, String> {
+    let mut out = HashMap::default();
+    for target in targets {
+        let abi: JsonAbi = serde_json::from_str(&target.abi_json).map_err(|why| why.to_string())?;
+        for function in abi.functions() {
+            let types = function.inputs.iter().map(|input| input.resolve()).collect::<Result<_, _>>();
+            let types = types.map_err(|why| format!("the arguments of {}: {why}", function.name))?;
+            out.insert((target.address, function.selector().into()), DynSolType::Tuple(types));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether each value fits its type. `alloy` reads the whole word and does not look.
+fn fits(value: &DynSolValue) -> bool {
+    match value {
+        DynSolValue::Uint(number, bits) => number.bit_len() <= *bits,
+        // It fits if all bits from the sign on are the same.
+        DynSolValue::Int(number, bits) => [I256::ZERO, I256::MINUS_ONE].contains(&number.asr(bits - 1)),
+        DynSolValue::FixedBytes(word, size) => word[*size..].iter().all(|byte| *byte == 0),
+        DynSolValue::Array(values) | DynSolValue::FixedArray(values) | DynSolValue::Tuple(values) => values.iter().all(fits),
+        DynSolValue::Bool(_) | DynSolValue::Address(_) | DynSolValue::Bytes(_) | DynSolValue::String(_) => true,
+        _ => false,
+    }
 }
 
 /// A function or event as Solidity writes it, or as the compiler's ABI does.

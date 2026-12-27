@@ -399,6 +399,8 @@ fn the_c_interface_makes_the_same_calls() {
             }
             input.push(1 << 30);
             number(&mut input, word(5));
+            let (is_encoding, next) = next.split_last().unwrap();
+            assert!(*is_encoding <= 1);
             input.extend(&next[25..]);
             input.push(0);
             answer(|len| unsafe { evm2_core_call(core, machine, input.as_ptr(), input.len(), len) });

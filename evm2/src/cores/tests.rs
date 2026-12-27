@@ -1303,3 +1303,45 @@ fn literals_have_the_types_that_foundry_gives_them() {
     assert_eq!(words("bytes2"), [address]);
     assert_eq!(words("address"), [U256::from(5)], "no longer guessed by size");
 }
+
+#[test]
+fn it_says_whether_the_calldata_is_an_encoding() {
+    let base = base(&counter());
+    let given = Given { items: &["function f(uint8,string)", "function none()", "function small((int8,bytes4,bool)[1])"], ..USUAL };
+    let words = given.words();
+    let core = Working::new(&base, reader_of(&words.0)).unwrap();
+    let selector = |text: &str| keccak256(text)[..4].to_vec();
+    let is_encoding = |target, calldata: Vec<u8>| {
+        let call = Call { sender: SENDERS[0], target, calldata: calldata.into(), value: None, wait_seconds: None, wait_blocks: None, gas_price: None };
+        core.is_encoding(&call)
+    };
+    let word = |number: u64| U256::from(number).to_be_bytes::<32>().to_vec();
+    let mut text = b"abc".to_vec();
+    text.resize(32, 0);
+    let good = [selector("f(uint8,string)"), word(7), word(64), word(3), text].concat();
+    assert!(is_encoding(TARGET, good.clone()));
+    assert!(!is_encoding(SENDERS[0], good.clone()), "a contract that is not known");
+    let changed = |at: usize, byte: u8| {
+        let mut calldata = good.clone();
+        calldata[at] = byte;
+        is_encoding(TARGET, calldata)
+    };
+    assert!(changed(4 + 31, 8), "another argument");
+    assert!(!changed(4 + 30, 1), "too large for a uint8");
+    assert!(!changed(4 + 32 * 3 + 3, 1), "padding that is not 0");
+    assert!(!changed(4 + 32 * 3, 0xff), "a string that is not text");
+    assert!(!is_encoding(TARGET, [&good[..], &[0]].concat()), "a byte too many");
+    assert!(!is_encoding(TARGET, good[..40].to_vec()));
+    let small = |number: U256, bytes: &[u8], flag: u64| {
+        let bytes = B256::right_padding_from(bytes).to_vec();
+        is_encoding(TARGET, [selector("small((int8,bytes4,bool)[1])"), number.to_be_bytes::<32>().to_vec(), bytes, word(flag)].concat())
+    };
+    assert!(small(U256::MAX, &[1, 2, 3, 4], 1), "-1");
+    assert!(small(U256::from(127), &[], 0));
+    assert!(!small(U256::from(128), &[], 0) && !small(U256::MAX - U256::from(128), &[], 0));
+    assert!(!small(U256::ZERO, &[1, 2, 3, 4, 5], 0));
+    assert!(!small(U256::ZERO, &[], 2));
+    assert!(is_encoding(TARGET, selector("none()")));
+    assert!(!is_encoding(TARGET, [selector("none()"), vec![0]].concat()));
+    assert!(!is_encoding(TARGET, vec![1, 2]));
+}
