@@ -273,6 +273,7 @@ fn runs_that_are_not_kept_see_the_time_of_their_call() {
 }
 
 // The functions of evm2/src/cores.rs, as Haskell declares them.
+#[allow(improper_ctypes, reason = "both sides are Rust here, and pointers stay pointers")]
 unsafe extern "C" {
     fn evm2_machine_new(base: *const Base) -> *mut Machine;
     fn evm2_machine_reset(machine: *mut Machine, input: *const u64, len: usize);
@@ -391,7 +392,8 @@ fn the_c_interface_makes_the_same_calls() {
     }
     let stats = session.stats();
     let sizes = [stats.corpus, stats.favored, stats.edges, stats.values, stats.addresses, stats.saved_states];
-    let wanted = [vec![0, stats.runs, stats.calls], sizes.map(|size| size as u64).to_vec()].concat();
+    let alone = [0; 3];
+    let wanted = [&[0, stats.runs, stats.calls][..], &sizes.map(|size| size as u64), &alone].concat();
     assert_eq!(answer(|len| unsafe { evm2_core_stats(core, len) }), wanted);
     assert!(stats.corpus > 0);
     unsafe {

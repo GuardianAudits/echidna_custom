@@ -50,6 +50,7 @@
 use crate::{
     Base, Block, Machine,
     cheats::{CHEATCODE, CONSOLE},
+    exchange::Mail,
     ffi::{Reader, Writer, give, not_done, read_call, reader, replace, write_coverage, write_end, write_result},
     is_precompile,
     observed::{self, Collector, collected, collector},
@@ -61,6 +62,7 @@ use foundry_core::{
 };
 use std::{
     any::Any,
+    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
@@ -88,6 +90,15 @@ struct Working {
     handed: Option<Call>,
     /// The last call was rejected.
     rejected: bool,
+    /// The sequences that the core was given to replay, until it begins with them.
+    to_replay: VecDeque<Vec<Call>>,
+    /// How many calls the run has, and how many of these are the replay of a sequence.
+    made: usize,
+    replayed: usize,
+    /// The run found something by a call of its own, not by one of a replay.
+    found: bool,
+    /// The way to the other workers, if there are any.
+    mail: Option<Mail>,
 }
 
 enum Next {
@@ -135,6 +146,10 @@ enum Next {
 ///   1. numbers (list of number)
 ///   2. strings (list of bytes), without the quotes, escapes resolved
 ///   3. byte strings, `hex"..."` (list of bytes)
+/// - Exchange (flag, may be missing, then it is 1): the foundry workers whose cores were made with
+///   the same `base` pass on what they find, see `exchange.rs`. Nothing else is needed for it. With
+///   it the calls of a worker depend on how fast the others are. 0 keeps the workers apart, as in
+///   forge.
 ///
 /// Answer: 0, then the core as one word, which is a pointer for the functions below.
 #[unsafe(no_mangle)]
@@ -152,7 +167,8 @@ pub unsafe extern "C" fn evm2_core_new(base: *const Base, input: *const u64, len
 }
 
 /// Gives the core a sequence that another campaign, another worker or the cluster found. Call it
-/// between two runs (or before the first one). A later run replays the sequence, and the core keeps
+/// between two runs (or before the first one). Foundry workers know the sequences that they pass on
+/// to each other without this; a start corpus has to be given to each of them. A later run replays the sequence, and the core keeps
 /// it only if it reaches something new to this core. That is why nothing is reported here.
 ///
 /// Input: list of call. The first one starts from the state after setUp. A sequence is left out if it
@@ -304,16 +320,20 @@ pub unsafe extern "C" fn evm2_core_end(core: *mut Hosted, completed: u64, out_le
 /// Numbers for the status and the end report. Not while another function runs with this core, so
 /// the worker itself has to ask.
 ///
-/// Answer: 0, then eight words: runs, calls, sequences in the corpus, how many of these are
-/// favored, edges reached, values in the dictionary, addresses in it, saved states.
+/// Answer: 0, then eleven words: runs, calls, sequences in the corpus, how many of these are
+/// favored, edges reached, values in the dictionary, addresses in it, saved states; sequences that
+/// this worker passed on to the others, that it received and replayed, and that it never saw
+/// because too many waited for it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_stats(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
     let stats = |core: &mut Working| {
         let stats = core.core.stats();
         let sizes = [stats.corpus, stats.favored, stats.edges, stats.values, stats.addresses, stats.saved_states];
+        let mail = core.mail.as_ref().map_or([0; 3], |mail| [mail.sent, mail.received, mail.dropped()]);
         Ok(ok(|out| {
             out.0.extend([stats.runs, stats.calls]);
             out.0.extend(sizes.map(|size| size as u64));
+            out.0.extend(mail);
         }))
     };
     unsafe { answer(core, out_len, stats) }
@@ -431,22 +451,49 @@ impl Working {
         let literals = literals(input);
         let excluded_senders = if senders.is_empty() { no_senders() } else { vec![] };
         let build = Build { targets, senders, literals, excluded_senders, libraries: vec![], fixtures: vec![] };
-        let depth = settings.depth;
+        let (depth, worker, workers) = (settings.depth, settings.worker as usize, settings.workers as usize);
         let core = Core::new(Start { state: state(base), build, settings, seed })?;
         let collector = collector(&core.wants());
-        Ok(Self { core, collector, max_value, rejects, depth, left: depth, handed: None, rejected: false })
+        let exchanges = workers > 1 && worker < workers && (input.is_empty() || input.u64() != 0);
+        Ok(Self {
+            core,
+            collector,
+            max_value,
+            rejects,
+            depth,
+            left: depth,
+            handed: None,
+            rejected: false,
+            to_replay: VecDeque::new(),
+            made: 0,
+            replayed: 0,
+            found: false,
+            mail: exchanges.then(|| Mail::new(base.exchange.clone(), worker, workers)),
+        })
     }
 
     fn import(&mut self, sequence: Vec<Call>) -> bool {
         let fits = !sequence.is_empty() && sequence.len() <= self.depth as usize;
         if fits {
-            self.core.import(sequence);
+            self.replay(sequence);
         }
         fits
     }
 
+    fn replay(&mut self, sequence: Vec<Call>) {
+        self.core.import(sequence.clone());
+        self.to_replay.push_back(sequence);
+    }
+
     fn begin(&mut self) -> RunStart {
         (self.handed, self.left, self.rejected) = (None, self.depth, false);
+        (self.made, self.replayed, self.found) = (0, 0, false);
+        // What the user gave comes first.
+        if self.to_replay.is_empty()
+            && let Some(sequence) = self.mail.as_mut().and_then(Mail::receive)
+        {
+            self.replay(sequence);
+        }
         self.core.begin_run()
     }
 
@@ -458,6 +505,17 @@ impl Working {
             // The core has no other way to say that it gave up.
             return Ok(if self.rejected { Next::GivenUp } else { Next::Finished });
         };
+        if self.made == 0 {
+            // The core replays in the order in which it was given the sequences, and leaves out the
+            // ones that it could not have made without saying so.
+            while let Some(sequence) = self.to_replay.pop_front() {
+                if sequence[0] == call {
+                    self.replayed = sequence.len();
+                    break;
+                }
+            }
+        }
+        self.made += 1;
         call.value = call.value.map(|value| value.min(self.max_value));
         self.handed = Some(call.clone());
         Ok(Next::Call(call))
@@ -516,7 +574,9 @@ impl Working {
         self.handed = None;
         self.rejected = record.rejected;
         self.left -= !record.rejected as u32;
-        self.core.tell(record, again)
+        let told = self.core.tell(record, again);
+        self.found |= told.new_coverage && self.made > self.replayed;
+        told
     }
 
     fn end(&mut self, completed: bool) -> Result<usize, String> {
@@ -529,7 +589,14 @@ impl Working {
             return Err("a run has more calls than it should".into());
         }
         (self.handed, self.left) = (None, self.depth);
-        Ok(self.core.end_run(completed).len())
+        let kept = self.core.end_run(completed);
+        // What a replay found, the others know already.
+        if self.found
+            && let Some(mail) = &mut self.mail
+        {
+            kept.iter().for_each(|sequence| mail.send(sequence));
+        }
+        Ok(kept.len())
     }
 }
 

@@ -37,3 +37,6 @@ Further differences when Echidna drives the core (evm2/src/cores.rs):
 - literals: constant expressions (casts, negative numbers, type(T).max) are missing. A number of 97 to
   160 bits also counts as an address, where Foundry sees in the source which one is. Those of libraries
   are there, in Foundry only those of its own project.
+- the workers of one campaign pass on what they find (evm2/src/exchange.rs). forge does that when it tests
+  one function, not in invariant tests. Each worker keeps by its own rule, and at most every second run
+  replays something received. The last word of evm2_core_new switches it off.

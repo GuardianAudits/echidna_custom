@@ -23,18 +23,30 @@ fn take(function: impl FnOnce(*mut usize) -> *mut u64) -> Vec<u64> {
 #[derive(Clone, Copy)]
 struct Given<'a> {
     seed: u64,
+    worker: u64,
+    workers: u64,
+    exchange: Option<u64>,
     longest_wait: Option<u64>,
     max_value: Option<u64>,
     rejects: bool,
     items: &'a [&'a str],
 }
 
-const USUAL: Given = Given { seed: 1, longest_wait: None, max_value: None, rejects: false, items: &[SET] };
+const USUAL: Given = Given {
+    seed: 1,
+    worker: 0,
+    workers: 1,
+    exchange: None,
+    longest_wait: None,
+    max_value: None,
+    rejects: false,
+    items: &[SET],
+};
 
 impl Given<'_> {
     fn words(&self) -> Writer {
         let mut out = Writer::default();
-        out.0.extend([0, 1]);
+        out.0.extend([self.worker, self.workers]);
         out.word(&U256::from(self.seed));
         out.u64(DEPTH);
         maybe(&mut out, self.longest_wait);
@@ -54,6 +66,7 @@ impl Given<'_> {
         self.items.iter().for_each(|item| out.bytes(item.as_bytes()));
         // no literals
         out.0.extend([0; 3]);
+        out.0.extend(self.exchange);
         out
     }
 }
@@ -79,7 +92,12 @@ fn base(code: &[u8]) -> Base {
 
 impl Worker {
     fn new(base: Base, given: Given) -> Self {
-        let base = Arc::into_raw(Arc::new(base));
+        Self::beside(&Arc::new(base), given)
+    }
+
+    /// One of several workers with the same base.
+    fn beside(base: &Arc<Base>, given: Given) -> Self {
+        let base = Arc::into_raw(base.clone());
         let machine = unsafe { evm2_machine_new(base) };
         unsafe { evm2_machine_count(machine) };
         let input = given.words().0;
@@ -127,6 +145,36 @@ impl Worker {
 
     fn run_plainly(&mut self, input: &[u64]) -> Vec<u64> {
         take(|len| unsafe { evm2_machine_call(self.machine, input.as_ptr(), input.len(), len) })
+    }
+
+    /// A whole run. Gives back the largest value that it wrote into slot 1.
+    fn run_all(&mut self) -> U256 {
+        let mut largest = U256::ZERO;
+        self.begin();
+        for _ in 0..DEPTH {
+            let next = self.next();
+            let input = self.input(&next);
+            let answer = self.run(&input);
+            assert_eq!(answer[0], 0, "{}", error(&answer));
+            for change in unsafe { &(*self.machine).changes } {
+                let slot = change.slots.iter().find(|(key, _)| *key == U256::ONE);
+                largest = largest.max(slot.map_or(U256::ZERO, |(_, value)| *value));
+            }
+        }
+        assert_eq!(self.end()[0], 0);
+        largest
+    }
+
+    /// Sequences passed on, received and dropped.
+    fn mail(&mut self) -> [u64; 3] {
+        self.stats()[9..].try_into().unwrap()
+    }
+
+    fn import(&mut self, sequence: &[Call]) -> Vec<u64> {
+        let mut out = Writer::default();
+        out.u64(sequence.len() as u64);
+        sequence.iter().for_each(|call| write_core_call(&mut out, call));
+        take(|len| unsafe { evm2_core_import(self.core, out.0.as_ptr(), out.0.len(), len) })
     }
 
     fn tell_plain(&mut self, outcome: u64) -> Vec<u64> {
@@ -420,12 +468,11 @@ fn the_state_after_setup_has_slots_that_are_zero_and_what_was_learned() {
     assert!(values[0] < values[1], "{values:?}");
 }
 
-#[test]
-fn a_sequence_that_was_given_is_the_next_run() {
-    let mut worker = Worker::new(base(&sum()), USUAL);
+/// The call that writes into slot 0 of `sum`.
+fn solution() -> Call {
     let argument = U256::from(0x5566778899aabbccu64 - 0x11223344).to_be_bytes::<32>();
     let calldata = [&keccak256("set(uint256,address)")[..4], &argument, &[0; 32]].concat();
-    let call = Call {
+    Call {
         sender: SENDERS[1],
         target: TARGET,
         calldata: calldata.into(),
@@ -433,20 +480,112 @@ fn a_sequence_that_was_given_is_the_next_run() {
         wait_seconds: None,
         wait_blocks: None,
         gas_price: None,
-    };
-    let give = |times: u64| {
-        let mut out = Writer::default();
-        out.u64(times);
-        (0..times).for_each(|_| write_core_call(&mut out, &call));
-        take(|len| unsafe { evm2_core_import(worker.core, out.0.as_ptr(), out.0.len(), len) })
-    };
-    assert_eq!((give(0), give(DEPTH + 1), give(1)), (vec![0, 0], vec![0, 0], vec![0, 1]));
+    }
+}
+
+#[test]
+fn a_sequence_that_was_given_is_the_next_run() {
+    let mut worker = Worker::new(base(&sum()), USUAL);
+    let call = solution();
+    assert_eq!(worker.import(&[]), [0, 0]);
+    assert_eq!(worker.import(&vec![call.clone(); DEPTH as usize + 1]), [0, 0]);
+    assert_eq!(worker.import(&[call.clone()]), [0, 1]);
     worker.begin();
     let next = worker.next();
     assert_eq!(read_core_call(&mut reader_of(&next[1..])), call);
     let input = worker.input(&next);
     worker.run(&input);
     assert_eq!(worker.first_slot(), U256::ONE);
+}
+
+/// `sum`, and once slot 0 has its 1, an argument that ends in 7 writes 1 into slot 1.
+fn sum_and_more() -> Vec<u8> {
+    // PUSH0, SLOAD, PUSH1 34, JUMPI, then as in `sum` with the target 28, and at 34:
+    // JUMPDEST, PUSH1 4, CALLDATALOAD, PUSH1 15, AND, PUSH1 7, EQ, PUSH1 48, JUMPI, STOP,
+    // JUMPDEST, PUSH1 1, DUP1, SSTORE, STOP
+    let first = hex!("5f54602257600435631122334401675566778899aabbcc14601c57005b60015f5500");
+    let second = hex!("5b600435600f16600714603057005b6001805500");
+    assert_eq!((first.len(), first[28], second[14]), (34, 0x5b, 0x5b));
+    [&first[..], &second].concat()
+}
+
+/// Only the first worker looks at compared values, and nothing else leads to the first condition.
+#[test]
+fn a_worker_finds_what_lies_behind_a_find_of_another_one() {
+    let found_by_second = |exchange: Option<u64>| {
+        let base = Arc::new(base(&sum_and_more()));
+        let mut workers = [0, 1].map(|worker| {
+            Worker::beside(&base, Given { worker, workers: 2, exchange, ..USUAL })
+        });
+        let found = (0..300).map(|_| workers.each_mut().map(Worker::run_all)).any(|[_, second]| second == U256::ONE);
+        (found, workers[1].mail()[1] > 0)
+    };
+    assert_eq!(found_by_second(None), (true, true));
+    assert_eq!(found_by_second(Some(1)), (true, true));
+    assert_eq!(found_by_second(Some(0)), (false, false));
+}
+
+#[test]
+fn what_a_worker_received_or_was_given_goes_to_nobody() {
+    let base = Arc::new(base(&sum()));
+    let mut workers = [0, 1, 2].map(|worker| Worker::beside(&base, Given { worker, workers: 3, ..USUAL }));
+    // As long as a run, so that no call of the worker's own comes behind it.
+    let sequence = vec![solution(); DEPTH as usize];
+    assert_eq!(workers[2].import(&sequence), [0, 1]);
+    workers[2].run_all();
+    assert_eq!((workers[2].stats()[3], workers[2].mail()), (1, [0; 3]));
+    let core = unsafe { &mut *workers[2].core }.working.as_mut().ok().unwrap();
+    core.mail.as_mut().unwrap().send(&sequence);
+    for worker in &mut workers[..2] {
+        worker.run_all();
+        assert_eq!((worker.stats()[3], worker.mail()), (1, [0, 1, 0]), "kept, and not passed on");
+    }
+    assert_eq!(base.exchange.waiting(), [0; 3], "nothing came back");
+}
+
+#[test]
+fn received_sequences_fill_at_most_half_of_the_runs() {
+    let base = Arc::new(base(&sum()));
+    let [first, mut second] = [0, 1].map(|worker| Worker::beside(&base, Given { worker, workers: 2, ..USUAL }));
+    let core = unsafe { &mut *first.core }.working.as_mut().ok().unwrap();
+    for _ in 0..1005 {
+        core.mail.as_mut().unwrap().send(&[solution()]);
+    }
+    assert_eq!(second.import(&[solution()]), [0, 1]);
+    // The first run is the one that was given.
+    let received = [0; 6].map(|_| {
+        second.run_all();
+        second.mail()[1]
+    });
+    assert_eq!(received, [0, 1, 1, 2, 2, 3]);
+    assert_eq!(second.mail()[2], 5, "the oldest ones are dropped");
+}
+
+#[test]
+fn a_worker_that_is_gone_leaves_the_others_alone() {
+    let base = Arc::new(base(&sum()));
+    let mut workers = [0, 1, 2].map(|worker| Worker::beside(&base, Given { worker, workers: 3, ..USUAL }));
+    // One is stopped in the middle of a run and passes on nothing of it.
+    workers[1].begin();
+    let next = workers[1].next();
+    let input = workers[1].input(&next);
+    workers[1].run(&input);
+    assert_eq!(take(|len| unsafe { evm2_core_end(workers[1].core, 0, len) }), [0, 0]);
+    // One breaks off.
+    workers[0].begin();
+    let next = workers[0].next();
+    let input = workers[0].input(&next);
+    unsafe { &mut *workers[0].core }.working.as_mut().ok().unwrap().core.end_run(false);
+    assert_eq!(workers[0].run(&input)[0], 5);
+    for _ in 0..50 {
+        workers[2].run_all();
+    }
+    let [sent, received, _] = workers[2].mail();
+    assert!(sent > 0 && received == 0);
+    let waiting = base.exchange.waiting();
+    assert_eq!((waiting[0], waiting[1], waiting[2]), (0, sent as usize, 0));
+    workers[1].run_all();
+    assert_eq!(workers[1].mail()[1], 1);
 }
 
 #[test]

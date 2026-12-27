@@ -3,6 +3,8 @@ pub mod cheats;
 #[cfg(feature = "foundry")]
 mod cores;
 pub mod coverage;
+#[cfg(feature = "foundry")]
+mod exchange;
 mod ffi;
 #[cfg(feature = "foundry")]
 pub mod observed;
@@ -49,6 +51,9 @@ pub struct Base {
     pub live: bool,
     pub learned: RwLock<Learned>,
     pub codes: Codes,
+    /// Between the foundry workers.
+    #[cfg(feature = "foundry")]
+    pub exchange: Arc<exchange::Exchange>,
 }
 
 #[derive(Default)]

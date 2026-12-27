@@ -8,6 +8,10 @@ use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::{Arc, atomic::Ordering}
 pub(crate) struct Reader<'a>(&'a [u64]);
 
 impl Reader<'_> {
+    #[cfg(feature = "foundry")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub(crate) fn u64(&mut self) -> u64 {
         let (first, rest) = self.0.split_first().expect("short input");
         self.0 = rest;
