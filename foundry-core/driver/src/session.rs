@@ -220,11 +220,10 @@ fn after_wait(mut block: Block, call: &Call) -> Block {
     block
 }
 
-/// The wait of a call stays also when it reverted, what it did with `warp` and `roll` does not.
+/// The wait of a call and what it did with `warp` and `roll` stay also when it reverted:
+/// crates/evm/evm/src/executors/mod.rs:870-889. In hevm the latter goes with the call.
 fn block_after(mut block: Block, done: Option<&Done>) -> Block {
-    if let Some(done) = done
-        && done.stop.is_success()
-    {
+    if let Some(done) = done {
         (block.number, block.timestamp) = (done.number, done.timestamp);
     }
     block

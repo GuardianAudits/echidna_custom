@@ -240,6 +240,32 @@ fn a_late_time_is_reached_only_with_waits() {
     assert_eq!(latest(with_waits(), false), (time, block));
 }
 
+/// For an odd argument the contract calls `warp(1000000)` and reverts. Otherwise it writes the time
+/// into slot 0.
+#[test]
+fn the_time_that_a_reverted_call_set_stays_as_in_foundry() {
+    // PUSH1 4, CALLDATALOAD, PUSH1 1, AND, PUSH1 13, JUMPI, TIMESTAMP, PUSH0, SSTORE, STOP,
+    // JUMPDEST, the call of `warp`, PUSH0, PUSH0, REVERT
+    let warp = "63e5d6bf025f52620f42406020525f5f6024601c5f73\
+                7109709ecfa91a80626ff3989d68f67f5b1dd12d5af1";
+    let code = hex::decode(format!("600435600116600d57425f55005b{warp}5f5ffd")).unwrap();
+    let mut start = start(Settings { depth: 10, ..Settings::foundry(0, 1) }, 1);
+    start.state.accounts[0].code = code.into();
+    let mut session = session(start);
+    session.begin_run();
+    let (mut set, mut seen) = (false, 0);
+    while let Some(step) = session.step() {
+        if step.record.reverted {
+            set = true;
+            continue;
+        }
+        let clock = step.record.loaded.iter().find(|a| a.address == TARGET).unwrap();
+        assert_eq!(clock.slots[0].after == U256::from(1_000_000), set);
+        seen += usize::from(set);
+    }
+    assert!(seen > 0);
+}
+
 /// `argument + time == 0x5566778899aabbcc` is solved only if the runs that are not kept see the
 /// time of the call they belong to.
 #[test]
