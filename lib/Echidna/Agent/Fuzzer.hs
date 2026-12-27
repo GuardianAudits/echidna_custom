@@ -40,7 +40,7 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, callseqWithStateFlush, updateTests)
+import Echidna.Execution (replayCorpus, callseqDeciding, updateTests)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Shrink (shrinkTest)
@@ -49,6 +49,7 @@ import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
+import Echidna.Types.Cluster (SequenceOrigin(Generated))
 import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (coreOf)
@@ -202,8 +203,8 @@ fuzzerLoop callback vm testLimit bus = do
          callback >> pure TestLimitReached
 
   fuzz = asks (.cluster) >>= \case
-    Nothing -> void $ randseq vm.env.contracts >>= \txs -> callseqWithStateFlush callback vm txs False
-    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts)
+    Nothing -> void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm
+    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
 
   shrink = do
     wid <- gets (.workerId)
@@ -325,11 +326,11 @@ isAssertionLog event =
   "AssertFail" `T.isInfixOf` event || "Panic(AbiUInt 256 1)" `T.isInfixOf` event
 
 -- | Generate a new sequences of transactions, either using the corpus or with
--- randomly created transactions
+-- randomly created transactions. Each action gives one transaction, see 'callseqDeciding'.
 randseq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
   => Map (Expr 'EAddr) Contract
-  -> m [Tx]
+  -> m [m Tx]
 randseq deployedContracts = do
   -- 1. Check for prioritized sequences injected via tools
   prioritized <- gets (.prioritizedSequences)
@@ -343,8 +344,8 @@ randseq deployedContracts = do
              pure $ if useIt then Just seqPrototype else Nothing
 
   case mbSeq of
-    Just seqPrototype -> genPrioritizedSeq deployedContracts seqPrototype
-    Nothing -> genStandardSeq deployedContracts
+    Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
+    Nothing -> map pure <$> genStandardSeq deployedContracts
 
 -- | Generate a sequence of transactions based on a prioritized prototype
 genPrioritizedSeq

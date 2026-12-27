@@ -111,7 +111,18 @@ callseqFrom
   -> VM Concrete
   -> [Tx]
   -> m (VM Concrete, Bool)
-callseqFrom origin publishState vm txSeq = do
+callseqFrom origin publishState vm txSeq = callseqDeciding origin publishState vm (pure <$> txSeq)
+
+-- | 'callseqFrom' for calls that are chosen one by one: each action gives a
+-- call, right before that call runs.
+callseqDeciding
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => SequenceOrigin
+  -> m ()
+  -> VM Concrete
+  -> [m Tx]
+  -> m (VM Concrete, Bool)
+callseqDeciding origin publishState vm choices = do
   env <- ask
   -- First, we figure out whether we need to execute with or without coverage
   -- optimization and gas info, and pick our execution function appropriately
@@ -138,6 +149,8 @@ callseqFrom origin publishState vm txSeq = do
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
   foundRef <- liftIO $ newIORef (0 :: Int, [])
+  -- the calls so far, the last one first
+  ranRef <- liftIO $ newIORef []
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
   let
@@ -151,7 +164,8 @@ callseqFrom origin publishState vm txSeq = do
       let !before = if new && keepsStates then Just $! compactVM vmi else Nothing
       liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, before) : found else found)
       callLogs <- liftIO $ readIORef logsRef
-      forM_ env.breakCollector $ \collector -> collectBreak collector vm0 callLogs (take (ix + 1) txSeq) tx (snd r)
+      ran <- liftIO $ readIORef ranRef
+      forM_ env.breakCollector $ \collector -> collectBreak collector vm0 callLogs (reverse ran) tx (snd r)
       pure r
   -- With evm2, every so many sequences one is run in hevm as well, and some of
   -- the first worker's early ones, so that a wrong engine shows soon.
@@ -163,7 +177,9 @@ callseqFrom origin publishState vm txSeq = do
       early = workerId == 0 && nth `elem` [2, 10, 100]
   endsRef <- liftIO $ newIORef []
   let
-    run = maybe execFunc (const watched) env.breakCollector
+    run vmi tx = do
+      liftIO $ modifyIORef' ranRef (tx :)
+      maybe execFunc (const watched) env.breakCollector vmi tx
     -- keeps how each call ended, for the comparison
     kept vmi tx = do
       r <- run vmi tx
@@ -171,15 +187,16 @@ callseqFrom origin publishState vm txSeq = do
       pure r
   disputed <- liftIO $ newIORef mempty
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
-  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (if isJust checked then kept else run) txSeq
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (if isJust checked then kept else run) choices
+  let ran = fst <$> results
   disputes <- liftIO $ readIORef disputed
   forM_ env.evm2 $ \evm2 -> if
     | isJust checked -> do
         ends <- liftIO $ reverse <$> readIORef endsRef
-        checkInHevm evm2 vm0 txSeq $ Just $ Run ends Nothing
-    | not (null disputes) -> checkInHevm evm2 vm0 txSeq Nothing
+        checkInHevm evm2 vm0 ran $ Just $ Run ends Nothing
+    | not (null disputes) -> checkInHevm evm2 vm0 ran Nothing
     | otherwise -> pure ()
-  forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length txSeq)
+  forM_ env.breakCollector $ \collector -> liftIO $ atomically $ modifyTVar' collector.executed (+ length ran)
 
   -- Update sample stats for any tracked functions. Off the hot path when
   -- no functions are sampled (the common case).
@@ -208,7 +225,7 @@ callseqFrom origin publishState vm txSeq = do
     Nothing -> pure newCoverage
     Just cluster -> liftIO $ do
       (_, found) <- readIORef foundRef
-      finishSequence cluster origin [ (ix, before) | (ix, Just before) <- found ] (fst <$> results)
+      finishSequence cluster origin [ (ix, before) | (ix, Just before) <- found ] ran
   when intoCorpus $ do
     ncallseqs <- gets (.ncallseqs)
     -- Even if this takes a bit of time, this is okay as finding new coverage
@@ -224,12 +241,12 @@ callseqFrom origin publishState vm txSeq = do
                                 , numCodehashes
                                 , edges
                                 , corpusSize = newSize
-                                , transactions = fst <$> results
+                                , transactions = ran
                                 }
 
     -- Broadcast new coverage to other agents (e.g. Symbolic)
     workerId <- gets (.workerId)
-    liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points (fst <$> results) isReplaying)))
+    liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points ran isReplaying)))
 
   modify' $ \workerState ->
 
@@ -396,16 +413,17 @@ execTxOptCObserving observe vm tx = do
   pure (res, vm'')
 
 -- | Given an initial 'VM' state and a way to run transactions, evaluate a list
--- of transactions, constantly checking if we've solved any tests.
+-- of transactions, constantly checking if we've solved any tests. Each action
+-- of the list gives a transaction and is run right before that transaction.
 evalSeq
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -- ^ Publish the current worker state
   -> VM Concrete -- ^ Initial VM
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
-  -> [Tx]
+  -> [m Tx]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
 evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
-  go vm executedSoFar eventDiffs toExecute = do
+  go vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
     let lastCall = case executedSoFar of { tx : _ -> Just tx.call; [] -> Nothing }
@@ -413,9 +431,10 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
       if otherFunction lastCall test then pure Nothing else updateOpenTest vm0 vm (reverse executedSoFar) test
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
-    case toExecute of
+    case choices of
       [] -> pure ([], resetTxTransientState vm, eventDiffs)
-      (tx:remainingTxs) -> do
+      (choose : remainingChoices) -> do
+        tx <- choose
         (result, vm') <- execFunc vm tx
         env <- ask
         useful <- gets (isUseful . (.genDict))
@@ -429,7 +448,7 @@ evalSeq publishState vm0 execFunc = go vm0 [] Map.empty where
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
         -- the intermediate VMs are needed, they can be put next to the result
         -- of each transaction - `m ([(Tx, result, VM)])`
-        (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' remainingTxs
+        (remaining, vm'', eventDiffs'') <- go vm' (tx:executedSoFar) eventDiffs' remainingChoices
         pure ((tx, result) : remaining, vm'', eventDiffs'')
 
 -- | The test for the assertions of one function cannot fail after a call of a
