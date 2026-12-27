@@ -1,0 +1,6 @@
+testMode: optimization
+prefix: echidna_opt_
+engine: evm2
+seqLen: 10
+shrinkLimit: 1
+seed: 1

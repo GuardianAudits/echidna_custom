@@ -100,7 +100,8 @@ folder along with the corpus.
 - `unconfirmed/N.md`: which test or handler, what each engine says, the first
   call that ends differently and what differs there, the settings
 
-The same sequence with the same cause is one file; a sequence that fails two
+A test that fails in evm2 before any call has only the note: there is nothing to
+replay. The same sequence with the same cause is one file; a sequence that fails two
 tests is there twice. There is no limit: a handler that often fails in evm2 only
 can fill tens of megabytes in a minute.
 

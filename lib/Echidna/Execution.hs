@@ -470,7 +470,7 @@ updateOpenTest vm0 fastVm reproducer test = do
           IntValue _ -> True
           _ -> False
     case engine of
-      Just evm2 | found && not (null reproducer) && better value -> do
+      Just evm2 | found && better value -> do
         env <- ask
         let says v end = "value " <> show v <> ", " <> describeFailure (failedCall env.dapp end.logs end)
         liftIO $ askHevm env evm2 vm0 reproducer fastVm ("failure of " <> show test.testType) (says value vm') $ \vm -> do

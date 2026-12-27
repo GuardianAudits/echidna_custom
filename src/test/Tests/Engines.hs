@@ -38,6 +38,7 @@ import Echidna.Types.Coverage (CovEntry(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Test (EchidnaTest(..), TestValue(..), didFail, isOptimizationTest)
 import Echidna.Types.Tx (Tx, basicTx)
 import Echidna.Types.Worker (WorkerType(..))
 
@@ -117,6 +118,20 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           [(txs, note)] <- keptIn folder
           txs @?= [call "real" 6]
           has note ["failure of \"echidna_asks\"", "no call ends differently", "only the check of the test differs"]
+      , unconfirmedOn "FromStart" "property test before any call" "property" id [[call "real" 1], [call "real" 2]] $ \env folder -> do
+          -- it fails again after the calls, which are files of their own
+          notes <- notesWithoutCalls folder
+          length notes @?= 1
+          has (concat notes) ["failure of \"echidna_start\"", "0 calls", "evm2: value False", "hevm: value True", "There is no file with calls"]
+          tests <- mapM readIORef env.testRefs
+          [ (show t.testType, t.reproducer) | t <- tests, didFail t ] @?= [(show ("echidna_never" :: String), [])]
+      , unconfirmedOn "BestFromStart" "optimization test before any call" "optimization" id [[call "real" 1]] $ \env folder -> do
+          notes <- notesWithoutCalls folder
+          length notes @?= 1
+          has (concat notes) ["failure of \"echidna_opt_start\"", "0 calls", "evm2: value 9", "hevm: value 5"]
+          best <- mapM readIORef env.testRefs
+          Map.fromList [ (show t.testType, t.value) | t <- best, isOptimizationTest t ]
+            @?= Map.fromList [(show ("echidna_opt_start" :: String), IntValue 5), (show ("echidna_opt_same" :: String), IntValue 7)]
       , unconfirmed "check of whole sequences" "assertion" (\c -> c { engineCheck = 1 }) [[call "real" 1, call0 "hevmOnly", call "real" 2], [call "real" 1]] $ \_ folder -> do
           [(txs, note)] <- keptIn folder
           txs @?= [call "real" 1, call0 "hevmOnly", call "real" 2]
@@ -138,8 +153,10 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
           has note ["hevm: stopped: ", "differently: call 1, keep"]
       , testCase "without a corpus folder it is printed" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
           conf <- failuresConf "assertion"
-          result <- replay conf [[call "real" 1, call0 "evm2Only"]]
-          assertBool "not printed" =<< noted "printed above" result
+          (env, _) <- replay conf [[call "real" 1, call0 "evm2Only"], [call "real" 1, call0 "evm2Only"]]
+          -- once for each of the two tests, although the sequence came twice
+          times <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+          Map.elems (Map.filterWithKey (\what _ -> "printed above" `isInfixOf` what) times) @?= [2]
       ]
   , sameInBoth "hit counts, hevm and evm2 the same" "basic/engines-counts.sol" "Counts" $ \_ counts ->
       assertBool "nothing was in a failed call" $ any (VU.any (> 0) . snd) counts
@@ -180,10 +197,13 @@ replayOn contract conf txs = runContractOn (map ("",) txs) "basic/engines-failur
 
 -- | Run these sequences with an empty corpus folder, and look at the folder unconfirmed.
 unconfirmed :: String -> String -> (CampaignConf -> CampaignConf) -> [[Tx]] -> (Env -> FilePath -> IO ()) -> TestTree
-unconfirmed name mode change txs check = testCase name $ withSolcVersion (Just (>= solcV (0,8,25))) $
+unconfirmed = unconfirmedOn "Failures"
+
+unconfirmedOn :: Text -> String -> String -> (CampaignConf -> CampaignConf) -> [[Tx]] -> (Env -> FilePath -> IO ()) -> TestTree
+unconfirmedOn contract name mode change txs check = testCase name $ withSolcVersion (Just (>= solcV (0,8,25))) $
   withSystemTempDirectory "unconfirmed" $ \dir -> do
     conf <- failuresConf mode
-    (env, _) <- replay (conf { campaignConf = (change conf.campaignConf) { corpusDir = Just dir } } :: EConfig) txs
+    (env, _) <- replayOn contract (conf { campaignConf = (change conf.campaignConf) { corpusDir = Just dir } } :: EConfig) txs
     check env (dir </> "unconfirmed")
 
 -- | Each sequence in the folder, with its note.
@@ -195,6 +215,12 @@ keptIn folder = do
   forM names $ \name -> do
     txs <- either assertFailure pure =<< eitherDecodeFileStrict (folder </> name <.> "txt")
     (txs,) <$> readFile (folder </> name <.> "md")
+
+-- | The notes that have no sequence beside them.
+notesWithoutCalls :: FilePath -> IO [String]
+notesWithoutCalls folder = do
+  files <- listDirectory folder
+  mapM (readFile . (folder </>)) [ f | f <- files, takeExtension f == ".md", (dropExtension f <.> "txt") `notElem` files ]
 
 has :: String -> [String] -> IO ()
 has note = mapM_ $ \text -> assertBool (show text <> " is not in the note:\n" <> note) $ text `isInfixOf` note

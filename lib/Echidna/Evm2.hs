@@ -168,7 +168,7 @@ times one = int >>= (`replicateM` one)
 -- | A machine for each fuzz worker and one for replays; deployment stays in hevm.
 newEvm2 :: Int -> IO Evm2
 newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing)
-  <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty
+  <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty <*> newIORef mempty
 
 -- | The machine of the fuzz worker with this coverage slot, if it has one.
 workerOf :: Evm2 -> Int -> Maybe (IORef (Maybe Worker))

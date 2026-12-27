@@ -5,6 +5,7 @@ import Control.Concurrent.MVar (MVar)
 import Data.IntMap.Strict (IntMap)
 import Data.IORef (IORef)
 import Data.Map.Strict (Map)
+import Data.Set (Set)
 import Data.Vector (Vector)
 import Foreign (Ptr)
 
@@ -23,6 +24,8 @@ data Evm2 = Evm2
   , reports :: Reports
   , notes   :: IORef (Map String Int)
     -- ^ What was worth a line on stderr, and how often
+  , printed :: IORef (Set Int)
+    -- ^ Without a corpus folder: the sequences that the log has, by their hash
   }
 
 -- | What a call says about its coverage

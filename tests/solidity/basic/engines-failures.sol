@@ -33,3 +33,15 @@ contract Stops is Failures {
         emit AssertionFailed("only evm2 gets here");
     }
 }
+
+// Before any call: evm2 has another answer than hevm to the first one, both have the same to the second.
+contract FromStart is Failures {
+    function echidna_start() external view returns (bool) { return stale() != 0; }
+    function echidna_never() external pure returns (bool) { return false; }
+}
+
+// Before any call: 9 in evm2 and 5 in hevm, and 7 in both.
+contract BestFromStart is Failures {
+    function echidna_opt_start() external view returns (int256) { return stale() == 0 ? int256(9) : int256(5); }
+    function echidna_opt_same() external pure returns (int256) { return 7; }
+}

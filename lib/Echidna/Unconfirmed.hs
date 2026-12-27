@@ -7,7 +7,7 @@ module Echidna.Unconfirmed (askHevm, checkInHevm) where
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, evaluate, handle, throwIO, try)
 import Control.DeepSeq (force)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Control.Monad.Reader (ReaderT, runReaderT)
 import Data.Aeson (encode, encodeFile)
 import Data.Bifunctor (first)
@@ -15,12 +15,14 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
 import Data.Functor ((<&>))
 import Data.Hashable (hash)
+import Data.IORef (atomicModifyIORef')
 import Data.Maybe (fromMaybe, maybeToList)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Version (showVersion)
 import Paths_echidna (version)
-import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>), (<.>))
 import System.IO (hPutStrLn, stderr)
 import UnliftIO.Exception (SomeException, tryAny)
@@ -34,7 +36,7 @@ import Echidna.Onchain (redactRpcPaths)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Engine (engineName)
-import Echidna.Types.Evm2 (Evm2)
+import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx)
 
@@ -61,7 +63,7 @@ askHevm env evm2 vm0 txs evm2End what evm2Says question = do
   let unconfirmed hevmSays = do
         noteUnconfirmed evm2 what
         keep env evm2 txs ("hevm does not confirm the " <> what) $ do
-          firstCall <- maybe ["no call ends differently when evm2 runs the sequence once more"] describe . (<|> whereItStopped) <$> firstDifference ends
+          firstCall <- maybe ["no call ends differently when evm2 runs the sequence once more" | not (null txs)] describe . (<|> whereItStopped) <$> firstDifference ends
           -- the first difference is not always the one that made the test fail
           let lastCall = case (answer, sameOutcome (asEnd evm2End) (asEnd hevmEnd)) of
                 (Left _, _) -> []
@@ -130,29 +132,36 @@ stoppedBy env e
   host = T.takeWhile (/= ':') . T.takeWhileEnd (/= '@') . T.takeWhile (/= '/') . T.drop 3 . snd . T.breakOn "://"
 
 -- | Write a sequence in the corpus format, and a note with the same name. The
--- same sequence with the same cause is written once. If there is no corpus
--- folder, or it cannot be written, both go to the log.
+-- same sequence with the same cause is written once. A test that fails before
+-- any call has only the note. If there is no corpus folder, or it cannot be
+-- written, both go to the log.
 keep :: Env -> Evm2 -> [Tx] -> String -> IO [String] -> IO ()
 keep env evm2 txs cause details = case env.cfg.campaignConf.corpusDir of
-  Nothing -> printed "no corpusDir"
+  Nothing -> do
+    new <- atomicModifyIORef' evm2.printed $ \seen -> (Set.insert ident seen, ident `Set.notMember` seen)
+    when new $ printed "no corpusDir"
   Just dir -> do
     let folder = dir </> "unconfirmed"
-        name = show . abs $ hash (cause, txs)
+        name = show (abs ident)
         file = folder </> name <.> "txt"
-    known <- doesFileExist file
+        noteFile = folder </> name <.> "md"
+    known <- doesFileExist noteFile
     unless known $ do
-      text <- note $ "To see it again: copy " <> name <> ".txt to the folder coverage of an empty corpus folder, and run with that and engine: compare"
+      text <- note $ if null txs
+        then "There is no file with calls: the test fails in the state after the deployment. To see it again, run with engine: compare"
+        else "To see it again: copy " <> name <> ".txt to the folder coverage of an empty corpus folder, and run with that and engine: compare"
       written <- try $ do
         createDirectoryIfMissing True folder
-        BS8.writeFile (folder </> name <.> "md") text
-        encodeFile (file <.> "tmp") txs
-        renameFile (file <.> "tmp") file
+        unless (null txs) $ encodeFile file txs
+        -- last, because it says that the sequence is there
+        BS8.writeFile noteFile text
       case written of
         Left (e :: IOException) -> printed (show e)
         Right () -> do
           _ <- countNote evm2 $ "evm2: sequences on which the engines differ, kept in " <> folder
-          hPutStrLn stderr $ "evm2: " <> cause <> ", kept: " <> file
+          hPutStrLn stderr $ "evm2: " <> cause <> ", kept: " <> (if null txs then noteFile else file)
   where
+  ident = hash (cause, txs)
   note end = do
     lines' <- details
     let conf = env.cfg.campaignConf
