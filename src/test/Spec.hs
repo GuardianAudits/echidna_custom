@@ -8,6 +8,7 @@ import Tests.Cluster (clusterTests)
 import Tests.Compile (compilationTests)
 import Tests.Config (configTests)
 import Tests.Cores (coreTests)
+import Tests.Literals (literalTests)
 import Tests.Coverage (coverageTests)
 import Tests.Dictionary (dictionaryTests)
 import Tests.Encoding (encodingJSONTests)
@@ -41,6 +42,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , integrationTests
            , valuesTests
            , coreTests
+           , literalTests
            , coverageTests
            , logicalCoverageTests
            , sourceMappingTests
