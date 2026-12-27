@@ -287,3 +287,25 @@ fn a_kept_call_has_the_amount_that_was_paid() {
         }
     }
 }
+
+/// A file of a hundred calls takes some hundred kilobytes, most of it for what the calls compared.
+#[test]
+fn an_entry_is_in_memory_once_for_all_workers() {
+    let core = |worker| Core::new(start(Settings::foundry(worker, 3), 5)).unwrap();
+    let mut cores = [core(0), core(1), core(2)];
+    let file = calls(&mut core(0), 3, |_| nothing_happened());
+    let compared = |call: &Call| {
+        let op1 = U256::from_be_slice(&call.calldata[4..36]);
+        let one = Compared { op1, op2: op1 + U256::ONE, pc: 1, address: TARGET, opcode: 0x14 };
+        CallRecord { compared: vec![one], ..nothing_happened() }
+    };
+    for call in &file {
+        cores[1].replay_call(call, &compared(call), &mut NoRerun);
+    }
+    let found = cores[1].end_replay(&file);
+    assert!(found.hints.iter().any(|hints| !hints.operands.is_empty()));
+    assert!(cores.iter_mut().all(|core| core.add(&found, Some(0))));
+    assert_eq!(std::sync::Arc::strong_count(&found.calls), 4);
+    assert_eq!(std::sync::Arc::strong_count(&found.hints), 2, "only the first worker uses them");
+    assert_eq!(found.calls(), file);
+}

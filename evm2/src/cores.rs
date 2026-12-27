@@ -548,8 +548,8 @@ impl Working {
     }
 
     fn begin(&mut self) -> RunStart {
-        if self.mail.file().is_some() {
-            self.core.end_replay();
+        if let Some(file) = self.mail.file() {
+            self.core.end_replay(file);
             self.mail.file_was_not_finished();
         }
         let after_replay = self.replayed > 0;
@@ -568,8 +568,9 @@ impl Working {
         } else if !after_replay && let Some(found) = self.mail.receive() {
             // This worker has to see what the calls compare. It replays at most every second run, so
             // that it has time for calls of its own.
-            self.replayed = found.calls.len();
-            self.core.import(found.calls.clone());
+            let calls = found.calls();
+            self.replayed = calls.len();
+            self.core.import(calls);
         }
         self.core.begin_run()
     }
@@ -662,9 +663,10 @@ impl Working {
         if completed && self.handed.is_some() {
             return Err("a run ended before it was told what its last call did".into());
         }
-        if self.mail.file().is_some() {
+        if let Some(file) = self.mail.file() {
             self.handed = None;
-            let found = self.core.end_replay();
+            // A run may end before its file does, when a test failed. The file is kept whole.
+            let found = self.core.end_replay(file);
             if completed {
                 self.mail.file_is_done(found);
             } else {
@@ -679,13 +681,13 @@ impl Working {
         }
         (self.handed, self.left) = (None, self.depth);
         let kept = self.core.end_run(completed);
-        let edges = self.core.new_edges();
-        let count = kept.len();
         // What a replay found, the others know already.
-        if self.found && let Some(calls) = kept.into_iter().next() {
-            self.mail.send(Found { calls, edges, ..Default::default() });
+        if let Some(find) = self.core.last_find()
+            && self.found
+        {
+            self.mail.send(find);
         }
-        Ok(count)
+        Ok(kept.len())
     }
 }
 

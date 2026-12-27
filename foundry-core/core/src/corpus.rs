@@ -18,10 +18,18 @@ use foundry_shim::{
     edgecov::CmpOperands,
 };
 use proptest::test_runner::TestRunner;
+use std::sync::Arc;
 
 /// An entry is favored when more than this share of the runs made from it found something new.
 /// Line 96.
 const FAVORABILITY_THRESHOLD: f64 = 0.3;
+
+/// Nothing changes the calls of an entry, so all workers that have it hold the same ones.
+pub type Calls = Arc<[BasicTxDetails]>;
+
+/// What the calls of an entry compared, one set for each call, or nothing at all. This is most of
+/// what an entry needs: some kilobytes for each call.
+pub type Hints = Arc<[CmpHints]>;
 
 /// Lines 109-133.
 struct Entry {
@@ -29,16 +37,15 @@ struct Entry {
     total_mutations: usize,
     /// How many of them found something new.
     new_finds_produced: usize,
-    calls: Vec<BasicTxDetails>,
-    /// What the calls compared, one set for each call.
-    hints: Vec<CmpHints>,
+    calls: Calls,
+    hints: Hints,
     is_favored: bool,
     /// The number of the file of the start corpus that it comes from.
     file: Option<usize>,
 }
 
 impl Entry {
-    fn new(calls: Vec<BasicTxDetails>, hints: Vec<CmpHints>, file: Option<usize>) -> Self {
+    fn new(calls: Calls, hints: Hints, file: Option<usize>) -> Self {
         Self { total_mutations: 0, new_finds_produced: 0, calls, hints, is_favored: false, file }
     }
 }
@@ -68,6 +75,8 @@ pub struct Corpus {
     entries: Vec<Entry>,
     /// The entry that the current run was made from.
     source: Option<usize>,
+    /// Foundry's numbers for the edges, in the order in which they were first seen.
+    numbers: EdgeIndexMap,
     history: History,
     /// What the sequences given to be replayed reached, without the runs of this worker.
     replayed: History,
@@ -76,7 +85,7 @@ pub struct Corpus {
 
 impl Corpus {
     pub fn new(config: FuzzCorpusConfig) -> Self {
-        Self { config, entries: Vec::new(), source: None, history: History::default(), replayed: History::default(), best: None }
+        Self { config, entries: Vec::new(), source: None, numbers: EdgeIndexMap::default(), history: History::default(), replayed: History::default(), best: None }
     }
 
     pub fn len(&self) -> usize {
@@ -88,7 +97,7 @@ impl Corpus {
     }
 
     pub fn edges(&self) -> usize {
-        self.history.numbers.edge_count()
+        self.history.reached
     }
 
     /// Plans a run from the state after setUp: a changed entry, or fresh calls. Lines 1134-1153.
@@ -136,18 +145,18 @@ impl Corpus {
 
     /// The edges where no call went before, or not as often. Lines 1416-1438.
     pub fn merge_coverage(&mut self, edges: &[Edge]) -> Vec<Edge> {
-        if self.config.is_coverage_guided() { self.history.merge(edges) } else { Vec::new() }
+        if self.config.is_coverage_guided() { self.history.merge(&mut self.numbers, edges) } else { Vec::new() }
     }
 
     /// The edges that no sequence reached that was replayed before, whether or not a run of this worker
     /// did: these runs are not known to the workers that will be told of the edges.
     pub fn new_in_replay(&mut self, edges: &[Edge]) -> Vec<Edge> {
-        self.replayed.merge(edges)
+        self.replayed.merge(&mut self.numbers, edges)
     }
 
     /// Keeps a sequence that ran elsewhere. Those of the start corpus come first, by their numbers,
     /// as in lines 588-596.
-    pub fn add(&mut self, calls: Vec<BasicTxDetails>, hints: Vec<CmpHints>, file: Option<usize>) {
+    pub fn add(&mut self, calls: Calls, hints: Hints, file: Option<usize>) {
         let comes_later = |entry: &Entry| match (file, entry.file) {
             (Some(file), Some(other)) => file < other,
             (file, _) => file.is_some(),
@@ -163,7 +172,7 @@ impl Corpus {
         run: &Recorded,
         new_coverage: bool,
         optimization: Option<Best>,
-    ) -> Option<Vec<BasicTxDetails>> {
+    ) -> Option<Calls> {
         let improved = optimization.filter(|new| {
             self.best.as_ref().is_none_or(|best| new.value > best.value)
         });
@@ -190,8 +199,8 @@ impl Corpus {
         // empty although it found coverage, when its calls were all rejected or reverted.
         let stores_best = improved_optimization && (!new_coverage || run.inputs.is_empty());
         let calls = match &self.best {
-            Some(best) if stores_best => best.calls.clone(),
-            _ => run.inputs.clone(),
+            Some(best) if stores_best => Calls::from(&best.calls[..]),
+            _ => Calls::from(&run.inputs[..]),
         };
         if calls.is_empty() {
             return None;
@@ -199,7 +208,7 @@ impl Corpus {
         let hints = run
             .compared
             .iter()
-            .zip(&calls)
+            .zip(calls.iter())
             .enumerate()
             .map(|(index, (compared, call))| {
                 // Patches are places in the calldata of the run, so they do not fit the best calls.
@@ -232,18 +241,18 @@ impl Corpus {
 /// crates/evm/evm/src/executors/mod.rs:1645-1746, the case `CollisionFree`.
 #[derive(Default)]
 struct History {
-    /// Foundry's numbers for the edges, in the order in which they were first seen.
-    numbers: EdgeIndexMap,
     /// The class of each edge by its number.
     classes: Vec<u8>,
+    /// How many edges have one.
+    reached: usize,
 }
 
 impl History {
-    fn merge(&mut self, edges: &[Edge]) -> Vec<Edge> {
+    fn merge(&mut self, numbers: &mut EdgeIndexMap, edges: &[Edge]) -> Vec<Edge> {
         let mut new = Vec::new();
         for edge in edges {
             let Some(class) = count_class(edge.count) else { continue };
-            let number = self.numbers.edge_index(EdgeKey {
+            let number = numbers.edge_index(EdgeKey {
                 code_hash: edge.code_hash,
                 depth: edge.depth,
                 pc: edge.pc,
@@ -253,6 +262,7 @@ impl History {
                 self.classes.resize(number + 1, 0);
             }
             if self.classes[number] < class {
+                self.reached += (self.classes[number] == 0) as usize;
                 self.classes[number] = class;
                 new.push(edge.clone());
             }

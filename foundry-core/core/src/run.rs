@@ -9,7 +9,7 @@
 use crate::{
     api::{Call, CallRecord, Edge, Found, Rerun, RunStart, Settings, Start, Stats, Told, Wants},
     call,
-    corpus::{self, Best, Corpus, Recorded},
+    corpus::{self, Best, Corpus, Hints, Recorded},
     learn,
     setup::{self, Setup},
     snapshot::StateSnapshots,
@@ -17,7 +17,10 @@ use crate::{
     state::SavedState,
 };
 use alloy_primitives::I256;
-use foundry_evm_fuzz::{BasicTxDetails, sequence::SequencePlan};
+use foundry_evm_fuzz::{
+    BasicTxDetails,
+    sequence::{CmpHints, SequencePlan},
+};
 use proptest::prelude::Rng;
 use std::{collections::VecDeque, mem::take};
 
@@ -33,10 +36,12 @@ pub struct Worker {
     /// Sequences of other workers that wait for their run.
     imports: VecDeque<Vec<BasicTxDetails>>,
     run: Option<Run>,
-    /// The file of the start corpus that is replayed now, as far as it ran.
-    replay: Found,
-    /// The edges that were new in the last run.
+    /// The file of the start corpus that is replayed now, as far as it ran: the edges that were new,
+    /// and what each call compared.
+    replay: (Vec<Edge>, Vec<CmpHints>),
+    /// The edges that were new in this run, and what the last one left in the corpus.
     new_edges: Vec<Edge>,
+    last_find: Option<Found>,
     runs: u64,
     calls: u64,
 }
@@ -97,8 +102,9 @@ impl Worker {
             setup,
             imports: VecDeque::new(),
             run: None,
-            replay: Found::default(),
+            replay: Default::default(),
             new_edges: Vec::new(),
+            last_find: None,
             runs: 0,
             calls: 0,
         })
@@ -130,6 +136,7 @@ impl Worker {
             self.end_run(false);
         }
         self.new_edges.clear();
+        self.last_find = None;
         let mut depth = self.run_depth();
         let import = self.imports.pop_front();
         if let Some(import) = &import {
@@ -344,8 +351,13 @@ impl Worker {
             kept.compared.truncate(run.coverage_prefix_len);
             kept.patches.truncate(run.coverage_prefix_len);
         }
-        let entry = self.corpus.process_inputs(&kept, run.new_coverage, best);
-        entry.iter().map(|calls| calls.iter().map(call::from_foundry).collect()).collect()
+        let Some(calls) = self.corpus.process_inputs(&kept, run.new_coverage, best) else {
+            return Vec::new();
+        };
+        let find = Found { calls, hints: Hints::default(), edges: take(&mut self.new_edges) };
+        let calls = find.calls();
+        self.last_find = Some(find);
+        vec![calls]
     }
 
     /// Foundry replays a sequence of a corpus folder only when each of its calls could come from
@@ -382,14 +394,14 @@ impl Worker {
         {
             patches = solve::input_to_state_patches(again, &tx, function, &compared);
         }
-        self.replay.calls.push(call.clone());
-        self.replay.edges.extend(new_edges);
-        self.replay.hints.0.push(corpus::hints(&tx, &compared, patches));
+        self.replay.0.extend(new_edges);
+        self.replay.1.push(corpus::hints(&tx, &compared, patches));
         new_coverage
     }
 
-    pub fn end_replay(&mut self) -> Found {
-        take(&mut self.replay)
+    pub fn end_replay(&mut self, file: &[Call]) -> Found {
+        let (edges, hints) = take(&mut self.replay);
+        Found { hints: hints.into(), ..Found::new(file, edges) }
     }
 
     /// corpus.rs:565-596. There the entries are dealt out (409-432); here every worker has them all.
@@ -399,13 +411,13 @@ impl Worker {
         if found.calls.is_empty() || (file.is_none() && !new_coverage) {
             return false;
         }
-        let hints = if self.uses_compared_values() { found.hints.0.clone() } else { Vec::new() };
-        self.corpus.add(found.calls.iter().map(call::to_foundry).collect(), hints, file);
+        let hints = if self.uses_compared_values() { found.hints.clone() } else { Hints::default() };
+        self.corpus.add(found.calls.clone(), hints, file);
         true
     }
 
-    pub fn new_edges(&mut self) -> Vec<Edge> {
-        take(&mut self.new_edges)
+    pub fn last_find(&mut self) -> Option<Found> {
+        self.last_find.take()
     }
 
     pub fn stats(&self) -> Stats {

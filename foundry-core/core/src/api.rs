@@ -100,16 +100,21 @@ pub trait Rerun { fn run_not_kept(&mut self, call: &Call) -> Option<Vec<Compared
 pub struct Wants { pub edges: bool, pub compared: bool, pub loaded: bool, pub inner_calls: bool }
 #[derive(Clone, Debug)]
 pub struct Told { pub new_coverage: bool, pub save_state: Option<u32>, pub drop_states: Vec<u32> }
-/// A sequence that a worker ran, in the form in which another one takes it without running it.
+/// A sequence that a worker ran, in the form in which another one takes it without running it. A clone
+/// and the corpus entries made from it all hold the same calls: they are there once in the process.
 #[derive(Clone, Debug, Default)]
 pub struct Found {
-    pub calls: Vec<Call>,                  // from the state after setUp
+    pub(crate) calls: crate::corpus::Calls, // from the state after setUp
+    pub(crate) hints: crate::corpus::Hints, // what each call compared; of a run none, the first worker replays it
     pub edges: Vec<Edge>,                  // those that were new: of a run to the worker, of a file among the files
-    pub hints: Hints,                      // empty for a run; the first worker replays it if it wants them
 }
-/// What each call compared, for the worker that changes calls with it.
-#[derive(Clone, Debug, Default)]
-pub struct Hints(pub(crate) Vec<foundry_evm_fuzz::sequence::CmpHints>);
+impl Found {
+    /// A sequence of which nobody knows what its calls compared.
+    pub fn new(calls: &[Call], edges: Vec<Edge>) -> Self {
+        Self { calls: calls.iter().map(crate::call::to_foundry).collect(), hints: Default::default(), edges }
+    }
+    pub fn calls(&self) -> Vec<Call> { self.calls.iter().map(crate::call::from_foundry).collect() }
+}
 #[derive(Clone, Debug)]
 pub struct Stats { pub runs: u64, pub calls: u64, pub corpus: usize, pub favored: usize, pub edges: usize,
                    pub values: usize, pub addresses: usize, pub saved_states: usize }
@@ -127,8 +132,8 @@ impl Core {
     pub fn end_run(&mut self, completed: bool) -> Vec<Vec<Call>> { self.worker.end_run(completed) }
     /// The sequence is replayed as one of the next runs and kept only if it brings new coverage.
     pub fn import(&mut self, sequence: Vec<Call>) { self.worker.import(sequence) }
-    /// The edges that were new in the last run, once. They belong to the sequence that `end_run` gave.
-    pub fn new_edges(&mut self) -> Vec<Edge> { self.worker.new_edges() }
+    /// What the last run left in the corpus, once: the sequence that `end_run` gave, for other workers.
+    pub fn last_find(&mut self) -> Option<Found> { self.worker.last_find() }
 
     // Foundry reads its corpus folder before the first run: each file is replayed once, for all workers.
     // Between two runs: `replay_call` for each call of a file, `end_replay`, then `add` in every worker.
@@ -138,7 +143,8 @@ impl Core {
     /// Tells what a call of a file did. Gives back whether no file before reached that. The worker itself
     /// learns it with `add`.
     pub fn replay_call(&mut self, call: &Call, record: &CallRecord, again: &mut dyn Rerun) -> bool { self.worker.replay_call(call, record, again) }
-    pub fn end_replay(&mut self) -> Found { self.worker.end_replay() }
+    /// `file` is all of it, also if not all of its calls ran.
+    pub fn end_replay(&mut self, file: &[Call]) -> Found { self.worker.end_replay(file) }
     /// Takes a sequence that this or another worker ran. A file of the corpus folder has its number and is
     /// always kept, in the order of the numbers; the run of another worker only if it brings new coverage.
     pub fn add(&mut self, found: &Found, file: Option<usize>) -> bool { self.worker.add(found, file) }

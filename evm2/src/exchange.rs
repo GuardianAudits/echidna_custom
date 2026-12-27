@@ -77,21 +77,20 @@ impl Exchange {
 
     #[cfg(test)]
     pub fn files_done(&self) -> Vec<Vec<Call>> {
-        self.shared().done.iter().map(|file| file.found.calls.clone()).collect()
+        self.shared().done.iter().map(|file| file.found.calls()).collect()
     }
 }
 
 impl Shared {
     fn done(&mut self, file: File, found: Found) {
-        // A run may end before its file does, when a test failed. The file is kept whole.
-        let found = Arc::new(Found { calls: file.calls, ..found });
-        self.done.push(Replayed { number: file.number, found });
+        self.done.push(Replayed { number: file.number, found: Arc::new(found) });
     }
 
     fn give_back(&mut self, mut file: File) {
         file.tries += 1;
         if file.tries == TRIES {
-            self.done(file, Found::default());
+            let found = Found::new(&file.calls, Vec::new());
+            self.done(file, found);
         } else {
             self.waiting.push_front(file);
         }

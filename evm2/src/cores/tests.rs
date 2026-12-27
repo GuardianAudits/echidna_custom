@@ -567,7 +567,7 @@ fn a_worker_finds_what_lies_behind_a_find_of_another_one() {
 /// A find that reaches a place which nothing else in these tests does.
 fn find(place: usize) -> Found {
     let edge = foundry_core::Edge { code_hash: B256::ZERO, depth: None, pc: place, jump_dest: U256::ONE, count: 1 };
-    Found { calls: vec![solution()], edges: vec![edge], ..Default::default() }
+    Found::new(&[solution()], vec![edge])
 }
 
 fn campaign<const N: usize>(base: &Arc<Base>, given: Given) -> [Worker; N] {
@@ -723,7 +723,7 @@ fn the_first_worker_uses_what_a_file_compared_in_another_one() {
         second.whole_run();
         let mut found = Found::clone(&first.working().mail.new_files()[0].found);
         if !with_hints {
-            found.hints = Default::default();
+            found = Found::new(&found.calls(), found.edges);
         }
         first.working().core.add(&found, Some(0));
         (0..100).map(|_| first.whole_run()).collect::<Vec<_>>()
