@@ -38,6 +38,7 @@ module Echidna.Foundry
 
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (bracket, throwIO)
+import UnliftIO.Exception (catchAny)
 import Control.Monad (foldM, forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (evalStateT)
@@ -76,7 +77,7 @@ import Echidna.ABI qualified as Echidna (abiCalldata)
 import Echidna.Evm2 (startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
-import Echidna.Exec (execTxOrThrow)
+import Echidna.Exec (asReverted, execTxOrThrow)
 import Echidna.Minimize.Replay (compactVM, execFast, newQueriesWithFFI, privateEnv)
 import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), describeCode)
 import Echidna.Solidity (isFoundryTest)
@@ -223,7 +224,10 @@ newCore env number vm seed = do
   let playAhead txs = do
         private <- privateEnv env
         queries <- newQueriesWithFFI
-        let play (state, led) tx = (\(result, after) -> (after, withCall tx result led)) <$> execFast ((\evm2 -> (evm2 :: Evm2) { replayer = machine }) <$> env.evm2) private queries state tx
+        let play (state, led) tx = (\(result, after) -> (after, withCall tx result led)) <$> make state tx
+            -- one of these calls can be one that hevm cannot run. It reverted when it was made
+            make state tx = execFast ((\evm2 -> (evm2 :: Evm2) { replayer = machine }) <$> env.evm2) private queries state tx
+              `catchAny` \_ -> asReverted state tx
         (end, (calls, _)) <- foldM play (vm, ([], (0, 0))) txs
         let !state = compactVM end
         pure SavedState { state, calls }

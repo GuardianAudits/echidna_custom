@@ -5,6 +5,7 @@
 module Echidna.Exec
   ( execTx
   , execTxOrThrow
+  , asReverted
   , execTxWithCov
   , execQuestion
   , execQuestions
@@ -404,14 +405,20 @@ unlessHevmStops nothing tx act = do
   liftIO (tryAny $ runReaderT (runStateT act vm) env) >>= \case
     Right (r, vm') -> r <$ put vm'
     Left e -> do
-      ready <- execStateT (setupTx tx) vm
-      let result = VMFailure (Revert (ConcreteBuf ""))
-      put $ revertedTo vm ready result
+      (result, after) <- asReverted vm tx
+      put after
       liftIO $ do
         n <- atomicModifyIORef' env.hevmStopped $ \n -> (n + 1, n + 1)
         when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ hPutStrLn stderr $
           "hevm cannot run a call, it counts as reverted (" <> show n <> "): " <> callName tx <> ", " <> firstLine (showError env e)
       pure (result, nothing)
+
+-- | A call that hevm cannot run, as if it had reverted.
+asReverted :: MonadIO m => VM Concrete -> Tx -> m (VMResult Concrete, VM Concrete)
+asReverted vm tx = do
+  ready <- liftIO $ execStateT (setupTx tx) vm
+  let result = VMFailure (Revert (ConcreteBuf ""))
+  pure (result, revertedTo vm ready result)
 
 -- | Run a call in evm2, or else like this in hevm.
 execTxUsing

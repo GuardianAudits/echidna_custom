@@ -326,7 +326,7 @@ foundryWorkerTests = testGroup "Foundry workers"
       ((_, fewerAddresses), _) <- campaign "Addresses" forge { addresses = Just 1 }
       assertBool ("addresses: " <> show (fewerAddresses, addresses)) $ fewerAddresses < addresses
   , withCores "whole runs in Rust do the same as single steps, and count the same" $
-      forM_ (((, id) <$> ["Planted", "ForHevm", "Deep", "Selfdestructs", "Declared", "Reserved", "Divides", "Failures", "Tickets"])
+      forM_ (((, id) <$> ["Planted", "ForHevm", "Deep", "Selfdestructs", "Declared", "Reserved", "Divides", "Failures", "Tickets", "Impossible"])
         <> [("Reserved", \conf -> conf { foundryCheckInterval = n }) | n <- [0, 7]]
         -- a test that has failed must not keep the others from it
         <> [(contract, \conf -> conf { foundryInvariantReverts = True }) | contract <- ["Reserved", "Divides"]]) $ \(contract, change) -> do
@@ -343,7 +343,7 @@ foundryWorkerTests = testGroup "Foundry workers"
                    , numberOf )
             stayed = "evm2: runs of foundry workers that stayed in Rust"
             -- evm2 refuses a call in nearly every run of these
-            refusing = contract `elem` ["ForHevm", "Selfdestructs"]
+            refusing = contract `elem` ["ForHevm", "Selfdestructs", "Impossible"]
         ((calls, numbers, logic, corpus, points, failed, hits), _) <- campaign StepByStep Nothing
         -- With no time for a batch every run is still open when one ends, and may come
         -- back in a later one. With both ways also those with a refused call begin in Rust.
