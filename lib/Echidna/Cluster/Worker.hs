@@ -9,11 +9,11 @@ module Echidna.Cluster.Worker
   ) where
 
 import Control.Concurrent.STM
-import Control.Monad (replicateM, void)
+import Control.Monad (replicateM, void, when)
 import Control.Monad.Catch (MonadThrow)
 import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR)
 import Control.Monad.Reader (MonadIO, MonadReader, ask, asks, liftIO)
-import Control.Monad.State.Strict (MonadState)
+import Control.Monad.State.Strict (MonadState, gets)
 import Data.IORef (newIORef, readIORef)
 import Data.Map.Strict qualified as Map
 import Data.Sequence (Seq(..), (|>))
@@ -28,12 +28,13 @@ import Echidna.Cluster.Breaks (handlerOf)
 import Echidna.Cluster.Hooks (queueFinding)
 import Echidna.Cluster.Points (callCoverage, markKnown)
 import Echidna.Cluster.Pool (PoolEntry(..), admit, draw, insertInto, mixInto, poolCount)
-import Echidna.Execution (callseqFrom)
+import Echidna.Execution (callseqFrom, leaveStart)
 import Echidna.Mutator.Corpus (selectFromCorpus)
 import Echidna.Transaction (genTx)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..))
 import Echidna.Types.Cluster
 import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Core (isDeep)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Worker (pushCampaignEvent)
@@ -65,11 +66,13 @@ clusterStep cluster publishState vm ownSequence =
   -- What to mix an import into: nothing, so that the sequence starts with the
   -- import, or the first calls of a sequence of the corpus. The import itself is
   -- never cut. The standard mutators would always lose its last call, the one it
-  -- was minimized for.
+  -- was minimized for. This corpus is that of the echidna workers, and workers of
+  -- deep kinds take no calls of others.
   ownPiece room = do
+    deep <- gets (isDeep . (.core))
     corpus <- asks (.corpusRef) >>= liftIO . readIORef
     mix <- (< cluster.conf.mixProbability) <$> getRandom
-    if not mix || null corpus then pure [] else do
+    if deep || not mix || null corpus then pure [] else do
       txs <- selectFromCorpus corpus
       n <- getRandomR (1, max 1 (length txs))
       pure $ take (min room n) txs
@@ -140,7 +143,7 @@ replayImport cluster publishState vm imported
   | otherwise = do
       seqLen <- asks (.cfg.campaignConf.seqLen)
       beforeLastRef <- liftIO $ newIORef Nothing
-      void $ callseqFrom (FromHub beforeLastRef) publishState vm imported.txs
+      (after, _) <- callseqFrom (FromHub beforeLastRef) publishState vm imported.txs
       reached <- liftIO (readIORef beforeLastRef) >>= \case
         Just beforeLast -> fst <$> callCoverage beforeLast (last imported.txs)
         Nothing -> pure mempty
@@ -149,6 +152,11 @@ replayImport cluster publishState vm imported
       liftIO $ markKnown env cluster.knownPoints reached
       let missing = imported.points Set.\\ reached
       count $ \c -> c { importsReplayed = c.importsReplayed + 1, checkCalls = c.checkCalls + 1 }
+      -- where it ended the workers of deep kinds of this shard can begin, also after
+      -- one that is too long for the pool of imports
+      when (Set.null missing) $ do
+        kind <- gets (.core)
+        liftIO $ leaveStart env kind imported.txs after
       if | not (Set.null missing) -> reportMismatch missing
          -- nothing could be generated after it
          | length imported.txs >= seqLen ->

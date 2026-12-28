@@ -25,7 +25,7 @@ import Data.IORef
 import Data.List (isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -67,7 +67,7 @@ import Echidna.Cluster.Transport
 import Echidna.Cluster.Worker (clusterStep, expectedCost, withinShare)
 import Echidna.Config (parseConfig)
 import Echidna.Exec (execTx)
-import Echidna.Execution (callseqFrom)
+import Echidna.Execution (beginningAt, callseqFrom, callseqWith)
 import Echidna.Minimize (verifyMinimized)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
@@ -79,6 +79,7 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), FoundryRuns(..))
 import Echidna.Types.Coverage.PointId
+import Echidna.Types.SavedState (SavedState(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), didFail, getAssertionFunctionName, isAssertionTest)
@@ -576,6 +577,27 @@ shardTests = testGroup "shard"
       Map.keys . (.entries) <$> readTVarIO cluster.pool >>= (@?= [1, 2])
       reports <- readTVarIO cluster.pendingMismatches
       length reports @?= 1
+  , testCase "workers of deep kinds begin where an import ended" $ do
+      finder@(envA, vmA, _) <- shardConfig "a" 1 >>= prepare
+      worker finder $ void $ callseqFrom Generated (pure ()) vmA opened
+      prepareOffers envA
+      points <- candidatePoints (clusterOf envA) "borrow(uint256)"
+      cfg <- shardConfig "b" 1
+      s@(env, vm, _) <- prepare cfg { campaignConf = cfg.campaignConf { cores = [EchidnaDeep, MedusishDeep, Foundry] } }
+      let cluster = clusterOf env
+          states = maybe (pure []) (fmap toList . readIORef) env.starts
+          replay import' = do
+            queueImport cluster import'
+            worker s $ clusterStep cluster (pure ()) vm (error "must not generate")
+      -- one that does not do what it promised leaves nothing
+      replay ImportedSequence { number = 1, origin = "a", handler = "borrow(uint256)", points = Set.map (\p -> p { unitKey = 0 }) points, txs = opened }
+      map (.calls) <$> states >>= (@?= [])
+      replay ImportedSequence { number = 2, origin = "a", handler = "borrow(uint256)", points, txs = opened }
+      left <- states
+      map (.calls) left @?= [reverse opened]
+      -- what is found from there goes to the hub with all calls after setUp
+      worker s $ void $ callseqWith (Just $ beginningAt $ listToMaybe left) Generated (pure ()) vm $ pure . Just <$> drop (length opened) broken
+      map (.txs) . toList <$> readTVarIO cluster.findings >>= (@?= [broken])
   , testCase "a break in a handler of another shard is reported with its reason" $ do
       s@(env, vm, _) <- shardConfig "a" 1 >>= prepare
       let cluster = clusterOf env

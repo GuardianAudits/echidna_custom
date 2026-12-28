@@ -33,7 +33,9 @@ while there is none.
   on, up to five times `seqLen`. Like those of foundry workers its failures are run in hevm and
   shortened beside the workers.
 - It needs `engine: evm2` and `coverage: true`.
-- In a cluster the pieces that it takes from other shards still begin after `setUp`.
+- In a cluster the end of each sequence that came from another shard is such a state too.
+  An `echidna-deep` worker also makes sequences with these pieces as an echidna worker does,
+  and those begin after `setUp`.
 - Without a `-deep` kind in the list no state is kept, and everything runs as before.
 
 A `medusish-deep` worker is the same for the rules of Medusa: a medusish worker (see below)

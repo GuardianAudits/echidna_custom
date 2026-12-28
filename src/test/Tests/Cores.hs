@@ -118,6 +118,9 @@ coreTests = testGroup "Kinds of workers"
         refused "cores: [echidna, medusish, foundry]\nengine: evm2\nworkers: 3\ncluster:\n  isolated: true" >>= (@?= "nothing")
         refused "cores: [medusish]\nengine: evm2\nworkers: 2\ncluster:\n  isolated: true"
           >>= (@?= "a shard with medusish workers needs an echidna worker too, to replay what other shards found")
+        refused "cores: [echidna-deep, medusish-deep, foundry]\nengine: evm2\nworkers: 3\ncluster:\n  isolated: true" >>= (@?= "nothing")
+        refused "cores: [medusish-deep, foundry]\nengine: evm2\nworkers: 2\ncluster:\n  isolated: true"
+          >>= (@?= "a shard with medusish-deep workers needs an echidna worker too, to replay what other shards found")
         refused "cores: [echidna-deep]\nengine: evm2\ncoverage: false" >>= (@?= "echidna-deep workers need coverage: true")
         foundry "\ncoverage: false" >>= (@?= "foundry workers need coverage: true")
         foundry "\nallEvents: true" >>= (@?= "foundry workers need allEvents: false, with it every call runs in hevm")
