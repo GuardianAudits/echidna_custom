@@ -17,6 +17,7 @@ import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany, Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
+import Echidna.Types.SavedState (Beginning)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
 
@@ -282,6 +283,8 @@ data WorkerState = WorkerState
   , usedStarts  :: !(Map CoreKind (Int, Int))
     -- ^ How many sequences began at states of each kind, and how many of these found
     -- new coverage
+  , beginnings  :: !(Map Beginning Int)
+    -- ^ How often each way to begin was taken, by a worker of a deep kind
   , storedValues :: ![W256]
     -- ^ With a pool of states: what the calls of the sequence of now, and those before the
     -- state where it began, wrote to the storage. The newest first, see 'maxStored'
@@ -318,6 +321,7 @@ initialWorkerState =
               , nowRunning = Nothing
               , beganAt = Nothing
               , usedStarts = Map.empty
+              , beginnings = Map.empty
               , storedValues = []
               , newCoverage = False
               , ncallseqs = 0

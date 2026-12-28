@@ -52,8 +52,8 @@ nameOf = \case
 startsLater :: CoreKind -> Bool
 startsLater kind = isDeep kind || kind == Foundry
 
--- | Whether each sequence begins at a state of the pool that all workers fill. Else
--- such a kind is like the one without "deep" in its name.
+-- | Whether its sequences begin at states of the pool that all workers fill, see
+-- 'Echidna.Agent.Fuzzer.chooseStart'. Else such a kind is like the one without "deep" in its name.
 isDeep :: CoreKind -> Bool
 isDeep = (`elem` [EchidnaDeep, MedusishDeep])
 
@@ -154,7 +154,9 @@ rulesOf Echidna = Rules
   , pruneEvery = Nothing
   , storedShare = 0
   }
-rulesOf EchidnaDeep = (rulesOf Echidna) { storedShare = storedShareOfDeep }
+-- Without a share of its own it would only begin where its own sequences did, never at what
+-- the other kinds left
+rulesOf EchidnaDeep = (rulesOf Echidna) { freshShare = (rulesOf Medusish).freshShare, storedShare = storedShareOfDeep }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
   , keep = UpToFinding        -- fuzzing/fuzzer_worker.go:382, fuzzing/corpus/corpus.go:372-415

@@ -79,7 +79,7 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), FoundryRuns(..))
 import Echidna.Types.Coverage.PointId
-import Echidna.Types.SavedState (SavedState(..))
+import Echidna.Types.SavedState (SavedState(..), StartPool(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), didFail, getAssertionFunctionName, isAssertionTest)
@@ -585,7 +585,7 @@ shardTests = testGroup "shard"
       cfg <- shardConfig "b" 1
       s@(env, vm, _) <- prepare cfg { campaignConf = cfg.campaignConf { cores = [EchidnaDeep, MedusishDeep, Foundry] } }
       let cluster = clusterOf env
-          states = maybe (pure []) (fmap toList . readIORef) env.starts
+          states = maybe (pure []) (fmap (toList . (.states)) . readIORef) env.starts
           replay import' = do
             queueImport cluster import'
             worker s $ clusterStep cluster (pure ()) vm (error "must not generate")

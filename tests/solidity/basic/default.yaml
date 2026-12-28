@@ -56,7 +56,8 @@ callTestFunctions: false
 #sourceNumbers puts the numbers and strings of the sources into the dictionary of echidna
 #workers, as Slither does. null: when cores names several kinds and Slither gave none
 sourceNumbers: null
-#startsKept: at how many states echidna-deep and medusish-deep workers can begin, the newest ones
+#startsKept: at how many states echidna-deep and medusish-deep workers can begin. The one that
+#was left alone for the longest time goes first
 startsKept: 256
 #smallSteps: when an echidna worker changes a number, it moves it by up to the number
 #itself. With true every second time only by a little, 1 to 2^32, mostly far less

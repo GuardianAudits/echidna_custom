@@ -156,7 +156,7 @@ replayImport cluster publishState vm imported
       -- one that is too long for the pool of imports
       when (Set.null missing) $ do
         (kind, values) <- gets $ \worker -> (worker.core, worker.storedValues)
-        liftIO $ leaveStart env kind imported.txs values after
+        liftIO $ leaveStart env kind [] imported.txs values after
       if | not (Set.null missing) -> reportMismatch missing
          -- nothing could be generated after it
          | length imported.txs >= seqLen ->

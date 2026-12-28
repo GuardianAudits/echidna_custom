@@ -30,6 +30,7 @@ import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
+import Echidna.Types.SavedState (Beginning(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), asProperty, didFail, isOptimizationTest)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult)
 import Echidna.Types.Worker
@@ -130,9 +131,15 @@ ppFoundBy env = forM env.foundBy readIORef >>= \case
 -- | How often each kind began at states that each kind left, when there was a pool of them.
 ppUsedStarts :: [WorkerState] -> [String]
 ppUsedStarts workerStates = [ "Began at states: " <> intercalate ", " (map line $ Map.toList used) | not (null used) ]
+  <> [ nameOf kind <> " began " <> intercalate ", " [ words' <> " " <> show (Map.findWithDefault 0 how times) | (how, words') <- ways ]
+     | (kind, times) <- Map.toList began, not (null times) ]
   where
   used = Map.unionsWith add [ Map.mapKeys (state.core,) state.usedStarts | state <- workerStates ]
   add (a, b) (c, d) = (a + c, b + d)
+  began = Map.unionsWith (Map.unionWith (+)) [ Map.singleton state.core state.beginnings | state <- workerStates ]
+  ways =
+    [ (OwnState, "where a sequence of the corpus did"), (BeforeIt, "before that with the calls in between")
+    , (OnTheWay, "on the way to a state"), (AfterSetUp, "after setUp"), (PassedOver, "sequences passed over") ]
   line ((kind, leftBy), (times, new)) = nameOf kind <> " at those of " <> nameOf leftBy <> " " <> show times <> " (" <> show new <> " with new coverage)"
 
 ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String

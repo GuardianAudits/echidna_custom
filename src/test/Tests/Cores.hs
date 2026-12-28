@@ -42,7 +42,7 @@ import EVM.Types qualified as EVM (Env(..))
 import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
 import Echidna (prepareContract, withoutSourceHash)
 import Echidna.ABI (abiCalldata, GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt)
-import Echidna.Agent.Fuzzer (FuzzerAgent(..), genMedusishSeq)
+import Echidna.Agent.Fuzzer (FuzzerAgent(..), genMedusishSeq, ownMaterial)
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Evm2 (judgeIn)
@@ -67,7 +67,7 @@ import Echidna.Types.Cluster (ClusterConf(..), SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep(..), NewRule(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
-import Echidna.Types.SavedState (SavedState(..))
+import Echidna.Types.SavedState (Beginning(..), SavedState(..), StartPool(..), addState, emptyPool, nearest, ofNoPool, useState)
 import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestState(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
@@ -172,12 +172,12 @@ coreTests = testGroup "Kinds of workers"
       -- and the other way round: it does what it does alone
       other <- campaign [Echidna, EchidnaDeep] [1, 0]
       readIORef other.corpusRef >>= (@?= plain)
-      kept <- maybe (pure mempty) readIORef other.starts
+      kept <- statesOf other
       let isPool states = not (null states) && all ((<= 400) . length . (.calls)) states
       assertBool "no states, or too long a way to one" $ isPool kept
       -- a medusish worker leaves states as well
       byMedusish <- campaign [Medusish, EchidnaDeep] [0]
-      maybe (pure mempty) readIORef byMedusish.starts >>= assertBool "no states of a medusish worker" . isPool
+      statesOf byMedusish >>= assertBool "no states of a medusish worker" . isPool
   , testCase "the report says who left the state that a failure began at" $ when Evm2.available $ do
       made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
         conf { cores = [Echidna, EchidnaDeep], workers = Just 2, seqLen = 100, testLimit = 60000, sourceNumbers = Just False }
@@ -193,7 +193,7 @@ coreTests = testGroup "Kinds of workers"
       length [ () | line <- report, "Began at states: echidna-deep at those of echidna " `isPrefixOf` line ] @?= 1
   , testCase "counting where sequences began does not keep the old states of a worker" $ do
       made@(_, vm, _) <- prepare "cores/Cores.sol" "Far" Hevm id
-      let start = SavedState { state = vm, calls = [], leftBy = Just Echidna, storedValues = [] }
+      let start = (ofNoPool vm []) { leftBy = Just Echidna }
           runOne = void $ callseqWith (Just $ beginningAt $ Just start) Generated (pure ()) vm []
       (gone, used) <- asWorker (rulesOf EchidnaDeep) made $ do
         -- something that only the state of the worker holds during the first sequence
@@ -244,11 +244,42 @@ coreTests = testGroup "Kinds of workers"
       -- with one call to a sequence the number can only come with the state, here from another kind
       made@(env, _, _) <- campaign 7 [Echidna, EchidnaDeep] 1
       fuzzAs 0 made
-      left <- maybe (pure []) (fmap toList . readIORef) env.starts
+      left <- statesOf env
       assertBool "states without values" $ not (null left) && any (not . null . (.storedValues)) left
       any didFail <$> mapM readIORef env.testRefs >>= (@?= False)
       fuzzAs 1 made
       any didFail <$> mapM readIORef env.testRefs >>= (@?= True)
+  , testCase "a deep worker takes up a kept sequence where that began" $ when Evm2.available $ do
+      -- in most states of the pool nothing works any more, so they only show what a find is
+      -- worth when they are left alone
+      ends <- forM [EchidnaDeep, MedusishDeep] $ \kind -> forM [1 .. 7] $ \seed -> do
+        made@(env, _, _) <- prepareFile "cores/Ladder.sol" seed "Ladder" FastEvm $ \conf ->
+          conf { cores = [kind], workers = Just 1, seqLen = 10, startsKept = 8, stopOnFail = True, testLimit = 100000, shrinkLimit = 0 }
+        ended <- stateAfter 0 made
+        failed <- any didFail <$> mapM readIORef env.testRefs
+        pure (failed, Map.findWithDefault 0 OwnState ended.beginnings)
+      let found = length . filter fst <$> ends
+      assertBool ("too few of 7 seeds: " <> show found) $ all (>= 5) found
+      assertBool "no sequence began at the state of a kept one" $ all (any $ (> 0) . snd) ends
+  , testCase "the pool drops the state that was left alone for the longest time" $ do
+      (_, vm, _) <- prepare "cores/Cores.sol" "Steps" Hevm id
+      let state calls = ofNoPool vm calls
+          wayOf at pool = foldMap (.way) $ Map.lookup at pool.states
+          add since before pool = addState 3 since (state []) { way = wayOf before pool } pool
+          (a, b, c) = (call "first" 1, call "first" 2, call "second" 3)
+          -- the second one lies on the way from the first one to the third one
+          three = add [c] 2 $ add [b] 1 $ add [a] 0 emptyPool
+          use at pool = foldr useState pool $ Map.lookup at pool.states
+          foundAt pool at = let (start, between) = nearest pool $ wayOf at three in (take 1 . (.way) <$> start, between)
+          here at = Just $ take 1 $ wayOf at three
+      Map.keys three.states @?= [1, 2, 3]
+      foundAt three 3 @?= (here 3, [])
+      -- without a use the first one goes, and with it the second one; numbers never come back
+      let later = add [] 0 $ use 1 three
+      Map.keys later.states @?= [1, 3, 5]
+      foundAt later 2 @?= (here 1, [b])
+      let last' = add [] 0 $ add [] 0 $ add [] 0 later
+      foundAt last' 3 @?= (Nothing, [a, b, c])
   , testCase "a medusish-deep worker begins at states of the pool, and changes nothing for a medusish one" $ when Evm2.available $ do
       let campaign cores numbers = do
             made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
@@ -562,7 +593,7 @@ coreTests = testGroup "Kinds of workers"
       (env, vm, dict) <- prepareFile "cores/Pays.sol" 7 "Pays" Hevm id
       let delays limits = do
             let withLimits = env { cfg = env.cfg { txConf = limits env.cfg.txConf } }
-            txs <- asWorker (rulesOf Medusish) (withLimits, vm, dictFor (rulesOf Medusish) dict) $ replicateM 300 $ genMedusishSeq vm.env.contracts >>= sequence . take 2
+            txs <- asWorker (rulesOf Medusish) (withLimits, vm, dictFor (rulesOf Medusish) dict) $ replicateM 300 $ ownMaterial >>= (`genMedusishSeq` vm.env.contracts) >>= sequence . take 2
             pure ((.delay) . head <$> txs, (.delay) . last <$> txs)
       (firsts, seconds) <- delays id
       assertBool "no wait before the first call" $ all (\(time, blocks) -> blocks >= 1 && time >= blocks) firsts
@@ -984,3 +1015,7 @@ fingerprint engine = do
     , campaignConf = defaultConfig.campaignConf
       { engine, seed = Just 7, seqLen = 20, testLimit = 300 * 21, shrinkLimit = 0 }
     }
+
+-- | The states of the pool
+statesOf :: Env -> IO [SavedState]
+statesOf env = maybe (pure []) (fmap (toList . (.states)) . readIORef) env.starts

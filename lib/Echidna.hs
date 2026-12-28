@@ -53,6 +53,7 @@ import Echidna.Types.Core (CoreKind(..), isDeep, isMedusish, kindsIn)
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
+import Echidna.Types.SavedState (emptyPool)
 import Echidna.Types.Signature (ContractName, knownBzzrPrefixes)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestType(..))
@@ -215,7 +216,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
   otherCorpora <- Map.fromList <$> sequence [ (kind,) <$> newIORef mempty | kind <- [minBound ..], kind /= Echidna ]
-  starts <- if any isDeep cfg.campaignConf.cores then Just <$> newIORef mempty else pure Nothing
+  starts <- if any isDeep cfg.campaignConf.cores then Just <$> newIORef emptyPool else pure Nothing
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   -- One coverage slot per agent (fuzz workers and the optional symbolic
   -- worker) plus a trailing one for deployment-time coverage.

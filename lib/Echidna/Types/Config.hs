@@ -7,7 +7,6 @@ import Data.Aeson.Key (Key)
 import Data.IORef (IORef, atomicModifyIORef', readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Sequence (Seq)
 import Data.Primitive.PrimVar (PrimVar)
 import Data.Set (Set)
 import Data.Text (Text)
@@ -30,7 +29,7 @@ import Echidna.Types.Campaign (CampaignConf)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
 import Echidna.SourceAnalysis.Literals (ProjectCode)
 import Echidna.Types.Core (CoreKind(..), isMedusish)
-import Echidna.Types.SavedState (SavedState)
+import Echidna.Types.SavedState (StartPool)
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
 import Echidna.Types.HevmQueue (HevmQueue)
@@ -224,9 +223,8 @@ data Env = Env
   , otherCorpora :: Map CoreKind (IORef Corpus)
     -- ^ of the other kinds, see 'corpusFor'. That of 'Foundry' has what they found that is
     -- new to all. They fuzz with another corpus, which only the core has.
-  , starts :: Maybe (IORef (Seq SavedState))
-    -- ^ With workers of 'isDeep' kinds: the states that the last kept sequences of all
-    -- workers left, the newest first
+  , starts :: Maybe (IORef StartPool)
+    -- ^ With workers of 'isDeep' kinds: states that kept sequences of all workers left
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
 
   -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated

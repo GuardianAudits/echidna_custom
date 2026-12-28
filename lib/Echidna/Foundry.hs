@@ -92,7 +92,7 @@ import Echidna.Types.Core (DictionaryLimits(..), CoreKind(..), HowMany(..), core
 import Echidna.Types.Evm2 (Evm2(..), Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
-import Echidna.Types.SavedState (SavedState(..))
+import Echidna.Types.SavedState (SavedState(..), ofNoPool)
 import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestType(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
@@ -233,7 +233,7 @@ newCore env number vm seed = do
             waitsLonger kept tx = maybe tx (\c -> waitLonger c kept tx) clock
         (end, (calls, _), _) <- foldM play (vm, ([], (0, 0)), (0, 0)) txs
         let !state = compactVM end
-        pure SavedState { state, calls, leftBy = Nothing, storedValues = [] }
+        pure $ ofNoPool state calls
   pure FoundryCore
     { core, worker, shared, works, runIsOpen, pace, playAhead, saved, sofar, clock
     , functions = functionsOf targets.callable
@@ -516,7 +516,7 @@ afterCall foundry tx (result, vm) = do
   writeIORef foundry.worker.advice noAdvice
   forM_ keepAs $ \number -> do
     let !state = compactVM vm
-    modifyIORef' foundry.saved $ IntMap.insert number SavedState { state, calls, leftBy = Nothing, storedValues = [] }
+    modifyIORef' foundry.saved $ IntMap.insert number $! ofNoPool state calls
   unless (null forget) $ modifyIORef' foundry.saved $ \states -> foldr IntMap.delete states forget
 
 -- | The calls that lead to a state, the last one first, and how long it is since

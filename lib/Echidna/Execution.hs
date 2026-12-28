@@ -20,8 +20,6 @@ import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
 import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
-import Data.Sequence ((<|))
-import Data.Sequence qualified as Seq
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
@@ -55,7 +53,7 @@ import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), Values
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (SavedState(..))
+import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addState)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
@@ -207,6 +205,7 @@ callseqWith coreRun origin publishState vm choices = do
       before = foldMap (reverse . (.calls)) saved
       stateOf = saved >>= (.leftBy)
       -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
+      way = foldMap (.way) saved
       afterStart = if isJust stateOf then drop (length before) else id
   modify' $ \worker -> worker { beganAt = stateOf, storedValues = foldMap (.storedValues) saved }
   -- in a cluster it matters which calls found something, and each failed
@@ -248,7 +247,7 @@ callseqWith coreRun origin publishState vm choices = do
       when (isJust env.starts) noteStored
       when (rules.keep == UpToFinding && new && maybe True (\cluster -> isReplaying || isOwnCall cluster tx) env.cluster) $ do
         calls <- liftIO $ reverse <$> readIORef ranRef
-        keepSequence $ afterStart calls
+        keepSequenceFrom way $ afterStart calls
         liftIO $ writeIORef keptRef calls
       r <$ liftIO (forM_ coreRun $ \core -> core.afterCall tx r)
     -- keeps how each call ended, for the comparison
@@ -302,10 +301,10 @@ callseqWith coreRun origin publishState vm choices = do
   when intoCorpus $ do
     kind <- gets (.core)
     inCorpus <- case rules.keep of
-      AllCalls -> ran <$ keepSequence (afterStart ran)
+      AllCalls -> ran <$ keepSequenceFrom way (afterStart ran)
       UpToFinding -> liftIO $ readIORef keptRef
     values <- gets (.storedValues)
-    liftIO $ leaveStart env kind ran values vm'
+    liftIO $ leaveStart env kind way ran values vm'
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -429,14 +428,21 @@ turnOfHevm conf workerId nth = conf.engineCheck > 0 && (nth `mod` conf.engineChe
 -- | Add calls to the corpus of this worker's kind. Their weight there is the
 -- number of the sequence that this worker runs.
 keepSequence :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => [Tx] -> m ()
-keepSequence [] = pure ()
-keepSequence txs = do
+keepSequence = keepSequenceFrom []
+
+-- | The same for calls after a state of the pool, with the way there.
+keepSequenceFrom :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => [Link] -> [Tx] -> m ()
+keepSequenceFrom _ [] = pure ()
+keepSequenceFrom way txs = do
   env <- ask
   core <- gets (.core)
   ncallseqs <- gets (.ncallseqs)
   -- An entry that is not evaluated keeps much more in memory than its calls.
   -- Only the new one can be, so the time does not grow with the corpus.
   let !entry = force (ncallseqs + 1, txs)
+  -- first, or another worker could take the calls for some after setUp
+  unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
+    (pool { beginnings = MapStrict.insert (core, entry) way pool.beginnings } :: StartPool, ())
   liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
 
 -- | Remember what the last call wrote to the storage. Calls that hevm made are left out.
@@ -474,17 +480,19 @@ withStoredValue tx = do
           pure (tx { call = SolCall (name, changed) } :: Tx)
     _ -> pure tx
 
--- | Let the workers of 'isDeep' kinds begin at the state that these calls led to.
-leaveStart :: Env -> CoreKind -> [Tx] -> [W256] -> VM Concrete -> IO ()
-leaveStart env kind txs storedValues vm = forM_ env.starts $ \starts ->
+-- | Let the workers of 'isDeep' kinds begin at the state that these calls led to from setUp
+-- on, the first of them by this way through the pool.
+leaveStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveStart env kind way txs storedValues vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
   when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
     -- evaluated, or the pool would keep the worker and the results of the calls
     let !end = compactVM vm
         !calls = List.foldl' (\led !tx -> tx : led) [] txs
         !leftBy = Just $! kind
-    atomicModifyIORef' starts $ \others ->
-      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls, leftBy, storedValues } <| others, ())
+        !since = force $ drop (sum $ length . (.callsTo) <$> way) txs
+    atomicModifyIORef' starts $ \pool ->
+      (addState env.cfg.campaignConf.startsKept since SavedState { state = end, calls, leftBy, storedValues, way, lastUse = 0 } pool, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.

@@ -99,6 +99,7 @@ instance Agent SymbolicAgent where
           , nowRunning = Nothing
           , beganAt = Nothing
           , usedStarts = mempty
+          , beginnings = mempty
           , storedValues = []
           , newCoverage = False
           , ncallseqs = 0

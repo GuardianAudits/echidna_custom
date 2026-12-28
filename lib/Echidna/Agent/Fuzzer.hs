@@ -21,8 +21,10 @@ import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
 import Data.Functor ((<&>))
 import Data.Map (Map)
+import Data.List.NonEmpty (NonEmpty(..))
 import qualified Data.Map as Map
-import qualified Data.Sequence as Seq
+import qualified Data.Map.Strict as MapStrict
+import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -46,7 +48,7 @@ import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
-import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.Mutator.Corpus (getCorpusMutation, selectEntry, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
@@ -62,6 +64,7 @@ import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusR
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
+import Echidna.Types.SavedState (Beginning(..), Link(..), SavedState(..), StartPool(..), emptyPool, nearest, useState)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
@@ -114,6 +117,7 @@ instance Agent FuzzerAgent where
           , nowRunning = Nothing
           , beganAt = Nothing
           , usedStarts = mempty
+          , beginnings = mempty
           , storedValues = []
           , newCoverage = False
           , ncallseqs = 0
@@ -247,15 +251,10 @@ fuzzerLoop foundry callback vm testLimit bus = do
     _ -> ownSequence
 
   ownSequence = do
-    start <- chooseStart
-    void $ randseq vm.env.contracts >>= callseqWith (Just $ beginningAt start) Generated callback vm . map (fmap Just)
-
-  -- the others throw no dice for it
-  chooseStart = gets (isDeep . (.core)) >>= \case
-    False -> pure Nothing
-    True -> do
-      starts <- maybe (pure mempty) (liftIO . readIORef) =<< asks (.starts)
-      if null starts then pure Nothing else Just . Seq.index starts <$> getRandomR (0, length starts - 1)
+    deep <- gets (isDeep . (.core))
+    (start, between, material) <- if deep then chooseStart else (Nothing, [],) <$> ownMaterial
+    choices <- randseq material vm.env.contracts
+    void $ callseqWith (Just $ beginningAt start) Generated callback vm $ map (fmap Just) $ map pure between <> choices
 
   checkMessages = do
      -- Non-blocking read
@@ -388,13 +387,74 @@ isAssertionLog :: Text -> Bool
 isAssertionLog event =
   "AssertFail" `T.isInfixOf` event || "Panic(AbiUInt 256 1)" `T.isInfixOf` event
 
+-- | What a sequence is made of
+data Material = Material
+  { corpus     :: Corpus
+  , freshShare :: Double
+    -- ^ The share of sequences that take nothing from the corpus
+  , room       :: Int
+    -- ^ The number of calls
+  }
+
+-- | What the rules give a worker for each sequence. Only 'chooseStart' takes something else.
+ownMaterial :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Material
+ownMaterial = Material <$> ownCorpus <*> gets (.rules.freshShare) <*> asks (.cfg.campaignConf.seqLen)
+
+-- | Where the next sequence of a worker of a deep kind begins, if not after setUp, the calls
+-- that it makes there first, and what the others are made of.
+--
+-- What a sequence of the corpus found, its calls find again only where it began. So one is
+-- chosen first, by its weight, and the new sequence begins at that state. The mutators get
+-- it and all others that began there, so each is taken as often as from the whole corpus.
+-- When that state is gone, the calls from the nearest one before it that is still there come
+-- first. If they took more than half of the sequence, too little would be left to find
+-- something new, so nothing is taken from the corpus then.
+--
+-- Without the corpus it begins at any state of the pool or, all with the same chance, at
+-- one on the way there, and setUp is one of them.
+chooseStart
+  :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
+  => m (Maybe SavedState, [Tx], Material)
+chooseStart = do
+  kind <- gets (.core)
+  own <- ownMaterial
+  poolRef <- asks (.starts)
+  pool <- maybe (pure emptyPool) (liftIO . readIORef) poolRef
+  let
+    wayTo entry = Map.findWithDefault [] (kind, entry) pool.beginnings
+    count how = modify' $ \worker ->
+      (worker { beginnings = MapStrict.insertWith (+) how 1 worker.beginnings } :: WorkerState)
+    begin start between material how = do
+      count how
+      liftIO $ forM_ poolRef $ \ref -> forM_ start $ \saved -> atomicModifyIORef' ref $ \now -> (useState saved now, ())
+      pure (start, between, material)
+    withoutCorpus = do
+      let material = Material { corpus = mempty, freshShare = 0, room = own.room }
+      start <- if null pool.states then pure Nothing else do
+        saved <- snd . (`Map.elemAt` pool.states) <$> getRandomR (0, length pool.states - 1)
+        let alive = mapMaybe ((`Map.lookup` pool.states) . (.number)) saved.way
+        rElem $ Nothing :| map Just alive
+      begin start [] material $ if isJust start then OnTheWay else AfterSetUp
+  onlyFresh <- (<= own.freshShare) <$> getRandom
+  if onlyFresh || null own.corpus then withoutCorpus else do
+    way <- wayTo <$> selectEntry own.corpus
+    let (start, between) = nearest pool way
+        fromThere entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 way)
+        material = Material { corpus = Set.filter fromThere own.corpus, freshShare = 0, room = own.room - length between }
+    if 2 * length between > own.room then count PassedOver >> withoutCorpus else
+      begin start between material $ if
+        | not (null between) -> BeforeIt
+        | isJust start -> OwnState
+        | otherwise -> AfterSetUp
+
 -- | Generate a new sequences of transactions, either using the corpus or with
 -- randomly created transactions. Each action gives one transaction, see 'callseqDeciding'.
 randseq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
-  => Map (Expr 'EAddr) Contract
+  => Material
+  -> Map (Expr 'EAddr) Contract
   -> m [m Tx]
-randseq deployedContracts = do
+randseq material deployedContracts = do
   -- 1. Check for prioritized sequences injected via tools
   prioritized <- gets (.prioritizedSequences)
 
@@ -407,10 +467,10 @@ randseq deployedContracts = do
              pure $ if useIt then Just seqPrototype else Nothing
 
   case mbSeq of
-    Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
+    Just seqPrototype -> map pure <$> genPrioritizedSeq material deployedContracts seqPrototype
     Nothing -> gets (.rules.build) >>= \case
-      EchidnaMutators -> genStandardSeq deployedContracts
-      MedusaStrategies -> genMedusishSeq deployedContracts
+      EchidnaMutators -> genStandardSeq material deployedContracts
+      MedusaStrategies -> genMedusishSeq material deployedContracts
 
 -- | Replay the corpus as the first runs of the cores. Each core gets all files,
 -- then every one of them runs in one of the workers, and all learn from it. What
@@ -455,13 +515,14 @@ ownCorpus = do
 -- | Generate a sequence of transactions based on a prioritized prototype
 genPrioritizedSeq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
-  => Map (Expr 'EAddr) Contract
+  => Material
+  -> Map (Expr 'EAddr) Contract
   -> [(Text, [Maybe AbiValue])]
   -> m [Tx]
-genPrioritizedSeq deployedContracts seqPrototype = do
+genPrioritizedSeq material deployedContracts seqPrototype = do
        env <- ask
        let world = env.world
-           seqLen = env.cfg.campaignConf.seqLen
+           seqLen = material.room
 
        -- 2. If a prioritized sequence is selected:
        -- Expand the prototype into concrete transactions
@@ -478,7 +539,7 @@ genPrioritizedSeq deployedContracts seqPrototype = do
                return ((tx : rndTxs) ++ rest)
 
        expandedTxs <- expandPrototype seqPrototype
-       corpusSet <- ownCorpus
+       let corpusSet = material.corpus
        wid <- gets (.workerId)
 
        -- Select a prefix from the existing corpus
@@ -512,14 +573,15 @@ genPrioritizedSeq deployedContracts seqPrototype = do
 -- | Generate a sequence of transactions using standard fuzzing techniques
 genStandardSeq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
-  => Map (Expr 'EAddr) Contract
+  => Material
+  -> Map (Expr 'EAddr) Contract
   -> m [m Tx]
-genStandardSeq deployedContracts = do
+genStandardSeq material deployedContracts = do
        env <- ask
        rules <- gets (.rules)
        let world = env.world
            mutConsts = env.cfg.campaignConf.mutConsts
-           seqLen = env.cfg.campaignConf.seqLen
+           seqLen = material.room
 
        -- 3. Standard fuzzing behavior (no prioritized sequence selected)
        -- Generate new random transactions
@@ -534,22 +596,21 @@ genStandardSeq deployedContracts = do
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
        let mut = getCorpusMutation env.cfg.campaignConf.smallSteps cmut
-       corpus <- ownCorpus
-       onlyFresh <- if rules.freshShare > 0 then (<= rules.freshShare) <$> getRandom else pure False
-       if null corpus || onlyFresh
+       onlyFresh <- if material.freshShare > 0 then (<= material.freshShare) <$> getRandom else pure False
+       if null material.corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
-         else mut pure seqLen corpus randTxs -- Apply the mutator
+         else mut pure seqLen material.corpus randTxs -- Apply the mutator
 
 -- | Generate a sequence of transactions as Medusa does
 genMedusishSeq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
-  => Map (Expr 'EAddr) Contract
+  => Material
+  -> Map (Expr 'EAddr) Contract
   -> m [m Tx]
-genMedusishSeq deployedContracts = do
+genMedusishSeq material deployedContracts = do
   env <- ask
   rules <- gets (.rules)
-  corpus <- ownCorpus
-  (slots, changed) <- medusishBase rules.freshShare env.cfg.campaignConf.seqLen corpus
+  (slots, changed) <- medusishBase material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts >>= withStoredValue
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx

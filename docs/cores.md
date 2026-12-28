@@ -21,11 +21,18 @@ cores: [echidna, echidna-deep, foundry]
 ```
 
 A sequence of an echidna worker has at most `seqLen` calls from `setUp`. What needs more
-calls it cannot find. An `echidna-deep` worker is an echidna worker with one difference:
-each of its sequences begins at a state that a kept sequence left. All kinds of workers
-leave such states, whenever one of their sequences goes into the corpus. The worker takes
-any of the newest 256 (`startsKept`) with the same chance, and after `setUp` it begins only
-while there is none.
+calls it cannot find. An `echidna-deep` worker is an echidna worker whose sequences can
+begin at a state that a kept sequence left. All kinds of workers leave such states, whenever
+one of their sequences goes into the corpus. The pool has 256 of them (`startsKept`), and the
+one at which nobody began for the longest time leaves first.
+
+- A sequence that takes calls from the corpus begins where these calls did when they were
+  kept. Elsewhere they would mostly not reach again what they found. If that state has left
+  the pool, the sequence begins at the nearest state on the way there and makes the calls in
+  between first. If these are more than half of `seqLen`, it takes nothing from the corpus.
+- The others, three in ten as with Medusa, take any state of the pool and begin there or at
+  a state on the way to it, `setUp` included, all with the same chance.
+- The report counts all of this under "Began at states".
 
 - All calls it makes are its own choice, by the rules, the corpus and the coverage of its
   kind. It gets no calls of other workers, and the others get nothing from it.

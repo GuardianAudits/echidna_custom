@@ -66,8 +66,11 @@ selectFromCorpus
   :: MonadRandom m
   => Corpus
   -> m [Tx]
-selectFromCorpus =
-  weighted . map (\(i, txs) -> (txs, fromIntegral i)) . Set.toDescList
+selectFromCorpus = fmap snd . selectEntry
+
+-- | The same with its weight, as it is in the corpus
+selectEntry :: MonadRandom m => Corpus -> m (Int, [Tx])
+selectEntry = weighted . map (\entry -> (entry, fromIntegral $ fst entry)) . Set.toDescList
 
 -- | Put a sequence together from the corpus and generated calls. These may
 -- still be actions that make a call, so the function turns a call of the

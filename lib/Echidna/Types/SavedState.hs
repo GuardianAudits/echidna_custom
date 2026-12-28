@@ -1,5 +1,10 @@
 module Echidna.Types.SavedState where
 
+import Data.List (minimumBy)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Ord (comparing)
+
 import EVM.Types (VM, VMType(Concrete), W256)
 
 import Echidna.Types.Core (CoreKind)
@@ -17,4 +22,68 @@ data SavedState = SavedState
     -- that a foundry core keeps for itself
   , storedValues :: ![W256]
     -- ^ In the pool: values that the calls wrote to the storage, see 'WorkerState'
+  , way :: ![Link]
+    -- ^ In the pool: the states that lead there from setUp, this one first
+  , lastUse :: !Int
+    -- ^ In the pool: when it came in or a sequence began there, by the 'clock'
   }
+
+-- | A state on the way to another one. It can have left the pool.
+data Link = Link
+  { number  :: !Int -- ^ of the state in the pool
+  , callsTo :: ![Tx] -- ^ from the state before it on the way, or from setUp
+  } deriving (Eq, Show)
+
+-- | A state that no pool has
+ofNoPool :: VM Concrete -> [Tx] -> SavedState
+ofNoPool state calls = SavedState { state, calls, leftBy = Nothing, storedValues = [], way = [], lastUse = 0 }
+
+-- | The pool at whose states the workers of 'isDeep' kinds begin
+data StartPool = StartPool
+  { states :: !(Map Int SavedState)
+    -- ^ By their numbers. All that are alive, those on the way to others too
+  , beginnings :: !(Map (CoreKind, (Int, [Tx])) [Link])
+    -- ^ The way to where the sequences of the corpora of these kinds began, which have only
+    -- the calls after that. Those that are missing here began after setUp
+  , clock :: !Int
+    -- ^ One further with every state that comes in and every sequence that begins at one
+  }
+
+emptyPool :: StartPool
+emptyPool = StartPool Map.empty Map.empty 0
+
+-- | Add a state to at most so many, with the calls made since the last one on its 'way'.
+-- The one that nobody has begun at for the longest time leaves.
+addState :: Int -> [Tx] -> SavedState -> StartPool -> StartPool
+addState most since saved pool = pool { states = if Map.size states > most then Map.delete unused states else states, clock = now }
+  where
+  now = pool.clock + 1
+  states = Map.insert now saved { way = Link now since : saved.way, lastUse = now } pool.states
+  unused = fst $ minimumBy (comparing $ (.lastUse) . snd) $ Map.toList states
+
+-- | A sequence begins at this state.
+useState :: SavedState -> StartPool -> StartPool
+useState saved pool = pool { states = foldr (Map.adjust used . (.number)) pool.states $ take 1 saved.way, clock = now }
+  where
+  now = pool.clock + 1
+  used it = it { lastUse = now }
+
+-- | The last state on this way that is still there, or Nothing for that after setUp, and
+-- the calls that lead from it to the end of the way.
+nearest :: StartPool -> [Link] -> (Maybe SavedState, [Tx])
+nearest pool = go []
+  where
+  go between = \case
+    [] -> (Nothing, between)
+    link : before -> case Map.lookup link.number pool.states of
+      Just saved -> (Just saved, between)
+      Nothing -> go (link.callsTo <> between) before
+
+-- | Where a sequence of a worker of a deep kind begins, for the count in the report
+data Beginning
+  = OwnState     -- ^ where the sequence of the corpus began that it takes calls from
+  | BeforeIt     -- ^ at a state before that one, which is gone, with the calls in between
+  | OnTheWay     -- ^ without the corpus: at a state on the way to one of the pool, or there
+  | AfterSetUp   -- ^ after setUp, with the corpus or without it
+  | PassedOver   -- ^ besides one of these: too many calls to where the first choice began
+  deriving (Eq, Ord, Show)
