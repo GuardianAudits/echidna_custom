@@ -46,6 +46,8 @@ one at which nobody began for the longest time leaves first.
   start included. Calls from the corpus stay as they are, and so do parts of packed slots:
   only whole slots are remembered, and not those that a call in hevm wrote. The other kinds
   do without this, like the programs that they follow.
+- An `echidna-deep` worker takes a known address for three of four address arguments. For
+  an echidna worker `dictFreq` says how many, and a medusish one takes 19 of 20.
 - It needs `engine: evm2` and `coverage: true`.
 - In a cluster the end of each sequence that came from another shard is such a state too.
   An `echidna-deep` worker also makes sequences with these pieces as an echidna worker does,

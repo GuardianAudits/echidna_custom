@@ -135,6 +135,9 @@ data Rules = Rules
   , storedShare :: !Double
     -- ^ The share of new calls that get a value which stands in the storage, see
     -- 'Echidna.Execution.withStoredValue'. Neither Echidna nor Medusa has this.
+  , addressShare :: !(Maybe Float)
+    -- ^ With 'EchidnaValues' the least share of address arguments that take a known address,
+    -- if it is not that of all types, @dictFreq@
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -153,10 +156,12 @@ rulesOf Echidna = Rules
   , endAtFailure = False
   , pruneEvery = Nothing
   , storedShare = 0
+  , addressShare = Nothing
   }
--- Without a share of its own it would only begin where its own sequences did, never at what
--- the other kinds left
-rulesOf EchidnaDeep = (rulesOf Echidna) { freshShare = (rulesOf Medusish).freshShare, storedShare = storedShareOfDeep }
+-- Without a share of its own it would only begin where its own sequences did, never at
+-- what the other kinds left. An unknown address mostly ends a call at once: three in four
+-- arguments get a known one, a guess
+rulesOf EchidnaDeep = (rulesOf Echidna) { freshShare = (rulesOf Medusish).freshShare, storedShare = storedShareOfDeep, addressShare = Just 0.75 }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
   , keep = UpToFinding        -- fuzzing/fuzzer_worker.go:382, fuzzing/corpus/corpus.go:372-415
@@ -172,6 +177,7 @@ rulesOf Medusish = Rules
   , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
   , pruneEvery = Just 5       -- fuzzing/config/config_defaults.go:48
   , storedShare = 0
+  , addressShare = Nothing    -- its values have a share of their own, 'Echidna.ABI.medusaValue'
   }
 -- The corpus has only the calls after a start. The pruner runs them after setUp, where
 -- most reach nothing, and would throw them away.

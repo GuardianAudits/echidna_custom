@@ -113,6 +113,8 @@ hashSig = abiKeccak . TE.encodeUtf8
 data GenDict = GenDict
   { pSynthA    :: Float
     -- ^ Fraction of time to use dictionary vs. synthesize
+  , pKnownAddress :: Float
+    -- ^ The same for addresses, see 'Echidna.Types.Core.addressShare'
   , constants  :: !(Map AbiType (Set AbiValue))
     -- ^ Constants to use, sorted by type: those of the source and learned ones
   , sourceConstants :: !(Map AbiType (Set AbiValue))
@@ -177,6 +179,7 @@ mkGenDict
   -> GenDict
 mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = GenDict
   { pSynthA = mutationChance
+  , pKnownAddress = mutationChance
   , constants = known
   , sourceConstants = known
   , recent = Map.empty
@@ -534,7 +537,8 @@ genAbiValueM' genDict funcName depth t =
                                              <*> (FunctionSelector <$> getRandom)
   in case genDict.valueRule of
     MedusaValues | Just value <- medusaValue genDict t -> value
-    _ -> genWithDict genDict genDict.constants go t
+    _ | AbiAddressType <- t -> genWithDict genDict { pSynthA = genDict.pKnownAddress } genDict.constants go t
+      | otherwise -> genWithDict genDict genDict.constants go t
 
 -- | Given a 'SolSignature', generate a random 'SolCall' with that signature,
 -- possibly with a dictionary.
@@ -585,7 +589,7 @@ calldataLengthOf args = 4 + sum (inTuple <$> args)
 -- two integers, so each one more makes a given pair rarer.
 dictFor :: Core.Rules -> GenDict -> GenDict
 dictFor rules dict = case rules.values of
-  EchidnaValues -> dict
+  EchidnaValues -> dict { pKnownAddress = maybe dict.pKnownAddress (max dict.pKnownAddress) rules.addressShare }
   MedusaValues -> dict
     { valueRule = MedusaValues
     , arithmetic = rules.arithmetic

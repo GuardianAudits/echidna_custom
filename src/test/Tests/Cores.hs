@@ -261,6 +261,12 @@ coreTests = testGroup "Kinds of workers"
       let found = length . filter fst <$> ends
       assertBool ("too few of 7 seeds: " <> show found) $ all (>= 5) found
       assertBool "no sequence began at the state of a kept one" $ all (any $ (> 0) . snd) ends
+  , testCase "an echidna-deep worker takes known addresses more often" $ do
+      let own = AbiAddress 0x1234
+          dict = emptyDict { constants = Map.singleton AbiAddressType (Set.singleton own), pKnownAddress = 0.4 }
+          share rules = length (filter (== own) $ evalRand (replicateM 1000 $ genAbiValueM (dictFor rules dict) AbiAddressType) (mkStdGen 1)) `div` 50
+      assertBool "not two in five" $ share (rulesOf Echidna) `elem` [7, 8]
+      assertBool "not three in four" $ share (rulesOf EchidnaDeep) `elem` [14, 15]
   , testCase "the pool drops the state that was left alone for the longest time" $ do
       (_, vm, _) <- prepare "cores/Cores.sol" "Steps" Hevm id
       let state calls = ofNoPool vm calls

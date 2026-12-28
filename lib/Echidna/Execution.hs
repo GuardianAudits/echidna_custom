@@ -204,8 +204,8 @@ callseqWith coreRun origin publishState vm choices = do
       start = maybe vm0 (resetTxTransientState . (.state)) saved
       before = foldMap (reverse . (.calls)) saved
       stateOf = saved >>= (.leftBy)
-      -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
       way = foldMap (.way) saved
+      -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
       afterStart = if isJust stateOf then drop (length before) else id
   modify' $ \worker -> worker { beganAt = stateOf, storedValues = foldMap (.storedValues) saved }
   -- in a cluster it matters which calls found something, and each failed
