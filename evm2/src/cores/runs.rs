@@ -36,6 +36,9 @@ pub(super) struct Runs {
     other_byte_gas: u64,
     /// After how many calls the questions are asked. 0: only at the end of a run.
     every: Option<u64>,
+    /// The time that a reverted call passed with `warp` and `roll` stays, see `wait_longer`. The
+    /// longest waits that the core chooses, seconds and blocks.
+    keeps_time: Option<[U256; 2]>,
     /// The states that runs begin at, by the core's numbers.
     saved: BTreeMap<u32, (Saved, Block)>,
     open: Option<Open>,
@@ -57,6 +60,8 @@ struct Open {
     why: Vec<(u64, u64)>,
     /// After the last call.
     block: Block,
+    /// Seconds and blocks that the last call passed and that went with it, because it reverted.
+    passed: [U256; 2],
     /// How many of the calls, those before the saved state included, the machine has made.
     made: usize,
     /// `Machine::uses` after that. Nothing: the machine never had a state of this run.
@@ -212,6 +217,12 @@ enum Argument {
 ///    other byte (three words)
 /// 4. after how many calls the invariants are asked (maybe word); 0: only at the end of a run;
 ///    nothing: never
+/// 5. nothing, or the longest waits that the core chooses, seconds and blocks (0, or 1 and two numbers;
+///    missing: nothing). With them the time that a reverted call passed with `warp` and `roll` stays, as
+///    in Foundry (crates/evm/evm/src/executors/mod.rs:870-889): the next call of the run waits for so
+///    long in addition. The core hears nothing of it. Calls that go back have it in their waits, but
+///    not those that lead to a saved state: there it has to be added again. Files of the start corpus
+///    are played as they are.
 ///
 /// Answer: 0.
 #[unsafe(no_mangle)]
@@ -225,6 +236,7 @@ pub unsafe extern "C" fn evm2_core_setup(core: *mut Hosted, input: *const u64, l
             zero_byte_gas: input.u64(),
             other_byte_gas: input.u64(),
             every: maybe_word(&mut input),
+            keeps_time: (!input.is_empty() && input.u64() != 0).then(|| [input.word(), input.word()]),
             saved: BTreeMap::new(),
             open: None,
         });
@@ -556,7 +568,10 @@ impl Working {
         }
         if run.next.is_none() && !run.has_its_calls {
             match self.next().map_err(Halt::Failed)? {
-                Next::Call(call) => {
+                Next::Call(mut call) => {
+                    if self.mail.file().is_none() {
+                        wait_longer(&mut call, run.passed, runs.keeps_time);
+                    }
                     let arguments = self.arguments_of(&call);
                     run.next = Some((call, arguments));
                 }
@@ -597,6 +612,7 @@ impl Working {
         run.made += 1;
         run.why.extend(new.then_some((NEW, made + 1)));
         run.why.extend(order.signs.seen_in_call(&call, &done).then_some((SIGN, made + 1)));
+        run.passed = passed(&block, &done);
         run.block = block_after(block, &done);
         told.drop_states.iter().for_each(|number| drop(runs.saved.remove(number)));
         if let Some(number) = told.save_state {
@@ -650,6 +666,27 @@ fn block_after(block: Block, done: &Done) -> Block {
     if done.stop.is_success() { Block { number: done.number, timestamp: done.timestamp, ..block } } else { block }
 }
 
+/// The time that a reverted call passed.
+fn passed(block: &Block, done: &Done) -> [U256; 2] {
+    if done.stop.is_success() {
+        return Default::default();
+    }
+    [done.timestamp.saturating_sub(block.timestamp), done.number.saturating_sub(block.number)]
+}
+
+/// In hevm that time goes with the call. As a wait of the next one it is part of the sequence, so hevm
+/// can confirm what fails after it. A wait over the limit is from a sequence that was kept with such
+/// time in it, and does not get it again, or it would grow each time that a change of it is kept.
+fn wait_longer(call: &mut Call, passed: [U256; 2], longest: Option<[U256; 2]>) {
+    let Some(longest) = longest else { return };
+    for (wait, (passed, longest)) in [&mut call.wait_seconds, &mut call.wait_blocks].into_iter().zip(passed.into_iter().zip(longest)) {
+        let own = wait.unwrap_or_default();
+        if !passed.is_zero() && own <= longest {
+            *wait = Some(own.wrapping_add(passed));
+        }
+    }
+}
+
 impl Open {
     fn new(start: RunStart, machine: &mut Machine) -> Self {
         Self {
@@ -661,6 +698,7 @@ impl Open {
             asked: false,
             why: Vec::new(),
             block: Block::default(),
+            passed: Default::default(),
             made: 0,
             uses: None,
             seen: OfRun::default(),
@@ -690,20 +728,27 @@ impl Open {
                     (self.block, self.made) = (runs.first, 0);
                 }
             }
+            self.passed = Default::default();
             self.uses = Some(machine.uses);
         }
         let calls = self.start.prefix.iter().chain(self.calls.iter().map(|played| &played.call));
         for call in calls.skip(self.made) {
+            let mut call = call.clone();
+            if self.made < self.start.prefix.len() {
+                wait_longer(&mut call, self.passed, runs.keeps_time);
+            }
             if !machine.has(&call.target)? {
                 return Err(Halt::Refused(NO_CONTRACT.into()));
             }
-            let (block, tx) = (after_wait(self.block, call), runs.transaction(call).0);
+            let (block, tx) = (after_wait(self.block, &call), runs.transaction(&call).0);
             let Ok(result) = catch_unwind(AssertUnwindSafe(|| machine.repeat(block, &tx))) else {
                 replace(machine);
                 return Err(Halt::Refused(BROKE_OFF.into()));
             };
             self.uses = Some(machine.uses);
-            self.block = block_after(block, &result?);
+            let done = result?;
+            self.passed = passed(&block, &done);
+            self.block = block_after(block, &done);
             self.made += 1;
         }
         Ok(())

@@ -72,6 +72,14 @@ struct Campaign {
     books: Books,
     codes: BTreeMap<u64, Bytes>,
     every: Option<u64>,
+    /// With kept time the longest wait, for seconds and blocks.
+    longest: Option<U256>,
+    /// What the last call passed and went with it, see `runs::wait_longer`.
+    passed: [U256; 2],
+    /// This run plays a file of the start corpus, as it is.
+    replays: bool,
+    /// The calls of the runs that came back, as they were made.
+    came_back: Vec<Vec<Call>>,
     /// How often the numbers of the codes started again. What was covered is new for the machine then.
     started_again: u64,
 }
@@ -95,10 +103,10 @@ fn gas_before(call: &Call) -> u64 {
 
 impl Campaign {
     fn new(given: Given, every: Option<u64>) -> Self {
-        Self::on(base(&contract()), given, every)
+        Self::on(base(&contract()), given, every, None)
     }
 
-    fn on(base: Base, given: Given, every: Option<u64>) -> Self {
+    fn on(base: Base, given: Given, every: Option<u64>, longest: Option<U256>) -> Self {
         let worker = Worker::new(base, given);
         let mut out = Writer::default();
         // the same block as in `Worker::input_of`
@@ -106,9 +114,13 @@ impl Campaign {
         out.word(&U256::MAX);
         out.0.extend([GAS, BASE_GAS, 4, 16]);
         maybe(&mut out, every);
+        if let Some(longest) = longest {
+            out.u64(1);
+            [longest; 2].iter().for_each(|most| out.word(most));
+        }
         let set = take(|len| unsafe { runs::evm2_core_setup(worker.core, out.0.as_ptr(), out.0.len(), len) });
         assert_eq!(set, [0]);
-        Self { worker, books: Books::default(), codes: BTreeMap::new(), every, started_again: 0 }
+        Self { worker, books: Books::default(), codes: BTreeMap::new(), every, longest, passed: Default::default(), replays: false, came_back: vec![], started_again: 0 }
     }
 
     /// The same with a start corpus: its second call has a byte too many, so it is no exact encoding.
@@ -130,6 +142,27 @@ impl Campaign {
         // block, sender, target and value come before the gas
         input[36] = GAS - gas_before(call);
         input
+    }
+
+    /// Sets the clock after a call that began at `began`. Gives what goes to the next one.
+    fn after(&mut self, began: (U256, U256), now: (U256, U256), reverted: bool) -> [U256; 2] {
+        (self.worker.block, self.worker.time) = if reverted { began } else { now };
+        if reverted { [now.1 - began.1, now.0 - began.0] } else { Default::default() }
+    }
+
+    /// The call as it is made.
+    fn with_passed(&self, call: &Call) -> Call {
+        let mut call = call.clone();
+        if let Some(longest) = self.longest
+            && !self.replays
+        {
+            for (wait, passed) in [&mut call.wait_seconds, &mut call.wait_blocks].into_iter().zip(self.passed) {
+                if !passed.is_zero() && wait.unwrap_or_default() <= longest {
+                    *wait = Some(wait.unwrap_or_default() + passed);
+                }
+            }
+        }
+        call
     }
 
     /// Whether the question fails now.
@@ -169,9 +202,7 @@ impl Campaign {
         let (reverted, gas_left) = (words.u64() != 0, words.u64());
         // `warp` and `roll` go with a reverted call
         let now = (words.word(), words.word());
-        if !reverted {
-            (self.worker.block, self.worker.time) = now;
-        }
+        self.passed = self.after((self.worker.block, self.worker.time), now, reverted);
         let output = words.bytes();
         let logs = many(words, |words| {
             words.address();
@@ -246,17 +277,17 @@ impl Campaign {
     /// Gives the machine the state after these calls, without a trace.
     fn go_to(&mut self, before: &[Call]) {
         (self.worker.block, self.worker.time) = (U256::ZERO, U256::ZERO);
+        self.passed = Default::default();
         unsafe { evm2_machine_reset(self.worker.machine, std::ptr::null(), 0) };
         for call in before {
-            let input = self.input(call);
+            let input = self.input(&self.with_passed(call));
             let (block, tx, _) = read_call(reader_of(&input));
             let done = unsafe { &mut *self.worker.machine }.repeat(block, &tx);
             // of a call that evm2 refuses hevm says that it reverted
-            if let Ok(done) = done
-                && done.stop.is_success()
-            {
-                (self.worker.block, self.worker.time) = (done.number, done.timestamp);
-            }
+            self.passed = match done {
+                Ok(done) => self.after((block.number, block.timestamp), (done.number, done.timestamp), !done.stop.is_success()),
+                Err(_) => Default::default(),
+            };
         }
     }
 
@@ -268,8 +299,11 @@ impl Campaign {
             words.u64();
         }
         let before = many(words, read_core_call);
+        self.replays = words.u64() == 1;
         self.go_to(&before);
-        self.go_on(Vec::new(), None)
+        let calls = self.go_on(Vec::new(), None);
+        self.replays = false;
+        calls
     }
 
     /// The rest of a run. `next`: a call that the core gave already, and whether it is exact.
@@ -285,7 +319,7 @@ impl Campaign {
                         self.books.runs += 1;
                         return calls;
                     }
-                    next => (read_core_call(&mut reader_of(&next[1..])), next.last() == Some(&1)),
+                    next => (self.with_passed(&read_core_call(&mut reader_of(&next[1..]))), next.last() == Some(&1)),
                 },
             };
             let input = self.input(&call);
@@ -294,6 +328,7 @@ impl Campaign {
                 // hevm says that it reverted
                 assert_eq!(self.worker.tell_plain(1)[0], 0);
                 self.books.refused.push((self.books.runs, made + 1));
+                self.passed = Default::default();
                 End { reverted: true, gas_used: 0, output: Bytes::new() }
             } else {
                 self.book(made + 1, &call, exact, &answer)
@@ -388,6 +423,7 @@ impl Campaign {
             return (4, vec![]);
         }
         self.ask_at_the_end(calls.len() as u64);
+        self.came_back.push(calls.into_iter().map(|(call, ..)| call).collect());
         self.books.runs += 1;
         self.take_counts();
 
@@ -594,7 +630,7 @@ fn what_a_live_chain_has_is_learned_on_the_way() {
     live.live = true;
     live.accounts.values_mut().for_each(|account| account.complete = false);
     for every in [None, Some(1)] {
-        let (mut plain, mut whole) = (Campaign::new(USUAL, every), Campaign::on(live_copy(&live), USUAL, every));
+        let (mut plain, mut whole) = (Campaign::new(USUAL, every), Campaign::on(live_copy(&live), USUAL, every, None));
         (0..50).for_each(|_| drop(plain.step_by_step()));
         let mut reasons = BTreeSet::new();
         while whole.books.runs < 50 {
@@ -663,6 +699,66 @@ fn a_run_goes_back_when_the_machine_forgot_what_it_reached() {
             assert_eq!(why[0], (5, 1));
             assert_eq!(campaign.books.calls, calls + DEPTH);
             return;
+        }
+    }
+}
+
+/// `set(uint256 a, address)` keeps the time in slot 0 if `a & 1` is 0, and then fails if `a & 4` is 4 and
+/// the block is later than 100,000. Otherwise it moves the block 100,000 ahead, also the time if `a & 2`
+/// is 0, and reverts. The question fails if slot 0 is later than 100,000. The longest wait is 50, so that
+/// nothing fails without the time of the reverted calls.
+fn clock() -> Vec<u8> {
+    hex!("36600511609d576004358060011615607f5780600216604a5763e5d6bf0260e01b5f52620186a042016004525f5f60245f5f737109709ecfa91a80626ff3989d68f67f5b1dd12d5af1505b631f7b4f3060e01b5f52620186a043016004525f5f60245f5f737109709ecfa91a80626ff3989d68f67f5b1dd12d5af1505f5ffd5b425f5560021c600116620186a0431116609457005b60075f5fa15f5ffd5b620186a05f541160a957005b60075f5fa100").to_vec()
+}
+
+/// The next call begins after the time that a reverted one passed, on both paths and also in a run that
+/// begins at a saved state, that is brought back, or that goes back.
+#[test]
+fn the_time_of_reverted_calls_stays() {
+    for (saved_states, every, longest) in [(false, Some(1), Some(50)), (true, Some(1), Some(50)), (true, Some(0), Some(50)), (true, Some(1), None)] {
+        let new = || {
+            let mut campaign = Campaign::on(base(&clock()), Given { saved_states, longest_wait: Some(50), ..USUAL }, every, longest.map(U256::from));
+            if longest.is_some() {
+                // from an older campaign: the first call reverts, and the wait of the second one has its time
+                let file = [(3, 0), (2, 100_010), (0, 0), (1, 100_020), (4, 100_030)].map(|(a, wait)| {
+                    let arguments = DynSolValue::Tuple(vec![DynSolValue::Uint(U256::from(a), 256), DynSolValue::Address(TARGET)]);
+                    let calldata = [&selector(SET)[..], &arguments.abi_encode_params()].concat().into();
+                    Call { calldata, wait_blocks: Some(U256::from(wait)), ..question() }
+                });
+                assert_eq!(campaign.worker.import(&file), [0, 1]);
+            }
+            campaign
+        };
+        let mut plain = new();
+        let runs: Vec<_> = (0..RUNS).map(|_| plain.step_by_step()).collect();
+        plain.take_counts();
+        let kinds: BTreeSet<_> = plain.books.failures.iter().map(|(_, _, kind)| *kind).collect();
+        assert_eq!(kinds, longest.map_or(BTreeSet::new(), |_| BTreeSet::from(["call", "question"])));
+        // some calls in a row that revert, each one leaves its time
+        let long = |call: &Call| call.wait_blocks.is_some_and(|wait| wait > U256::from(100_000));
+        assert_eq!(runs.iter().any(|calls| calls.windows(2).any(|two| two.iter().all(long))), longest.is_some());
+
+        for (milliseconds, compare, turns) in [(None, false, false), (Some(0), false, false), (None, true, false), (None, false, true)] {
+            let mut whole = new();
+            let mut batches = 0;
+            while whole.books.runs < RUNS {
+                // A state that the other path saw is not in Rust: the calls that lead there are made again.
+                if turns && whole.books.runs / 20 % 2 == 0 {
+                    whole.step_by_step();
+                    continue;
+                }
+                let left = if turns { 1 } else { (RUNS - whole.books.runs) * (DEPTH + 1) };
+                whole.batch(milliseconds, Some(left), None, compare);
+                batches += 1;
+                // the run that is open has to be brought back
+                if batches % 3 == 1 {
+                    unsafe { evm2_machine_reset(whole.worker.machine, std::ptr::null(), 0) };
+                }
+            }
+            whole.take_counts();
+            assert_eq!(whole.worker.stats(), plain.worker.stats());
+            assert_eq!(whole.books, plain.books);
+            assert!(!compare || whole.came_back == runs);
         }
     }
 }
