@@ -167,7 +167,11 @@ impl Campaign {
 
     /// Whether the question fails now.
     fn ask(&mut self, call: u64) {
-        let mut input = Writer(self.worker.input_of(&question(), 0)[..32].to_vec());
+        let late = self.with_passed(&question());
+        let mut input = Writer::default();
+        input.word(&(self.worker.block + late.wait_blocks.unwrap_or_default()));
+        input.word(&(self.worker.time + late.wait_seconds.unwrap_or_default()));
+        input.0.extend(&self.worker.input_of(&question(), 0)[8..32]);
         input.u64(GAS);
         input.word(&U256::ZERO);
         input.u64(1);
@@ -183,7 +187,8 @@ impl Campaign {
 
     /// After a call, the one with this number.
     fn ask_if_due(&mut self, made: u64, call: &Call, end: &End) {
-        let same = end.reverted && call.wait_seconds.is_none() && call.wait_blocks.is_none();
+        let passed = self.longest.is_some() && !self.replays && self.passed != [U256::ZERO; 2];
+        let same = end.reverted && !passed && call.wait_seconds.is_none() && call.wait_blocks.is_none();
         if self.every.is_some_and(|every| every > 0 && made % every == 0) && !(self.every == Some(1) && same) {
             self.ask(made);
         }
@@ -402,6 +407,8 @@ impl Campaign {
         let news = |books: &Books| books.covered.len() + books.jumps.len() + books.endings.len();
         let mut new = BTreeSet::new();
         self.books.runs = old.runs;
+        // only `the_time_of_reverted_calls_stays` needs to know, and its file is played first
+        self.replays = self.longest.is_some() && old.runs == 0;
         (self.books.covered, self.books.jumps, self.books.endings) = (old.covered.clone(), old.jumps.clone(), old.endings.clone());
         self.go_to(&before);
         for (number, (call, exact, end)) in (1..).zip(&calls) {
@@ -415,6 +422,7 @@ impl Campaign {
             self.ask_if_due(number, call, end);
         }
         if answer[0] == 4 {
+            assert!(!self.replays);
             assert!(why.is_empty() && words.is_empty());
             self.go_on(calls.into_iter().map(|(call, ..)| call).collect(), next);
             self.take_counts();
@@ -423,6 +431,7 @@ impl Campaign {
             return (4, vec![]);
         }
         self.ask_at_the_end(calls.len() as u64);
+        self.replays = false;
         self.came_back.push(calls.into_iter().map(|(call, ..)| call).collect());
         self.books.runs += 1;
         self.take_counts();
@@ -705,10 +714,11 @@ fn a_run_goes_back_when_the_machine_forgot_what_it_reached() {
 
 /// `set(uint256 a, address)` keeps the time in slot 0 if `a & 1` is 0, and then fails if `a & 4` is 4 and
 /// the block is later than 100,000. Otherwise it moves the block 100,000 ahead, also the time if `a & 2`
-/// is 0, and reverts. The question fails if slot 0 is later than 100,000. The longest wait is 50, so that
+/// is 0, and reverts. The question fails if slot 0 is later than 100,000 or it
+/// is later than 250,000 now. The longest wait is 50, so that
 /// nothing fails without the time of the reverted calls.
 fn clock() -> Vec<u8> {
-    hex!("36600511609d576004358060011615607f5780600216604a5763e5d6bf0260e01b5f52620186a042016004525f5f60245f5f737109709ecfa91a80626ff3989d68f67f5b1dd12d5af1505b631f7b4f3060e01b5f52620186a043016004525f5f60245f5f737109709ecfa91a80626ff3989d68f67f5b1dd12d5af1505f5ffd5b425f5560021c600116620186a0431116609457005b60075f5fa15f5ffd5b620186a05f541160a957005b60075f5fa100").to_vec()
+    hex!("36600511609d576004358060011615607f5780600216604a5763e5d6bf0260e01b5f52620186a042016004525f5f60245f5f737109709ecfa91a80626ff3989d68f67f5b1dd12d5af1505b631f7b4f3060e01b5f52620186a043016004525f5f60245f5f737109709ecfa91a80626ff3989d68f67f5b1dd12d5af1505f5ffd5b425f5560021c600116620186a0431116609457005b60075f5fa15f5ffd5b620186a05f54116203d09042111760b057005b60075f5fa100").to_vec()
 }
 
 /// The next call begins after the time that a reverted one passed, on both paths and also in a run that

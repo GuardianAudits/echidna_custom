@@ -60,7 +60,10 @@ struct Open {
     why: Vec<(u64, u64)>,
     /// After the last call.
     block: Block,
-    /// Seconds and blocks that the last call passed and that went with it, because it reverted.
+    /// With `Runs::keeps_time`, but not where a file of the start corpus is played.
+    keeps_time: Option<[U256; 2]>,
+    /// Seconds and blocks that the last call passed and that went with it, because it reverted. The next
+    /// call waits for so long in addition, and until then it is that much later for the questions.
     passed: [U256; 2],
     /// How many of the calls, those before the saved state included, the machine has made.
     made: usize,
@@ -220,7 +223,7 @@ enum Argument {
 /// 5. nothing, or the longest waits that the core chooses, seconds and blocks (0, or 1 and two numbers;
 ///    missing: nothing). With them the time that a reverted call passed with `warp` and `roll` stays, as
 ///    in Foundry (crates/evm/evm/src/executors/mod.rs:870-889): the next call of the run waits for so
-///    long in addition. The core hears nothing of it. Calls that go back have it in their waits, but
+///    long in addition, and questions before it are asked at that time. The core hears nothing of it. Calls that go back have it in their waits, but
 ///    not those that lead to a saved state: there it has to be added again. Files of the start corpus
 ///    are played as they are.
 ///
@@ -516,7 +519,9 @@ impl Working {
                 None => {
                     // Haskell was told so at the end of the last batch. No call of a run does it.
                     machine.seen().before_call();
-                    Open::new(self.begin(), machine)
+                    let start = self.begin();
+                    let keeps_time = runs.keeps_time.filter(|_| self.mail.file().is_none());
+                    Open::new(start, keeps_time, machine)
                 }
             };
             match self.step(&mut run, runs, machine, order) {
@@ -569,9 +574,7 @@ impl Working {
         if run.next.is_none() && !run.has_its_calls {
             match self.next().map_err(Halt::Failed)? {
                 Next::Call(mut call) => {
-                    if self.mail.file().is_none() {
-                        wait_longer(&mut call, run.passed, runs.keeps_time);
-                    }
+                    run.wait_longer(&mut call);
                     let arguments = self.arguments_of(&call);
                     run.next = Some((call, arguments));
                 }
@@ -612,7 +615,7 @@ impl Working {
         run.made += 1;
         run.why.extend(new.then_some((NEW, made + 1)));
         run.why.extend(order.signs.seen_in_call(&call, &done).then_some((SIGN, made + 1)));
-        run.passed = passed(&block, &done);
+        run.passed = run.passed_in(&block, &done);
         run.block = block_after(block, &done);
         told.drop_states.iter().for_each(|number| drop(runs.saved.remove(number)));
         if let Some(number) = told.save_state {
@@ -666,29 +669,8 @@ fn block_after(block: Block, done: &Done) -> Block {
     if done.stop.is_success() { Block { number: done.number, timestamp: done.timestamp, ..block } } else { block }
 }
 
-/// The time that a reverted call passed.
-fn passed(block: &Block, done: &Done) -> [U256; 2] {
-    if done.stop.is_success() {
-        return Default::default();
-    }
-    [done.timestamp.saturating_sub(block.timestamp), done.number.saturating_sub(block.number)]
-}
-
-/// In hevm that time goes with the call. As a wait of the next one it is part of the sequence, so hevm
-/// can confirm what fails after it. A wait over the limit is from a sequence that was kept with such
-/// time in it, and does not get it again, or it would grow each time that a change of it is kept.
-fn wait_longer(call: &mut Call, passed: [U256; 2], longest: Option<[U256; 2]>) {
-    let Some(longest) = longest else { return };
-    for (wait, (passed, longest)) in [&mut call.wait_seconds, &mut call.wait_blocks].into_iter().zip(passed.into_iter().zip(longest)) {
-        let own = wait.unwrap_or_default();
-        if !passed.is_zero() && own <= longest {
-            *wait = Some(own.wrapping_add(passed));
-        }
-    }
-}
-
 impl Open {
-    fn new(start: RunStart, machine: &mut Machine) -> Self {
+    fn new(start: RunStart, keeps_time: Option<[U256; 2]>, machine: &mut Machine) -> Self {
         Self {
             start,
             calls: Vec::new(),
@@ -698,6 +680,7 @@ impl Open {
             asked: false,
             why: Vec::new(),
             block: Block::default(),
+            keeps_time,
             passed: Default::default(),
             made: 0,
             uses: None,
@@ -707,10 +690,32 @@ impl Open {
         }
     }
 
+    /// The time that a call passed if it reverted and the time stays.
+    fn passed_in(&self, block: &Block, done: &Done) -> [U256; 2] {
+        if self.keeps_time.is_none() || done.stop.is_success() {
+            return Default::default();
+        }
+        [done.timestamp.saturating_sub(block.timestamp), done.number.saturating_sub(block.number)]
+    }
+
+    /// In hevm that time goes with the call. As a wait of the next one it is part of the sequence, so hevm
+    /// can confirm what fails after it. A wait over the limit is from a sequence that was kept with such
+    /// time in it, and does not get it again, or it would grow each time that a change of it is kept.
+    fn wait_longer(&self, call: &mut Call) {
+        let Some(longest) = self.keeps_time else { return };
+        let waits = [&mut call.wait_seconds, &mut call.wait_blocks];
+        for (wait, (passed, longest)) in waits.into_iter().zip(self.passed.into_iter().zip(longest)) {
+            let own = wait.unwrap_or_default();
+            if !passed.is_zero() && own <= longest {
+                *wait = Some(own.wrapping_add(passed));
+            }
+        }
+    }
+
     /// The last call reverted and there was no wait before it, so the state is that before the call.
     fn is_as_before(&self) -> bool {
         let waited = |call: &Call| [call.wait_seconds, call.wait_blocks].iter().flatten().any(|wait| !wait.is_zero());
-        self.calls.last().is_some_and(|last| last.reverted && !waited(&last.call))
+        self.calls.last().is_some_and(|last| last.reverted && !waited(&last.call)) && self.passed == [U256::ZERO; 2]
     }
 
     /// Gives the machine the state of this run if it has another one: a saved one if there is one, and
@@ -735,7 +740,7 @@ impl Open {
         for call in calls.skip(self.made) {
             let mut call = call.clone();
             if self.made < self.start.prefix.len() {
-                wait_longer(&mut call, self.passed, runs.keeps_time);
+                self.wait_longer(&mut call);
             }
             if !machine.has(&call.target)? {
                 return Err(Halt::Refused(NO_CONTRACT.into()));
@@ -747,7 +752,7 @@ impl Open {
             };
             self.uses = Some(machine.uses);
             let done = result?;
-            self.passed = passed(&block, &done);
+            self.passed = self.passed_in(&block, &done);
             self.block = block_after(block, &done);
             self.made += 1;
         }
@@ -759,9 +764,11 @@ impl Open {
         if self.asked || !self.why.is_empty() && !order.compare {
             return Ok(());
         }
+        let [seconds, blocks] = self.passed;
+        let block = Block { timestamp: self.block.timestamp + seconds, number: self.block.number + blocks, ..self.block };
         let mut sign = false;
         for questions in &mut order.questions {
-            sign |= questions.ask(machine, &self.block, &order.signs)?;
+            sign |= questions.ask(machine, &block, &order.signs)?;
         }
         self.asked = true;
         self.why.extend(sign.then_some((QUESTION, self.calls.len() as u64)));
