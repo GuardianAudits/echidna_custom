@@ -5,7 +5,7 @@
 //!   does it before the others begin (`WorkerCorpusSeed`, crates/evm/evm/src/executors/corpus.rs:452),
 //!   and the files are dealt out afterwards. Here the workers replay them together, and each worker
 //!   gets all of them. Nobody waits: a worker that finds no file left begins with its own runs, and
-//!   takes in the rest when it is there.
+//!   takes in the rest when it is there. After the first `AT_ONCE` files every second run is its own.
 //! - What they find later. This is ours: the workers of forge pass on their finds when they test one
 //!   function (`WorkerCorpus::sync`, the same file, 1923), but not in invariant tests.
 use alloy_primitives::B256;
@@ -21,6 +21,10 @@ const MOST: usize = 1000;
 /// How often a file is begun. One that never came to its end is kept without having been replayed,
 /// so that it is neither lost nor stops one worker after the other.
 const TRIES: usize = 2;
+
+/// So many files are replayed one after the other. From then on a worker replays a file at most
+/// every second run, because a large start corpus of a slow suite takes far longer than these.
+pub const AT_ONCE: usize = 200;
 
 #[derive(Default)]
 pub struct Exchange(Mutex<Shared>);
@@ -107,6 +111,8 @@ pub struct Mail {
     read: usize,
     /// The file that it replays now.
     file: Option<File>,
+    /// It left the next file for later, and makes a run of its own.
+    file_later: bool,
     /// Whether it passes on what it finds and gets what others find.
     finds: bool,
     pub sent: u64,
@@ -121,7 +127,7 @@ impl Mail {
         shared.inboxes.resize_with(count, || Inbox { open: true, ..Default::default() });
         shared.inboxes[worker].open = finds;
         drop(shared);
-        Self { exchange, worker, read: 0, file: None, finds, sent: 0, received: 0 }
+        Self { exchange, worker, read: 0, file: None, file_later: false, finds, sent: 0, received: 0 }
     }
 
     /// Takes a file to be replayed, unless another worker brought it before. A file of the start
@@ -135,9 +141,11 @@ impl Mail {
         }
     }
 
-    /// Begins with the next file, if one is left.
+    /// Begins with the next file, if one is left and it is not the turn of an own run.
     pub fn take_file(&mut self) -> bool {
-        self.file = self.exchange.shared().waiting.pop_front();
+        let mut shared = self.exchange.shared();
+        self.file_later = !self.file_later && shared.done.len() >= AT_ONCE;
+        self.file = if self.file_later { None } else { shared.waiting.pop_front() };
         self.file.is_some()
     }
 

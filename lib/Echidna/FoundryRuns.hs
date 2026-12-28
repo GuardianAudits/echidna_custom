@@ -83,14 +83,16 @@ foundryTurn callback vm core testLimit = do
 -- call, when the core failed before.
 foundryRun
   :: Fuzzing m
-  => m () -> VM Concrete -> SequenceOrigin -> FoundryCore
+  => m () -> VM Concrete
+  -> SequenceOrigin -- ^ of a run that replays a start file. Between those it makes runs of its own
+  -> FoundryCore
   -> [FilePath] -- ^ the start files, if it can be the replay of one
   -> m Bool
 foundryRun callback vm origin core files = liftIO (beginRun core) >>= \case
   Nothing -> pure False
   Just start -> do
     modify' $ \worker -> worker { startFile = (files !?) =<< start.file }
-    void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core) (timeLeft core)) origin callback vm $ repeat $ liftIO $ nextCall core
+    void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core) (timeLeft core)) (maybe Generated (const origin) start.file) callback vm $ repeat $ liftIO $ nextCall core
     liftIO $ endRun core
     modify' $ \worker -> worker { startFile = Nothing }
     True <$ noteNumbers core

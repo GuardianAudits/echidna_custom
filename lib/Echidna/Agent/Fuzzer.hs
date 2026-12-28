@@ -428,8 +428,8 @@ replayAsRuns callback vm core corpus = do
   runFiles
   replayCorpusWith vm (\txs -> callseqWithStateFlush callback vm txs True >> shrinkOwn) (shareOf core $ fst <$> refused)
   where
-  -- A worker that finds no file left while others still run theirs already
-  -- makes calls of its own.
+  -- A worker already makes runs of its own here, when others still run the last files
+  -- and between two files of a large corpus.
   runFiles = do
     left <- gets $ maybe 0 (.filesLeft) . (.coreNumbers)
     when (left > 0) $ do

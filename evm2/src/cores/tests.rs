@@ -1,6 +1,6 @@
 //! Tests through the C functions, used as Echidna uses them.
 use super::*;
-use crate::{Account, ffi::*};
+use crate::{Account, exchange::AT_ONCE, ffi::*};
 use foundry_core::Found;
 use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::hex;
@@ -692,6 +692,39 @@ fn load(base: &Base, workers: &mut [Worker; 2], together: bool) -> usize {
 fn goes_on(worker: &mut Worker) -> (Vec<Vec<Call>>, Vec<u64>) {
     let runs = (0..500).map(|_| worker.whole_run()).collect();
     (runs, worker.stats()[..9].to_vec())
+}
+
+/// A large start corpus does not keep the workers from runs of their own, and is still replayed once.
+#[test]
+fn a_large_start_corpus_leaves_every_second_run_to_the_worker() {
+    let mut maker = Worker::new(base(&sum_and_more()), Given { seed: 7, ..USUAL });
+    let mut files: Vec<Vec<Call>> = Vec::new();
+    while files.len() < AT_ONCE + 20 {
+        let file = maker.whole_run();
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let base = Arc::new(base(&sum_and_more()));
+    let mut workers = campaign(&base, Given { exchange: Some(0), ..USUAL });
+    workers.iter_mut().for_each(|worker| files.iter().for_each(|file| assert_eq!(worker.import(file), [0, 1])));
+    // The first worker alone, and then both in turn.
+    let mut replays = |worker: &mut Worker| {
+        worker.begin();
+        let replays = worker.working().mail.file().is_some();
+        while worker.step().is_some() {}
+        assert_eq!(worker.end()[0], 0);
+        replays
+    };
+    assert!((0..AT_ONCE).all(|_| replays(&mut workers[0])));
+    for _ in 0..10 {
+        assert_eq!(workers.each_mut().map(&mut replays), [false; 2]);
+        assert_eq!(workers.each_mut().map(&mut replays), [true; 2]);
+    }
+    assert_eq!(base.exchange.files_waiting(), 0);
+    assert!((0..4).all(|_| !workers.each_mut().map(&mut replays).contains(&true)));
+    let all = files.len() as u64;
+    assert_eq!(workers.each_mut().map(Worker::files_left), [[0, all]; 2]);
 }
 
 /// Files are shared out, and yet every worker goes on as if it had replayed all of them itself.
