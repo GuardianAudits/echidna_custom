@@ -225,6 +225,9 @@ data Env = Env
   , coverageSlots :: Vector CovSlot
   -- | The extra slot used for deployment-time coverage, outside any agent.
   , deploymentSlot :: CovSlot
+  -- | Until setUp has ended, when there are 'Foundry' workers: the storage slots
+  -- that were read, with their contract. See 'Echidna.Solidity.loadSpecified'
+  , slotsRead :: Maybe (IORef (Set (Addr, W256)))
 
   , slitherInfo :: Maybe SlitherInfo
   , codehashMap :: CodehashMap

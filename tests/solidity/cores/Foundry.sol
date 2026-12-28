@@ -245,3 +245,25 @@ contract Addresses {
 
     function which(bool first) external view returns (Child) { return first ? one : two; }
 }
+
+// slot 0 is read, slot 1 is read by a call that reverts, slot 2 is written, slot 3 is not used
+contract Slots {
+    uint256 read;
+    uint256 readInVain;
+    uint256 written;
+    uint256 unused;
+
+    function look() external returns (uint256) { written = 7; return read; }
+    function lookInVain() external view { if (readInVain == 0) revert(); }
+    function useAll() external { unused = 1; }
+}
+
+contract ReadsSlots {
+    constructor() {
+        Slots slots = new Slots();
+        slots.look();
+        try slots.lookInVain() { } catch { }
+    }
+
+    function act(uint256 x) external pure { assert(x != 5); }
+}

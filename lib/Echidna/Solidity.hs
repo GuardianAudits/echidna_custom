@@ -9,6 +9,7 @@ import Control.Monad.ST (stToIO)
 import Control.Monad.State (runStateT)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
+import Data.IORef (newIORef, readIORef)
 import Data.List (find, mapAccumL, partition, isSuffixOf, sort, (\\))
 import Data.List.NonEmpty (NonEmpty((:|)))
 import Data.List.NonEmpty qualified as NE
@@ -50,6 +51,7 @@ import Echidna.SourceAnalysis.Slither
 import Echidna.Test (createTests, isAssertionMode, isPropertyMode, isFoundryMode, isOptimizationMode)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Core qualified as Core
 import Echidna.Types.Signature
   (isInvariant, ContractName, SolSignature, SignatureMap, FunctionName)
 import Echidna.Types.Solidity
@@ -251,6 +253,9 @@ abiOf pref solcContract =
 -- testing and extract an ABI and list of tests. Throws exceptions if anything returned doesn't look
 -- usable for Echidna. NOTE: Contract names passed to this function should be prefixed by the
 -- filename their code is in, plus a colon.
+--
+-- Foundry workers take keys and values of the storage as arguments. In Foundry a slot that
+-- was only read, and is zero, belongs to the state as well, so for them it is added here.
 loadSpecified
   :: Env
   -> SolcContract
@@ -274,7 +279,10 @@ loadSpecified env mainContract cs = do
   -- Select libraries
   ls <- mapM (chooseContract cs . Just . T.pack) solConf.solcLibs
 
-  flip runReaderT env $ do
+  noted <- if Core.Foundry `elem` env.cfg.campaignConf.cores then Just <$> newIORef mempty else pure Nothing
+  let addSlotsRead = maybe pure (\ref vm' -> (`withSlots` vm') <$> liftIO (readIORef ref)) noted
+
+  flip runReaderT env { slotsRead = noted } $ do
     -- library deployment
     vm0 <- deployContracts (zip [addrLibrary ..] ls) solConf.deployer blank
 
@@ -329,11 +337,22 @@ loadSpecified env mainContract cs = do
     case vm4.result of
       Just (VMFailure _) -> throwM $ SetUpCallFailed $
         applyAnsiColor env.useColor (showTraceTree env.dapp vm4)
-      _ -> pure vm4
+      _ -> addSlotsRead vm4
 
   where
     setUpFunction = ("setUp", [])
     is_testFunction = ("IS_TEST", [])
+
+-- | With these slots, zero where nothing was stored. Not those of a live chain: what
+-- is missing there is not known.
+withSlots :: Set (Addr, W256) -> VM Concrete -> VM Concrete
+withSlots slots = #env % #contracts %~ Map.mapWithKey add
+  where
+    byContract :: Map (Expr EAddr) (Map W256 W256)
+    byContract = Map.fromListWith Map.union [ (LitAddr addr, Map.singleton slot 0) | (addr, slot) <- Set.toList slots ]
+    add addr contract = case (Map.lookup addr byContract, contract.storage) of
+      (Just zeros, ConcreteStore stored) | not contract.external -> contract & #storage .~ ConcreteStore (Map.union stored zeros)
+      _ -> contract
 
 
 selectMainContract

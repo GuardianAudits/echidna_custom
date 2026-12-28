@@ -25,12 +25,13 @@ import Control.Monad.ST (ST, stToIO, RealWorld)
 import Control.Monad.State.Strict (MonadState(get, put), StateT(..), execState, MonadIO(liftIO), gets, modify', execStateT)
 import Data.Bits
 import Data.ByteString qualified as BS
-import Data.IORef (atomicModifyIORef', readIORef, newIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', readIORef, newIORef, writeIORef)
 import Data.Primitive.PrimArray (indexPrimArray)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, fromJust, isJust, isNothing)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Primitive.PrimVar (atomicReadInt, fetchAddInt)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Vector qualified as V
 import Optics.Core
@@ -290,8 +291,25 @@ execTxOrThrow
   -> Tx
   -> m (VMResult Concrete, VM Concrete)
 execTxOrThrow vm tx = do
-  (res, vm') <- runStateT (execTxWith (fromEVM (exec hevmSettings)) tx) (resetTxTransientState vm)
+  noted <- asks (.slotsRead)
+  (res, vm') <- runStateT (execTxWith (maybe (fromEVM (exec hevmSettings)) execNoting noted) tx) (resetTxTransientState vm)
   pure (res, clearTxBookkeeping vm')
+  where
+  -- the same as EVM.exec
+  execNoting noted = get >>= \now -> case now.result of
+    Just r -> pure r
+    Nothing -> liftIO (noteSlot noted now) >> fromEVM (exec1 hevmSettings) >> execNoting noted
+
+-- | Note the storage slot that the next instruction reads, if it is an SLOAD.
+noteSlot :: IORef (Set.Set (Addr, W256)) -> VM Concrete -> IO ()
+noteSlot noted vm = case (vm.state.contract, vm.state.stack) of
+  (LitAddr addr, Lit slot : _) | instruction == Just 0x54 -> modifyIORef' noted $ Set.insert (addr, slot)
+  _ -> pure ()
+  where
+  instruction = case vm.state.code of
+    RuntimeCode (ConcreteRuntimeCode code) -> BS.indexMaybe code vm.state.pc
+    InitCode code _ -> BS.indexMaybe code vm.state.pc
+    _ -> Nothing
 
 resetTxTransientState :: VM Concrete -> VM Concrete
 resetTxTransientState vm =
@@ -524,7 +542,10 @@ execTxInHevm observe slot tx = do
 
       -- | Execute one instruction on the EVM
       stepVM :: VM Concrete -> IO (VM Concrete)
-      stepVM = stToIO . execStateT (exec1 hevmSettings)
+      stepVM = case env.slotsRead of
+        Nothing -> step
+        Just noted -> \vm -> noteSlot noted vm >> step vm
+      step = stToIO . execStateT (exec1 hevmSettings)
 
 -- | Add current location to the CoverageMap
 addCoverage

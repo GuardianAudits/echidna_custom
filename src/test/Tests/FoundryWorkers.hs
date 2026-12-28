@@ -25,7 +25,8 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
 import EVM.ABI (AbiType(..), AbiValue(..))
-import EVM.Types (Addr, Expr(ConcreteBuf), VM, VMResult(VMSuccess), VMType(Concrete))
+import EVM.Types (Addr, Expr(ConcreteBuf, ConcreteStore), VM, VMResult(VMSuccess), VMType(Concrete))
+import EVM.Types qualified as Evm (Contract(..), Env(..), VM(..))
 
 import Echidna (loadInitialCorpus)
 import Echidna.ABI (GenDict(..))
@@ -168,6 +169,11 @@ foundryWorkerTests = testGroup "Foundry workers"
         assertBool "something is not covered" $ points >= points' && edges >= edges'
       ((.files) <$> state.coreNumbers, (.filesLeft) <$> state.coreNumbers) @?= (Just $ length corpus, Just 0)
       assertBool "nothing was kept" $ maybe False ((> 1) . (.sequences)) state.coreNumbers
+  , withCores "slots that setUp only read belong to the state of foundry workers" $
+      forM_ [(True, Foundry, [0, 1, 2]), (False, Foundry, [0, 1, 2]), (True, Echidna, [2])] $ \(coverageEnabled, kind, slots) -> do
+        (_, vm, _) <- prepare "cores/Foundry.sol" "ReadsSlots" FastEvm $ \conf -> (alone kind conf) { coverageEnabled }
+        sort [ Map.toList stored | contract <- Map.elems vm.env.contracts, ConcreteStore stored <- [contract.storage], Map.size stored > 0 ]
+          @?= [[ (slot, if slot == 2 then 7 else 0) | slot <- slots ]]
   , withCores "all workers get the start corpus, and later finds only with foundrySharesFinds" $ do
       (found, _) <- fuzzed "Planted" 3 10000 id
       corpus <- map snd . toList <$> readIORef found.foundryCorpusRef

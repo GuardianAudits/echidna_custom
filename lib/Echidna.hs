@@ -209,7 +209,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
              , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, invariantRefs, world
              , hitCountBudget, hitCountUsed
-             , coverageSlots, deploymentSlot
+             , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor
              , evm2
              , hevmQueue = Nothing
