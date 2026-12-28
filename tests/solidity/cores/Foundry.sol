@@ -267,3 +267,42 @@ contract ReadsSlots {
 
     function act(uint256 x) external pure { assert(x != 5); }
 }
+
+// Reverted calls pass time, later ones find it. evm2 can run all of it.
+contract Passing {
+    address constant vm = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    uint256 immutable start = block.timestamp;
+    uint256 immutable first = block.number;
+    uint256 last = block.timestamp;
+    uint256 seen;
+
+    function set(string memory cheat, uint256 to) internal {
+        (bool done, ) = vm.call(abi.encodeWithSignature(cheat, to));
+        assert(done);
+    }
+    function ahead() external {
+        set("warp(uint256)", block.timestamp + 100);
+        set("roll(uint256)", block.number + 1000);
+        revert();
+    }
+    // longer than the longest wait
+    function jump() external { set("warp(uint256)", block.timestamp + 1000 days); revert(); }
+    function climb() external { set("roll(uint256)", block.number + 1e9); revert(); }
+    // the call that sets the time is the one that fails
+    function lastOne(uint256 x) external {
+        set("warp(uint256)", block.timestamp + 500 days);
+        if (x % 7 == 3) assert(block.timestamp < start + 1400 days);
+        revert();
+    }
+    function save() external { seen = block.timestamp; last = block.timestamp; }
+    function late() external { assert(block.timestamp < start + 900 days); last = block.timestamp; }
+    function high() external view { assert(block.number < first + 1e9); }
+    // only after three jumps in a row
+    function row() external {
+        if (block.timestamp >= last + 2900 days) assert(false);
+        last = block.timestamp;
+    }
+    // a state that a late call left, and the time itself
+    function invariant_seen() external view { assert(seen < start + 1900 days); }
+    function invariant_now() external view { assert(block.timestamp < start + 6000 days); }
+}

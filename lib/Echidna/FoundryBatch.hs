@@ -111,6 +111,9 @@ setUpRuns env vm foundry = void $
   input = blockWords vm.block . (env.cfg.txConf.txGas :)
     . (fees.g_transaction :) . (fees.g_txdatazero :) . (fees.g_txdatanonzero :)
     . optional word (Just conf.foundryCheckInterval)
+    -- the longest waits, if the time of a reverted call is kept
+    . optional (\(time, blocks) -> num time . num blocks)
+      (if conf.foundryKeepsTimeOfReverts then Just (env.cfg.txConf.maxTimeDelay, env.cfg.txConf.maxBlockDelay) else Nothing)
 
 -- | Let the core play runs until one of the limits. 'Nothing' when it failed, now or
 -- earlier. The hit counts of the runs are taken here, the rest is for the caller.

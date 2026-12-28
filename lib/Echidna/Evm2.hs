@@ -236,11 +236,12 @@ sync evm2 shared worker !contracts = do
 -- * Calls
 
 -- | Run a call only for its result and the state after it, or 'Nothing' when
--- hevm has to do it.
-replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VMResult Concrete, VM Concrete))
+-- hevm has to do it. The first 'VM' is that at the end of the call, before a revert
+-- is undone.
+replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VM Concrete, (VMResult Concrete, VM Concrete)))
 replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
   callEvm2 env evm2 { reports = NoCoverage } (Just worker) Nothing Nothing (const (pure Nothing)) tx vm <&> \case
-    Right (_, result, after, _) -> Just (result, after)
+    Right (end, result, after, _) -> Just (end, (result, after))
     Left _ -> Nothing
 
 -- | Ask a contract something in the machine of a fuzz worker, which has the

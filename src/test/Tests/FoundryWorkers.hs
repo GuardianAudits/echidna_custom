@@ -297,6 +297,20 @@ foundryWorkerTests = testGroup "Foundry workers"
         tests <- traverse readIORef env.testRefs
         let long call = fst call.delay > env.cfg.txConf.maxTimeDelay || snd call.delay > env.cfg.txConf.maxBlockDelay
         [ any long test.reproducer | test <- tests, didFail test ] @?= [ True | _ <- wanted ]
+  , withCores "whole runs in Rust keep that time too, and hevm confirms what fails" $
+      forM_ [(ways, keeps) | ways <- [StepByStep, WholeRuns], keeps <- [True, False]] $ \(foundryRuns, foundryKeepsTimeOfReverts) -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "Passing" FastEvm $ \conf ->
+          (alone Foundry conf) { foundryKeepsTimeOfReverts, foundryRuns, foundryBatch = Just 100, shrinkLimit = 100, testLimit = 60000 }
+        void $ agent env vm dict { defSeed = 1 } [] 60000
+        failed <- sort <$> failures env
+        if foundryKeepsTimeOfReverts then failed @?= ["high", "invariant_now", "invariant_seen", "lastOne", "late", "row"]
+          else assertBool (show failed) $ not $ any (`elem` failed) ["high", "row"]
+  , withCores "the way to a saved state has the time of reverted calls, if wanted" $
+      forM_ [(True, [(107, 1000)]), (False, [(7, 0)])] $ \(foundryKeepsTimeOfReverts, waits) -> do
+        (env, vm, _) <- prepare "cores/Foundry.sol" "Passing" FastEvm $ \conf -> (alone Foundry conf) { foundryKeepsTimeOfReverts }
+        let call name seconds = (basicTx name [] 0x10000 env.cfg.solConf.contractAddr 1000000 (seconds, 0)) :: Tx
+        saved <- withCore env 0 vm 1 $ \core -> core.playAhead [call "ahead" 3, call "save" 4]
+        ((.delay) <$> saved.calls) @?= waits
   , testCase "such time does not pile up in sequences that are kept again and again" $
       forM_ [(0, 100), (100, 7), (100, 1000)] $ \(limit, time) -> do
         let waits = take 1000 $ iterate (longer limit time) (limit `div` 2)
@@ -347,7 +361,8 @@ foundryWorkerTests = testGroup "Foundry workers"
       forM_ (((, id) <$> ["Planted", "ForHevm", "Deep", "Selfdestructs", "Declared", "Reserved", "Divides", "Failures", "Tickets", "Impossible"])
         <> [("Reserved", \conf -> conf { foundryCheckInterval = n }) | n <- [0, 7]]
         -- a test that has failed must not keep the others from it
-        <> [(contract, \conf -> conf { foundryInvariantReverts = True }) | contract <- ["Reserved", "Divides"]]) $ \(contract, change) -> do
+        <> [(contract, \conf -> conf { foundryInvariantReverts = True }) | contract <- ["Reserved", "Divides"]]
+        <> [(contract, \conf -> conf { foundryKeepsTimeOfReverts = True }) | contract <- ["Clock", "Passing"]]) $ \(contract, change) -> do
         let campaign foundryRuns foundryBatch = do
               (env, state) <- fuzzed contract 5 8000 $ \conf -> (change conf) { foundryRuns, foundryBatch, engineCheck = 20 }
               corpus <- readIORef env.foundryCorpusRef
@@ -361,7 +376,7 @@ foundryWorkerTests = testGroup "Foundry workers"
                    , numberOf )
             stayed = "evm2: runs of foundry workers that stayed in Rust"
             -- evm2 refuses a call in nearly every run of these
-            refusing = contract `elem` ["ForHevm", "Selfdestructs", "Impossible"]
+            refusing = contract `elem` ["ForHevm", "Selfdestructs", "Impossible", "Clock"]
         ((calls, numbers, logic, corpus, points, failed, hits), _) <- campaign StepByStep Nothing
         -- With no time for a batch every run is still open when one ends, and may come
         -- back in a later one. With both ways also those with a refused call begin in Rust.

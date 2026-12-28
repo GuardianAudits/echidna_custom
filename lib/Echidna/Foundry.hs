@@ -18,6 +18,7 @@ module Echidna.Foundry
   , SavedState(..)
   , afterCall
   , atEnd
+  , clockForAgain
   , endRun
   , importSequence
   , shareOf
@@ -78,7 +79,7 @@ import Echidna.Evm2 (startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Exec (asReverted, execTxOrThrow)
-import Echidna.Minimize.Replay (compactVM, execFast, newQueriesWithFFI, privateEnv)
+import Echidna.Minimize.Replay (compactVM, execFastObserving, newQueriesWithFFI, privateEnv)
 import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), describeCode)
 import Echidna.Solidity (isFoundryTest)
 import Echidna.SourceMapping (lookupUsingCodehash)
@@ -118,7 +119,8 @@ data FoundryCore = FoundryCore
     -- ^ In Rust a run waits for the next batch, see "Echidna.FoundryRuns"
   , pace      :: IORef Pace
   , playAhead :: [Tx] -> IO SavedState
-    -- ^ Make these calls after setUp, for a run that begins at a state that is not here
+    -- ^ Make these calls of the core after setUp, for a run that begins at a state that
+    -- is not here. The core knows nothing of 'Clock.passed' in them, so that is added
   , saved     :: IORef (IntMap SavedState)
     -- ^ The states that the core may begin a run at, by its numbers
   , sofar     :: IORef ([Tx], (W256, W256))
@@ -224,11 +226,18 @@ newCore env number vm seed = do
   let playAhead txs = do
         private <- privateEnv env
         queries <- newQueriesWithFFI
-        let play (state, led) tx = (\(result, after) -> (after, withCall tx result led)) <$> make state tx
+        ended <- newIORef Nothing
+        let play (state, led, kept) tx' = do
+              let tx = waitsLonger kept tx'
+              writeIORef ended Nothing
+              (result, after) <- make state tx
+              kept' <- if isJust clock then timeKept result after <$> readIORef ended else pure (0, 0)
+              pure (after, withCall tx result led, kept')
             -- one of these calls can be one that hevm cannot run. It reverted when it was made
-            make state tx = execFast ((\evm2 -> (evm2 :: Evm2) { replayer = machine }) <$> env.evm2) private queries state tx
-              `catchAny` \_ -> asReverted state tx
-        (end, (calls, _)) <- foldM play (vm, ([], (0, 0))) txs
+            make state tx = execFastObserving ((\evm2 -> (evm2 :: Evm2) { replayer = machine }) <$> env.evm2) private queries
+              (writeIORef ended . Just . timeOf) state tx `catchAny` \_ -> asReverted state tx
+            waitsLonger kept tx = maybe tx (\c -> waitLonger c kept tx) clock
+        (end, (calls, _), _) <- foldM play (vm, ([], (0, 0)), (0, 0)) txs
         let !state = compactVM end
         pure SavedState { state, calls }
   pure FoundryCore
@@ -443,8 +452,13 @@ nextCall foundry = do
     case foundry.clock of
       Nothing -> pure tx
       Just clock -> do
-        (time, blocks) <- atomicModifyIORef' clock.passed ((0, 0),)
-        pure tx { delay = (longer (fst clock.limits) time (fst tx.delay), longer (snd clock.limits) blocks (snd tx.delay)) }
+        kept <- atomicModifyIORef' clock.passed ((0, 0),)
+        pure $ waitLonger clock kept tx
+
+-- | A call after one that reverted this much time and so many blocks ahead.
+waitLonger :: Clock -> (W256, W256) -> Tx -> Tx
+waitLonger clock (time, blocks) tx =
+  tx { delay = (longer (fst clock.limits) time (fst tx.delay), longer (snd clock.limits) blocks (snd tx.delay)) }
 
 -- | A wait with the time that passed in a reverted call. A wait over the limit is
 -- from a sequence that was kept with such time in it, and does not get it again:
@@ -466,18 +480,31 @@ keepTime foundry (result, vm) = forM_ foundry.clock $ \clock -> do
   replaying <- readIORef clock.replaying
   ended <- readIORef clock.ended
   writeIORef clock.ended Nothing
+  writeIORef clock.passed $ if replaying then (0, 0) else timeKept result vm ended
   case (result, ended) of
-    (VMFailure why, Just (time, block)) | not replaying, not (rejected why) -> do
-      let (time0, block0) = timeOf vm
-          ahead now begin = if now > begin then now - begin else 0
-      writeIORef clock.passed (ahead time time0, ahead block block0)
-      when (time < time0 || block < block0) $ do
-        n <- atomicModifyIORef' clock.wentBack $ \n -> (n + 1, n + 1)
-        when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ foundry.report $
-          "a call set the clock back and reverted (" <> show n <> "), the next call does not begin so early"
+    (VMFailure why, Just (time, block)) | not replaying, not (isRejected why), time < fst (timeOf vm) || block < snd (timeOf vm) -> do
+      n <- atomicModifyIORef' clock.wentBack $ \n -> (n + 1, n + 1)
+      when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ foundry.report $
+        "a call set the clock back and reverted (" <> show n <> "), the next call does not begin so early"
     _ -> pure ()
-  where
-  rejected = \case AssumeCheatFailed -> True; _ -> False
+
+-- | How far ahead a call was when it reverted: the state after it, and the time and
+-- block at its end, if they are known.
+timeKept :: VMResult Concrete -> VM Concrete -> Maybe (W256, W256) -> (W256, W256)
+timeKept result vm ended = case (result, ended) of
+  (VMFailure why, Just (time, block)) | not (isRejected why) -> (ahead time (fst $ timeOf vm), ahead block (snd $ timeOf vm))
+  _ -> (0, 0)
+  where ahead now begin = if now > begin then now - begin else 0
+
+isRejected :: EvmError -> Bool
+isRejected = \case AssumeCheatFailed -> True; _ -> False
+
+-- | A run that Rust played is about to be played again, and none of its calls comes from
+-- 'nextCall': their waits have the time of reverted calls already.
+clockForAgain :: FoundryCore -> IO ()
+clockForAgain foundry = forM_ foundry.clock $ \clock -> do
+  writeIORef clock.passed (0, 0)
+  writeIORef clock.replaying False
 
 -- | Keep the state after a call if the core wants to begin later runs there, and
 -- let go of those that it does not need any more. A reverted call leaves nothing

@@ -14,6 +14,7 @@ module Echidna.Minimize.Replay
   , privateEnv
   , execPrivate
   , execFast
+  , execFastObserving
   , Outcome(..)
   , runAlone
   , runTarget
@@ -104,9 +105,14 @@ execPrivate env queries = execObserving env queries (const $ pure ())
 -- if that refuses the call. No coverage comes from it, and nothing it says is a
 -- proof: use it to get to a state from which hevm runs the call that matters.
 execFast :: Maybe Evm2 -> Env -> Queries -> VM Concrete -> Tx -> IO (VMResult Concrete, VM Concrete)
-execFast engine env queries vm tx = do
-  fast <- maybe (pure Nothing) (\evm2 -> replayEvm2 env evm2 (resetTxTransientState vm) tx) engine
-  maybe (execPrivate env queries vm tx) (pure . fmap clearTxBookkeeping) fast
+execFast engine env queries = execFastObserving engine env queries (const $ pure ())
+
+-- | The extra argument sees the VM as in 'execObserving'.
+execFastObserving :: Maybe Evm2 -> Env -> Queries -> (VM Concrete -> IO ()) -> VM Concrete -> Tx -> IO (VMResult Concrete, VM Concrete)
+execFastObserving engine env queries atEnd vm tx =
+  maybe (pure Nothing) (\evm2 -> replayEvm2 env evm2 (resetTxTransientState vm) tx) engine >>= \case
+    Nothing -> execObserving env queries atEnd vm tx
+    Just (end, outcome) -> clearTxBookkeeping <$> outcome <$ atEnd end
 
 -- | The extra argument sees the VM at the end of the execution, before
 -- Echidna undoes a reverted transaction.

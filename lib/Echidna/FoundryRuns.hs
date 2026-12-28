@@ -111,7 +111,7 @@ playsInRust env core worker = do
   tests <- traverse readIORef env.testRefs
   pace <- readIORef core.pace
   pure $ conf.foundryRuns /= StepByStep && conf.engine == FastEvm && conf.coverageEnabled
-    && not env.cfg.allEvents && not conf.foundryKeepsTimeOfReverts && all canSee tests
+    && not env.cfg.allEvents && all canSee tests
     && null worker.sampledFunctions && worker.ncallseqs > 0
     && (cheaperInRust pace || conf.foundryRuns == BothWays || isJust conf.foundryBatch)
   where conf = env.cfg.campaignConf
@@ -224,16 +224,17 @@ playAgain callback vm core evm2 run more = do
   env <- ask
   from <- liftIO $ if null run.before then pure Nothing else Just <$> core.playAhead run.before
   liftIO $ writeIORef core.sofar (foldMap (.calls) from, (0, 0))
+  liftIO $ clockForAgain core
   expected <- liftIO $ newIORef $ snd <$> run.made
   burned <- liftIO $ newIORef $ maybe vm.burned (.state.burned) from
   parted <- liftIO $ newIORef []
   let look tx result = do
         afterCall core tx result
         compareEnd expected burned parted tx result
-  end <- callseqWith (Just $ CoreRun from Nothing look) Generated callback vm $ (pure . Just . fst <$> run.made) <> more
+  end <- callseqWith (Just $ CoreRun from (atEnd core) look) Generated callback vm $ (pure . Just . fst <$> run.made) <> more
   differences <- liftIO $ readIORef parted
   when (not $ null differences) $ liftIO $ do
-    let txs = run.before <> map fst run.made
+    let txs = foldMap (reverse . (.calls)) from <> map fst run.made
         cause = "a run of a foundry worker ends differently when it is played again"
     hevm <- runInHevm env vm txs
     keepFirst env evm2 Dispute { cause, says = differences, vm0 = vm, txs, hevm, fast = Nothing }
