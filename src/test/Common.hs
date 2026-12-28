@@ -74,7 +74,7 @@ import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 import Echidna.Types.Worker (WorkerType(..))
-import Echidna.Types.World (World(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 
 testConfig :: EConfig
 testConfig = defaultConfig & overrideQuiet
@@ -215,7 +215,7 @@ loadSolTests cfg buildOutput name = do
       (Contracts contractMap) = buildOutput.contracts
       contracts = Map.elems contractMap
       eventMap = Map.unions $ map (.eventMap) contracts
-      world = World solConf.sender mempty Nothing [] [] eventMap mempty
+      world = World solConf.sender mempty Nothing [] mempty (MedusaFunctions mempty mempty mempty mempty mempty) [] eventMap mempty
   mainContract <- selectMainContract solConf name contracts
   echidnaTests <- mkTests solConf cfg.campaignConf mainContract
   env <- mkEnv cfg buildOutput echidnaTests world Nothing

@@ -5,6 +5,7 @@ import Control.Concurrent.MVar (MVar)
 import Data.ByteString (ByteString)
 import Data.IntMap.Strict (IntMap)
 import Data.IORef (IORef)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Primitive.PrimVar (PrimVar)
 import Data.Set (Set)
@@ -60,9 +61,9 @@ data Worker = Worker
   { machine :: Ptr Machine
   , holds   :: IORef (Map (Expr EAddr) Contract)
     -- ^ The contracts whose state the machine has now
-  , units   :: IORef (IntMap (Maybe (CovEntry, Maybe CovEntry)))
+  , units   :: IORef (IntMap (Maybe (CovEntry, [(KindCoverage, CovEntry)])))
     -- ^ Coverage of the codes, by the machine's numbers: that of all workers,
-    -- which the reports show, and that of its kind if it is judged by it
+    -- which the reports show, and those of 'ByCoverage'
   , codes   :: IORef (IntMap Contract)
     -- ^ The codes themselves, only for replays: each call has its own coverage
   , alone   :: IORef Bool
@@ -87,11 +88,14 @@ data Advice = Advice
 noAdvice :: Advice
 noAdvice = Advice Nothing []
 
--- | When a call is new for a worker that is compared with its own kind only.
-newtype Judge
-  = ByCoverage KindCoverage -- ^ something is new to this coverage, by Echidna's rule
+-- | When a call is new for a worker that is not compared with all others.
+data Judge
+  = BySteps -- ^ a step is new, by Medusa's rule: the machine says it
+  | ByCoverage (NonEmpty KindCoverage)
+    -- ^ something is new to the first of these, by Echidna's rule. The others only get it too
 
--- | What the workers of one kind have covered. No report shows it.
+-- | What the workers of one kind have covered. That of the foundry workers has what
+-- echidna workers covered as well, see 'Echidna.Evm2.judgeIn'. No report shows it.
 data KindCoverage = KindCoverage
   { covered   :: IORef (Map (CodeType, W256) CovEntry)
   , edgeCount :: PrimVar RealWorld Int

@@ -25,12 +25,44 @@ The two kinds find different things. Foundry's fuzzer learns values from storage
 return values, events and the sources, and begins part of its sequences at states
 that earlier ones left. Echidna mutates whole sequences.
 
+## Medusish workers
+
+They choose, mutate and keep calls by the rules of Medusa, rewritten for Echidna, which
+does the rest. They need `engine: evm2` and `allEvents: false`.
+
+```yaml
+cores: [echidna, medusish, foundry]
+```
+
+- 30 % of the sequences are all fresh calls. The others take calls from the corpus of the
+  medusish workers: the start of one sequence, its end, or parts of two.
+- Every call is chosen right before it runs. Values that a call returned are arguments for
+  the next ones, until the sequence ends.
+- A call is new when a contract takes a jump, or ends in a way, that it did not before.
+  The sequence up to that call is kept. Every five minutes the corpus loses the sequences
+  that the others make needless; their files stay.
+- Functions `invariant_*` that return a `bool` are asked after every call. One that
+  returns `false` or reverts has failed. A sequence ends where a test fails for the first time.
+- One call of 1,000 is a view and one the fallback function.
+
+What differs from Medusa on purpose: hevm confirms every failure, shortening runs beside
+the worker, and functions `test*` and `table*` are not called without
+`callTestFunctions`. All workers
+share the start corpus: each replays a part, and what it keeps all can use.
+`switchesOff` takes single rules away, to measure what they are worth.
+
+## What they share
+
+A worker of one kind makes the same calls beside other kinds as alone. Medusish workers
+also change nothing in what the others write to files.
+
 What they share:
 
 - The corpus on disk. All kinds load it at the start and write to the same folder.
   The foundry workers replay the start corpus together, each file once.
-- New coverage. A sequence of a foundry worker is written to a file if it covers
-  what no worker covered before.
+- New coverage, in the reports. A sequence of a foundry worker is written to a file if
+  it covers what no foundry or echidna worker covered before. The other kinds each go by
+  what is new to them.
 - Tests. A failure belongs to the first worker that finds it. The log names the
   kind: `(foundry worker, new sequence)`.
 
@@ -41,7 +73,7 @@ Foundry workers give each other what gets into their own corpus only with
 
 hevm has the last word about every failure, but it can be fifty times slower than
 evm2, and a sequence that began at a saved state can have five times `seqLen` calls.
-So foundry workers go on, and two threads beside them do this work:
+So foundry and medusish workers go on, and two threads beside them do this work:
 
 1. evm2 finds a failure. The log says `Test ... fails in evm2, hevm checks the 280 calls`,
    and the sequence lies in the folder `waiting` of the corpus folder.

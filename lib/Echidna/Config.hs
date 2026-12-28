@@ -271,16 +271,20 @@ instance FromJSON EConfigWithUsage where
 -- | What the kinds of workers of a campaign do not work with, if it has it.
 checkCores :: EConfig -> Either String ()
 checkCores cfg
-  | Medusish `elem` conf.cores = Left "medusish workers are not finished yet"
+  | Medusish `elem` conf.cores && conf.engine == Hevm = Left "medusish workers need engine: evm2"
+  | Medusish `elem` conf.cores && cfg.allEvents = Left "medusish workers need allEvents: false, with it every call runs in hevm"
+  | Medusish `elem` conf.cores && noEchidna = Left $ needsEchidna "medusish"
   | Foundry `notElem` conf.cores = Right ()
   -- the core learns from what evm2 sees, and only calls with coverage are watched
   | conf.engine == Hevm = Left "foundry workers need engine: evm2"
   | not conf.coverageEnabled = Left "foundry workers need coverage: true"
   | cfg.allEvents = Left "foundry workers need allEvents: false, with it every call runs in hevm"
-  | isJust cfg.clusterConf && Echidna `notElem` kinds = Left "a shard with foundry workers needs an echidna worker too, to replay what other shards found"
+  | noEchidna = Left $ needsEchidna "foundry"
   | otherwise = Right ()
   where
     conf = cfg.campaignConf
+    noEchidna = isJust cfg.clusterConf && Echidna `notElem` kinds
+    needsEchidna kind = "a shard with " <> kind <> " workers needs an echidna worker too, to replay what other shards found"
     kinds = coreOf conf.cores <$> [0 .. getNFuzzWorkers conf - 1]
 
 -- | Default address for the property test sender.

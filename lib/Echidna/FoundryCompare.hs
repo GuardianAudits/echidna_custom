@@ -88,7 +88,7 @@ comparing evm2 core vm run again = case run.compared of
 -- | A contract can have several numbers, and in the middle of the second run Rust may
 -- hear that two of them are one contract. So count under the least number that has the
 -- same coverage here.
-oneNumber :: IntMap (Maybe (CovEntry, Maybe CovEntry)) -> Hits -> Hits
+oneNumber :: IntMap (Maybe (CovEntry, others)) -> Hits -> Hits
 oneNumber units = Map.mapKeysWith addPair $ first number
   where
   number unit = fromMaybe unit $ Map.lookup unit least

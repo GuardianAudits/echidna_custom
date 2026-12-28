@@ -256,8 +256,10 @@ foundryWorkerTests = testGroup "Foundry workers"
         namesOf targets @?= sort (["invariantReset", "openOrder"] <> more)
         env.world.invariants @?= Set.fromList [("invariant_small", [])]
   , testCase "a list of functions wins: all of it is called and nothing else, not even asked" $ do
-      let listed conf = conf { methodFilter = Whitelist ["Handlers.testOrder(uint8)", "Handlers.openOrder(uint8)"] }
-      (env, vm, _) <- prepareWith listed "assertion" "cores/Foundry.sol" "Handlers" Hevm $ \conf -> conf { cores = [Echidna, Foundry] }
+      let listed conf = conf
+            { solConf = conf.solConf { methodFilter = Whitelist ["Handlers.testOrder(uint8)", "Handlers.openOrder(uint8)"] }
+            , campaignConf = conf.campaignConf { cores = [Echidna, Foundry] } }
+      (env, vm, _) <- prepareWith "cores/Foundry.sol" 7 "Handlers" listed
       targets <- targetsOf env vm
       namesOf targets @?= ["openOrder", "testOrder"]
       env.world.invariants @?= mempty
@@ -447,8 +449,8 @@ foundryWorkerTests = testGroup "Foundry workers"
         texts <- traverse (readFile . ((dir </> "unconfirmed") </>)) notes
         assertBool "no note about it" $ any ("does not confirm the shorter sequence" `isInfixOf`) texts
   , withCores "when hevm refuses the failure that waits, it runs the next one of the same test" $
-      withSystemTempDirectory "second" $ \dir -> do
-        (env0, vm, dict) <- prepare "basic/engines-failures.sol" "Twice" FastEvm $ \conf -> (alone Foundry conf) { corpusDir = Just dir }
+      forM_ [Foundry, Medusish] $ \kind -> withSystemTempDirectory "second" $ \dir -> do
+        (env0, vm, dict) <- prepare "basic/engines-failures.sol" "Twice" FastEvm $ \conf -> (alone kind conf) { corpusDir = Just dir }
         queue <- newHevmQueue
         let env = env0 { hevmQueue = Just queue }
             files = listDirectory (dir </> waitingFolder)

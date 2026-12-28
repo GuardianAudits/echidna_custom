@@ -268,6 +268,10 @@ assertionFailed dappInfo vm = eventFailure || isAssertionFailure
     Just (VMFailure (Revert (ConcreteBuf msg))) -> or [ text `BS.isPrefixOf` BS.drop at msg | (at, text) <- failedOutputs ]
     _ -> False
 
+-- | Whether a function that returns a bool returned false.
+isFalse :: BS.ByteString -> Bool
+isFalse = (== BS.replicate 32 0)
+
 -- | What a call reverts with when an assertion failed, and so many bytes from the start.
 failedOutputs :: [(Int, BS.ByteString)]
 failedOutputs =
@@ -294,13 +298,20 @@ checkStatefulAssertion failsOn vm sig addr = do
     isCorrectTarget = isCorrectFn && isCorrectAddr
     -- Test always passes if it doesn't target the last executed contract and function.
     -- Otherwise it passes if it doesn't cause an assertion failure.
+    -- fuzzing/test_case_property_provider.go:100-123 of Medusa
+    isRevertOrFalse = case vm.result of
+      Just (VMFailure _) -> True
+      Just (VMSuccess (ConcreteBuf returned)) -> isFalse returned
+      _ -> False
     reverted = case vm.result of
       Just (VMFailure AssumeCheatFailed) -> False
       Just (VMFailure _) -> True
       _ -> False
     -- The target comes last, it takes a hash.
-    isFailure = (assertionFailed dappInfo vm || (failsOn == OnAssertionOrRevert && reverted))
-      && isCorrectTarget
+    isFailure = (assertionFailed dappInfo vm || case failsOn of
+      OnAssertionOrRevert -> reverted
+      OnRevertOrFalse -> isRevertOrFalse
+      _ -> False) && isCorrectTarget
   pure (BoolValue (not isFailure), vm)
 
 checkFoundryAssertion

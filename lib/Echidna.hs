@@ -1,9 +1,11 @@
 module Echidna where
 
 import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (forM)
+import Control.Monad (forM, unless)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.IO.Class (liftIO)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.IORef (newIORef)
 import Data.Foldable (toList)
 import Data.List (find, nub)
@@ -40,7 +42,7 @@ import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
 import Echidna.Solidity.Foundry (artifactFolder, enumFunctions)
-import Echidna.SourceAnalysis.Literals (ProjectCode(..), readProjectCode)
+import Echidna.SourceAnalysis.Literals (literalsIn, ProjectCode(..), readProjectCode)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -51,7 +53,7 @@ import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
-import Echidna.Types.Signature (ContractName)
+import Echidna.Types.Signature (ContractName, knownBzzrPrefixes)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (EchidnaTest(..), TestType(..))
 import Echidna.Types.Tx
@@ -97,9 +99,12 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     Just version                              -> throwM $ OutdatedSolcVersion version
     Nothing -> pure ()
 
+  unless solConf.quiet $ mapM_ (hPutStrLn stderr) $
+    withoutSourceHash campaignConf.cores $ (.runtimeCode) <$> contracts
+
   let -- path/File.sol:Contract
       fileOf contract = T.unpack $ T.dropEnd 1 $ fst $ T.breakOnEnd ":" contract.contractName
-      world = mkWorld cfg.solConf mainContract signatureMap selectedContract slitherInfo contracts
+      world = mkWorld cfg.solConf cfg.campaignConf.callTestFunctions mainContract signatureMap selectedContract slitherInfo contracts
 
   env0 <- mkEnv cfg buildOutput tests world (Just slitherInfo)
   isProject <- doesDirectoryExist (NE.head solFiles)
@@ -136,15 +141,34 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
         Payable -> Just (name, map snd inputs)
         NonPayable -> Just (name, map snd inputs))
       . Map.elems . (\ (SolcContract {abiMap}) -> abiMap)) deployedSolcContracts
-    dict = mkGenDict env.cfg.campaignConf.dictFreq
+    -- fuzzing/fuzzer.go:233-238 and :480-515, fuzzing/fuzzer_worker.go:170-180
+    ofSource | isEmptySlitherInfo (Just slitherInfo) = medusaLiterals (literalsIn buildOutput.sources)
+             | otherwise = medusaConstants slitherInfo
+    medusaStart = MedusaStart
+      { integers = ofSource.integers
+      , others = Set.delete (AbiAddress $ forceAddr cheatCode) $
+          ofSource.others <> Set.map AbiAddress (Set.insert solConf.deployer solConf.sender) <> deployedAddresses
+      }
+    dict = (mkGenDict env.cfg.campaignConf.dictFreq
                      -- make sure we don't use cheat codes to form fuzzing call sequences
                      (Set.delete (AbiAddress $ forceAddr cheatCode) constants)
                      Set.empty
                      seed
                      (returnTypes contracts)
                      nonViewPureSigs
-                     (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap)
+                     (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap))
+           { medusaStart }
   pure (vm, env, dict)
+
+-- | What to say when no contract has the hash of its sources in its metadata. A
+-- medusish worker knows a contract by it, see `source_hash` in coverage.rs.
+withoutSourceHash :: [CoreKind] -> [ByteString] -> Maybe String
+withoutSourceHash cores codes
+  | Medusish `elem` cores && not (any hasHash codes) = Just $
+      "WARNING: no contract has a hash of its sources in its metadata (bytecode_hash = \"none\"?). For a medusish worker"
+      <> " a contract with other immutables or constructor arguments is then a new one each time, and its corpus fills with copies."
+  | otherwise = Nothing
+  where hasHash code = any (`BS.isInfixOf` code) knownBzzrPrefixes
 
 -- | The corpus of earlier runs. Its sequences are read one by one, when a
 -- worker replays them. A name has its folder: @coverage/123.txt@.
@@ -195,7 +219,10 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coverageSlots <- V.generateM (getNWorkers cfg.campaignConf + 1) newCovSlot
   let deploymentSlot = V.last coverageSlots
   testRefs <- traverse newIORef tests
-  let invariantRefs = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest _ signature _ }) <- zip testRefs tests, signature `Set.member` world.invariants ]
+  let asked signatures = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest _ signature _ }) <- zip testRefs tests, signature `Set.member` signatures ]
+      foundryInvariants = asked world.invariants
+      medusishInvariants = asked world.medusaFunctions.properties
+  endedBy <- newIORef mempty
   evm2 <- if cfg.campaignConf.engine == Hevm then pure Nothing else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
   forkContracts <- newIORef mempty
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
@@ -207,7 +234,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
       projectCode = mempty -- see 'prepareContract'
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, invariantRefs, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, foundryInvariants, medusishInvariants, endedBy, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor

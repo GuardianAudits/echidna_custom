@@ -19,6 +19,7 @@ import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
+import Data.Functor ((<&>))
 import Data.Map (Map)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
@@ -33,7 +34,7 @@ import EVM.Types (VM(..), VMType(Concrete), Expr(..), EType(..), Contract)
 import qualified EVM.Types as EVM
 
 import EVM.ABI (AbiValue)
-import Echidna.ABI (GenDict(..))
+import Echidna.ABI (GenDict(..), dictFor)
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
@@ -45,10 +46,11 @@ import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
 import Echidna.Shrink (shrinkTest)
-import Echidna.Transaction (genTx, genTxFromPrototype)
+import Echidna.Transaction (changeTx, genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
 import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
@@ -56,13 +58,14 @@ import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (CoreKind(..), coreOf, placeOf)
+import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
 import qualified Echidna.Types.Worker as Worker
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Worker (pushWorkerEvent, pushCampaignEvent)
 
 data FuzzerAgent = FuzzerAgent
@@ -95,14 +98,15 @@ instance Agent FuzzerAgent where
         -- not the number among all workers: so workers of a kind choose at random as
         -- they would without the other kinds, and a campaign can be compared with both
         effectiveSeed = dict.defSeed + placeOf env.cfg.campaignConf.cores workerId
-        effectiveGenDict = dict { defSeed = effectiveSeed }
+        rules = rulesFor env.cfg.campaignConf core
+        effectiveGenDict = dictFor rules dict { defSeed = effectiveSeed }
 
         initialState = WorkerState
           { workerId
           , covSlot = agent.covSlot
           , genDict = effectiveGenDict
           , core
-          , rules = rulesFor env.cfg.campaignConf core
+          , rules
           , coreNumbers = Nothing
           , startFile = Nothing
           , diedOf = Nothing
@@ -128,6 +132,9 @@ instance Agent FuzzerAgent where
            flip runReaderT env $
              flip runStateT initialState $ do
                liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))
+               -- not again when it only comes back to shrink
+               when (agent.emitStopEvent && rules.choose == MedusaChoice && core `notElem` map (coreOf env.cfg.campaignConf.cores) [0 .. workerId - 1]) $
+                 liftIO $ sayFunctions env core workerId
                callback
                forM_ foundry noteNumbers
                maybe (replayCorpus callback vm) (replayAsRuns callback vm) foundry corpus
@@ -146,6 +153,15 @@ instance Agent FuzzerAgent where
       setUpRuns env agent.initialVm core
       act (Just core)
     withFoundry _ = ($ Nothing)
+
+-- | Who misses a failure looks here first.
+sayFunctions :: Env -> CoreKind -> Int -> IO ()
+sayFunctions env core workerId = do
+  let functions = env.world.medusaFunctions
+      say what signatures = unless (Set.null signatures) $ pushCampaignEvent env $ WorkerEvent workerId FuzzWorker $ Worker.Log $
+        nameOf core <> " workers " <> what <> ": " <> T.unpack (T.intercalate ", " $ fst <$> Set.toList signatures)
+  say "do not call (for test* see callTestFunctions)" functions.leftOut
+  say "ask after every call" functions.properties
 
 fuzzerLoop
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
@@ -211,7 +227,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
        -- no more work to do, means we reached the test limit, exit
        | otherwise -> do
          core <- gets (.core)
-         when (core == Foundry) $ liftIO $ waitUntilDone env
+         when (core /= Echidna) $ liftIO $ waitUntilDone env
          callback >> pure TestLimitReached
 
   fuzz = case foundry of
@@ -220,9 +236,13 @@ fuzzerLoop foundry callback vm testLimit bus = do
       ran <- foundryTurn callback vm core testLimit
       unless ran fuzzAsEchidna
 
-  fuzzAsEchidna = asks (.cluster) >>= \case
-    Nothing -> void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm . map (fmap Just)
-    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
+  -- What other shards found is replayed by the echidna worker of a shard, see
+  -- 'Echidna.Config.checkCores'. A medusish worker does the same there as elsewhere.
+  fuzzAsEchidna = ((,) <$> gets (.core) <*> asks (.cluster)) >>= \case
+    (Medusish, _) -> alone
+    (_, Nothing) -> alone
+    (_, Just cluster) -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
+    where alone = void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm . map (fmap Just)
 
   checkMessages = do
      -- Non-blocking read
@@ -275,7 +295,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
        _ -> pure ()
 
 -- | Is it for this worker to shrink the test further? We shrink only tests
--- which were solved on this worker. Those of a foundry worker another thread shrinks.
+-- which were solved on this worker. Some another thread shrinks, see 'isShortenedLater'.
 toShrink :: Env -> Int -> Int -> EchidnaTest -> Bool
 toShrink env worker shrinkLimit test = case test.state of
   Large n | test.workerId == Just worker && not (isShortenedLater env test) -> n < shrinkLimit
@@ -375,7 +395,9 @@ randseq deployedContracts = do
 
   case mbSeq of
     Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
-    Nothing -> map pure <$> genStandardSeq deployedContracts
+    Nothing -> gets (.rules.build) >>= \case
+      EchidnaMutators -> genStandardSeq deployedContracts
+      MedusaStrategies -> genMedusishSeq deployedContracts
 
 -- | Replay the corpus as the first runs of the cores. Each core gets all files,
 -- then every one of them runs in one of the workers, and all learn from it. What
@@ -478,22 +500,43 @@ genPrioritizedSeq deployedContracts seqPrototype = do
 genStandardSeq
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
   => Map (Expr 'EAddr) Contract
-  -> m [Tx]
+  -> m [m Tx]
 genStandardSeq deployedContracts = do
        env <- ask
+       rules <- gets (.rules)
        let world = env.world
            mutConsts = env.cfg.campaignConf.mutConsts
            seqLen = env.cfg.campaignConf.seqLen
 
        -- 3. Standard fuzzing behavior (no prioritized sequence selected)
        -- Generate new random transactions
-       randTxs <- replicateM seqLen (genTx world deployedContracts)
+       randTxs <- decideBy rules.decide $ replicate seqLen (genTx world deployedContracts)
        -- Generate a random mutator
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
        let mut = getCorpusMutation cmut
        corpus <- ownCorpus
-       if null corpus
+       onlyFresh <- if rules.freshShare > 0 then (<= rules.freshShare) <$> getRandom else pure False
+       if null corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
-         else mut seqLen corpus randTxs -- Apply the mutator
+         else mut pure seqLen corpus randTxs -- Apply the mutator
+
+-- | Generate a sequence of transactions as Medusa does
+genMedusishSeq
+  :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
+  => Map (Expr 'EAddr) Contract
+  -> m [m Tx]
+genMedusishSeq deployedContracts = do
+  env <- ask
+  rules <- gets (.rules)
+  corpus <- ownCorpus
+  (slots, changed) <- medusishBase rules.freshShare env.cfg.campaignConf.seqLen corpus
+  decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
+    Fresh -> genTx env.world deployedContracts
+    Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx
+
+-- | Choose all calls now, or leave each until its turn.
+decideBy :: Monad m => Decide -> [m Tx] -> m [m Tx]
+decideBy SequenceFirst choices = map pure <$> sequence choices
+decideBy CallByCall choices = pure choices

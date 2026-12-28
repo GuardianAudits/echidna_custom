@@ -1,8 +1,8 @@
 -- | hevm has the last word about every failure, but it can be fifty times slower
 -- than evm2, and a sequence of a foundry worker can have five times 'seqLen'
 -- calls. A worker that waits for that stands still when it finds most. So what
--- hevm has to run for foundry workers waits here, and a thread beside the
--- workers does it, see "Echidna.Shorten".
+-- hevm has to run for other workers than those of Echidna waits here, and a
+-- thread beside the workers does it, see "Echidna.Shorten".
 module Echidna.HevmQueue
   ( later
   , goesBeside
@@ -95,7 +95,7 @@ waitingFolder = "waiting"
 
 -- | Whether a worker of this kind goes on while hevm runs.
 goesBeside :: Env -> CoreKind -> Bool
-goesBeside env kind = isJust env.hevmQueue && kind == Foundry
+goesBeside env kind = isJust env.hevmQueue && kind /= Echidna
 
 -- | The tests that failed in evm2 and that hevm has not looked at yet.
 unsureTests :: Env -> IO [IORef EchidnaTest]
@@ -111,7 +111,7 @@ testsWithSecond env = case env.hevmQueue of
 -- make the sequence shorter.
 isShortenedLater :: Env -> EchidnaTest -> Bool
 isShortenedLater env test = isJust env.hevmQueue && not (isOptimizationTest test)
-  && (coreOf env.cfg.campaignConf.cores <$> test.workerId) == Just Foundry
+  && maybe False (goesBeside env . coreOf env.cfg.campaignConf.cores) test.workerId
 
 hasWaiting :: Env -> IO Bool
 hasWaiting env = case env.hevmQueue of

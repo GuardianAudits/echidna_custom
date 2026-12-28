@@ -66,7 +66,7 @@ signsOf :: Env -> Map.Map (Addr, FunctionSelector) SolSignature -> IO Signs
 signsOf env functions = do
   enough <- testsWithSecond env
   tests <- forM env.testRefs $ \ref -> (\test -> (test, isOpen test && ref `notElem` enough)) <$> readIORef ref
-  invariants <- forM env.invariantRefs $ \(ref, calldata) -> (\test -> (test, isOpen test && ref `notElem` enough, calldata)) <$> readIORef ref
+  invariants <- forM env.foundryInvariants $ \(ref, calldata) -> (\test -> (test, isOpen test && ref `notElem` enough, calldata)) <$> readIORef ref
   let counts open = open || isJust env.breakCollector
       tested = Set.fromList [ (addr, signature) | (EchidnaTest { testType = AssertionTest _ signature addr }, open) <- tests, counts open ]
       topicsOf names = [ topic | (topic, Event name _ _) <- Map.toList env.dapp.eventMap, name `elem` names ]

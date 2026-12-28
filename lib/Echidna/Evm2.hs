@@ -30,6 +30,10 @@ module Echidna.Evm2
   , askAll
   , countsIn
   , judgeIn
+  , Judging
+  , newJudging
+  , judgeAfresh
+  , isNewTo
   , handInCounts
   , sameOutcome
   , tellResult
@@ -54,7 +58,8 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.Foldable (foldl')
+import Data.Foldable (foldl', toList)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -162,7 +167,7 @@ sharedFor env evm2 vm = readMVar evm2.shared >>= \case
       pure (Just shared, shared)
 
 -- | For each kind of worker what is covered now, by setUp, when there are
--- several kinds and one goes by Echidna's rule for what is new.
+-- several kinds and it needs a coverage of its own, see 'judgeIn'.
 coverageByKind :: Env -> IO (Map CoreKind KindCoverage)
 coverageByKind env = Map.fromList <$> forM kinds (\kind -> do
   entries <- concatMap Map.elems <$> traverse readIORef [env.coverageRefInit, env.coverageRefRuntime]
@@ -172,7 +177,14 @@ coverageByKind env = Map.fromList <$> forM kinds (\kind -> do
   pure (kind, KindCoverage { covered, edgeCount }))
   where
     conf = env.cfg.campaignConf
-    kinds = [kind | length (kindsIn conf.cores) > 1, kind <- kindsIn conf.cores, (rulesFor conf kind).newRule == EchidnaNew]
+    kinds = filter (hasOwnCoverage conf) (kindsIn conf.cores)
+
+hasOwnCoverage :: CampaignConf -> CoreKind -> Bool
+hasOwnCoverage conf kind = case (rulesFor conf kind).newRule of
+  EchidnaNew -> length kinds > 1
+  NewToAll -> any ((== MedusaNew) . (.newRule) . rulesFor conf) kinds
+  MedusaNew -> False
+  where kinds = kindsIn conf.cores
 
 -- | The machine of the fuzz worker with this slot, before its first call. The
 -- 'VM' is that after setUp.
@@ -184,9 +196,9 @@ startWorker env slot vm = case env.evm2 of
   _ -> error "evm2: no machine for this worker"
 
 -- | The machine, made at the first call. With a slot it also counts how often
--- each instruction runs, and with a kind a call is new when it is new to that.
-workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> Maybe CoreKind -> IO Worker
-workerFor shared ref counts kind = readIORef ref >>= \case
+-- each instruction runs, and with a kind it says what is new to that.
+workerFor :: Shared -> IORef (Maybe Worker) -> Maybe CovSlot -> Maybe (CoreKind, NewRule) -> IO Worker
+workerFor shared ref counts rule = readIORef ref >>= \case
   Just worker -> pure worker
   Nothing -> do
     machine <- c_machineNew shared.base
@@ -197,8 +209,12 @@ workerFor shared ref counts kind = readIORef ref >>= \case
     asked <- newIORef Nothing
     advice <- newIORef noAdvice
     forM_ counts $ const $ c_machineCount machine
-    let judge = ByCoverage . (shared.coverageOf Map.!) <$> kind
-        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice }
+    judge <- case rule of
+      Just (kind, MedusaNew) -> Just BySteps <$ c_machineJudge machine (fromIntegral (fromEnum kind))
+      Just (kind, _) -> pure $ Just $ ByCoverage $
+        shared.coverageOf Map.! kind :| [ foundrys | kind == Echidna, Just foundrys <- [Map.lookup Foundry shared.coverageOf] ]
+      Nothing -> pure Nothing
+    let worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice }
     writeIORef ref (Just worker)
     pure worker
 
@@ -294,18 +310,45 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
 countsIn :: Env -> CovSlot -> Maybe CovSlot
 countsIn env slot = if env.hitCountBudget > 0 && env.cfg.campaignConf.engine == FastEvm then Just slot else Nothing
 
--- | The kind of the fuzz worker with this slot, when a call is new if it is new
--- to the workers of that kind. It is so when there are other kinds: a worker
--- would else keep nothing that another kind found first. Without this a call is
--- new if it is new to all.
-judgeIn :: Env -> Evm2 -> CovSlot -> Maybe CoreKind
+-- | The kind of the fuzz worker with this slot and its rule, when a call is new
+-- if it is new to the workers of that kind. By Medusa's rule it always is so,
+-- by Echidna's only when there are other kinds: a worker would else keep nothing
+-- that another kind found first. Without this a call is new if it is new to all.
+-- Foundry workers go by that, for their corpus is in the core and what is new
+-- here only becomes a file. But a medusish worker shall change nothing for the
+-- others: beside one, theirs is what foundry and echidna workers covered.
+judgeIn :: Env -> Evm2 -> CovSlot -> Maybe (CoreKind, NewRule)
 judgeIn env evm2 slot
   | evm2.reports == AllCoverage || slot.slotIx >= getNFuzzWorkers conf = Nothing
-  | length (kindsIn conf.cores) > 1 && (rulesFor conf kind).newRule == EchidnaNew = Just kind
+  | rule == MedusaNew || hasOwnCoverage conf kind = Just (kind, rule)
   | otherwise = Nothing
   where
     conf = env.cfg.campaignConf
     kind = coreOf conf.cores slot.slotIx
+    rule = (rulesFor conf kind).newRule
+
+-- | A machine that says which calls are new by Medusa's rule, and compares them
+-- only with those that it was asked about before.
+newtype Judging = Judging (IORef (Maybe Worker))
+
+newJudging :: IO Judging
+newJudging = Judging <$> newIORef Nothing
+
+-- | From now on compare with nothing that it was asked about until now. The
+-- 'VM' is that after setUp.
+judgeAfresh :: Env -> Evm2 -> VM Concrete -> Judging -> IO ()
+judgeAfresh env evm2 vm (Judging ref) = do
+  shared <- sharedFor env evm2 vm
+  worker <- workerFor shared ref Nothing Nothing
+  c_machineJudgeAlone worker.machine
+  writeIORef ref $ Just worker { judge = Just BySteps }
+
+-- | Whether this call is new to the machine, or 'Nothing' when evm2 cannot run it.
+isNewTo :: Env -> Evm2 -> Judging -> VM Concrete -> Tx -> IO (Maybe Bool)
+isNewTo env evm2 (Judging ref) vm tx =
+  callEvm2 env evm2 { reports = NoCoverage } (Just ref) Nothing Nothing (const (pure Nothing)) tx vm <&> \case
+    Right (_, _, _, new) -> Just new
+    Left _ -> Nothing
 
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
@@ -319,7 +362,7 @@ withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
 -- calls later. A call that a core chose is told to it, once, by the run that
 -- ends; if hevm has to do it, by 'tellResult'.
 callEvm2
-  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe CoreKind -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
+  :: Env -> Evm2 -> Maybe (IORef (Maybe Worker)) -> Maybe CovSlot -> Maybe (CoreKind, NewRule) -> (Contract -> IO (Maybe CovEntry)) -> Tx -> VM Concrete
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
 callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
   started <- maybe (pure Nothing) readIORef machineOf
@@ -548,11 +591,15 @@ getCoverage env evm2 worker entryOf result = do
   grew <- lift $ inEach lastEntry $ \_ entry -> if lastPc >= entry.len then pure False else do
     old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
     pure $ not (old `testBit` result)
+  newToKind <- (== 1) <$> word64
   lift . settle evm2 worker =<< word64
-  pure $ or blocks || or edges || grew
+  pure $ case worker.judge of
+    Just BySteps -> newToKind
+    _ -> or blocks || or edges || grew
   where
-    kindCoverage = (\(ByCoverage own) -> own) <$> worker.judge
-    entriesOf contract = entryOf contract >>= traverse (\entry -> (entry,) <$> traverse (`entryLike` entry) kindCoverage)
+    ofKinds = case worker.judge of { Just (ByCoverage kinds) -> toList kinds; _ -> [] }
+    entriesOf contract = entryOf contract >>= traverse (\entry ->
+      (entry,) <$> traverse (\coverage -> (coverage,) <$> entryLike coverage entry) ofKinds)
     -- A contract that was deployed before with other immutables is another code for
     -- the machine, but has one entry here. Without this every new one would look new
     -- there, and a whole run of a foundry worker would come back for it.
@@ -562,11 +609,12 @@ getCoverage env evm2 worker entryOf result = do
       forM_ (listToMaybe earlier) $ \before ->
         c_sameCode worker.machine (fromIntegral unit) (fromIntegral before)
     -- Mark something in the coverage of all workers and, if the kind of this
-    -- one has its own, there too. The own one then says whether it was new.
+    -- one has others, there too. The first of those then says whether it was new.
     inEach Nothing _ = pure False
-    inEach (Just (entry, own)) act = do
+    inEach (Just (entry, others)) act = do
       new <- act Nothing entry
-      maybe (pure new) (act kindCoverage) own
+      newToOthers <- forM others $ \(coverage, own) -> act (Just coverage) own
+      pure $ fromMaybe new $ listToMaybe newToOthers
     mark depth pc kindOnly entry
       | pc >= entry.len = pure False
       | otherwise = do
