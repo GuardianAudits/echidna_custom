@@ -34,14 +34,15 @@ import Echidna.Cluster.Minimizer (MinimizerResult(..), runMinimizer)
 import Echidna.Evm2 (tellResult)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Foundry
-import Echidna.HevmQueue (unsureTests, waitingFolder)
-import Echidna.Shorten (candidate, firstStage, withThreads)
+import Echidna.HevmQueue (testsWithSecond, unsureTests, waitingFolder)
+import Echidna.Shorten (candidate, firstStage, runWaiting, withThreads)
 import Echidna.Test (checkETest)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), HowMany(..))
 import Echidna.Types.Engine (Engine(..))
+import Echidna.Types.HevmQueue (newHevmQueue)
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail)
@@ -334,6 +335,25 @@ foundryWorkerTests = testGroup "Foundry workers"
         notes <- filter ((== ".md") . takeExtension) <$> listDirectory (dir </> "unconfirmed")
         texts <- traverse (readFile . ((dir </> "unconfirmed") </>)) notes
         assertBool "no note about it" $ any ("does not confirm the shorter sequence" `isInfixOf`) texts
+  , withCores "when hevm refuses the failure that waits, it runs the next one of the same test" $
+      withSystemTempDirectory "second" $ \dir -> do
+        (env0, vm, dict) <- prepare "basic/engines-failures.sol" "Twice" FastEvm $ \conf -> (alone Foundry conf) { corpusDir = Just dir }
+        queue <- newHevmQueue
+        let env = env0 { hevmQueue = Just queue }
+            files = listDirectory (dir </> waitingFolder)
+            wait = testsWithSecond env >>= \found -> when (null found) $ threadDelay 5000 >> wait
+            run = runWaiting env queue >>= \more -> when more run
+        -- nobody runs what waits while these are replayed
+        worker <- forkFinally (void $ work env vm dict [ ("", pure $ Just [basicTx "some" [AbiUInt 256 x] 0x10000 env.cfg.solConf.contractAddr 1000000 (0, 0)]) | x <- [1, 1, 2] ] 1) (const $ pure ())
+        timeout 60_000_000 wait >>= (@?= Just ())
+        killThread worker
+        failures env >>= (@?= [])
+        files >>= assertBool "a sequence that waits has no file" . (>= 2) . length
+        run
+        tests <- traverse readIORef env.testRefs
+        [ ((.call) <$> test.reproducer) | test <- tests, nameOfTest test == "some", didFail test ] @?= [[SolCall ("some", [AbiUInt 256 2])]]
+        files >>= (@?= [])
+        length <$> unsureTests env >>= (@?= 0)
   , withCores "a failure that hevm had not seen when the program was stopped is in a folder, and runs again" $
       withSystemTempDirectory "waiting" $ \dir -> do
         let campaign = prepare "cores/Foundry.sol" "Selfdestructs" FastEvm $ \conf -> (alone Foundry conf) { corpusDir = Just dir }

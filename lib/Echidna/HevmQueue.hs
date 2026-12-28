@@ -7,6 +7,7 @@ module Echidna.HevmQueue
   ( later
   , goesBeside
   , unsureTests
+  , testsWithSecond
   , isShortenedLater
   , hasWaiting
   , waitingFolder
@@ -16,10 +17,11 @@ import Control.Concurrent.STM
 import Control.Exception (IOException, handle)
 import Control.Monad (forM_, unless, when)
 import Data.Aeson (encodeFile)
+import Data.Either (isRight)
 import Data.Hashable (hash)
-import Data.IORef (IORef)
-import Data.List (delete)
-import Data.Maybe (isJust)
+import Data.IORef (IORef, readIORef)
+import Data.List (find)
+import Data.Maybe (isJust, isNothing)
 import Data.Sequence ((|>))
 import System.Directory (createDirectoryIfMissing, removeFile)
 import System.FilePath (takeDirectory, (</>), (<.>))
@@ -29,37 +31,61 @@ import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), coreOf)
 import Echidna.Types.HevmQueue
-import Echidna.Types.Test (EchidnaTest(..), isOptimizationTest)
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), isOptimizationTest)
 import Echidna.Types.Tx (Tx)
 
 -- | Run this beside the workers, or at once where nobody does that. For the
--- failure of a test the test and the sequence are given too: it must not be
--- found a second time meanwhile, and the sequence lies in a folder until hevm
--- has seen it. If the program is stopped before, the next start runs it again.
--- Failures hold little more than their calls, and there is one at most for each
--- test. Anything else can hold many states, so only one of these waits.
+-- failure of a test the test and the sequence are given too: the sequence lies in
+-- a folder until hevm has run it. If the program is stopped before, the next start
+-- runs it again. Failures hold little more than their calls, and there are two at
+-- most for each test. Anything else can hold many states, so only one of these waits.
 later :: Env -> CoreKind -> Maybe (IORef EchidnaTest, EchidnaTest, [Tx]) -> IO () -> IO ()
 later env kind failure run = case env.hevmQueue of
-  Just queue | goesBeside env kind -> do
-    -- first the file: the other thread may be done with it at once
-    forM_ failure $ \(_, test, txs) -> forM_ (fileFor test) $ \file -> handle ignore $ do
-      createDirectoryIfMissing True $ takeDirectory file
-      encodeFile file txs
-    let ended = forM_ failure $ \(ref, test, _) -> do
-          atomically $ modifyTVar' queue.unsure (delete ref)
-          forM_ (fileFor test) $ handle ignore . removeFile
-        -- not when the thread is killed in the middle: then the file has to stay
-        job = tryAny run >>= \result -> ended >> either throwIO pure result
-    fits <- atomically $ do
-      fits <- (isJust failure ||) . null <$> readTVar queue.waiting
-      when fits $ do
-        modifyTVar' queue.waiting (|> job)
-        forM_ failure $ \(ref, _, _) -> modifyTVar' queue.unsure (ref :)
-      pure fits
-    unless fits job
+  Just queue | goesBeside env kind -> case failure of
+    Just (ref, test, txs) -> failed queue ref (fileFor test txs) txs
+    Nothing -> do
+      fits <- atomically $ do
+        fits <- null <$> readTVar queue.waiting
+        fits <$ when fits (modifyTVar' queue.waiting (|> run))
+      unless fits run
   _ -> run
   where
-  fileFor test = (\dir -> dir </> waitingFolder </> show (abs $ hash $ show test.testType) <.> "txt") <$> env.cfg.campaignConf.corpusDir
+  failed queue ref file txs = do
+    -- first the file: the other thread may be done with it at once
+    forM_ file $ \path -> handle ignore $ createDirectoryIfMissing True (takeDirectory path) >> encodeFile path txs
+    let forget = forM_ file $ handle ignore . removeFile
+        -- not after an error, and not when the thread is killed in the middle:
+        -- then nobody knows whether hevm confirms it, and the file has to stay
+        job = do
+          result <- tryAny run
+          when (isRight result) forget
+          test <- readIORef ref
+          atomically (next queue ref test) >>= mapM_ (.forget)
+          either throwIO pure result
+    unneeded <- atomically $ readTVar queue.unsure >>= \tests -> case find ((== ref) . (.ref)) tests of
+      Nothing -> do
+        writeTVar queue.unsure $ Unsure { ref, txs, second = Nothing } : tests
+        modifyTVar' queue.waiting (|> job)
+        pure False
+      -- the same sequence again: its file is the one that is needed
+      Just known | txs `elem` known.txs : maybe [] (\second -> [second.txs]) known.second -> pure False
+      Just known | isNothing known.second -> do
+        writeTVar queue.unsure $ known { second = Just Second { txs, run = job, forget } } : filter ((/= ref) . (.ref)) tests
+        pure False
+      _ -> pure True
+    when unneeded forget
+  -- hevm has run a sequence of this test. If it refused it, the second one is
+  -- next, behind those that wait. Otherwise nobody needs that one.
+  next queue ref test = do
+    tests <- readTVar queue.unsure
+    let others = filter ((/= ref) . (.ref)) tests
+    case (test.state, find ((== ref) . (.ref)) tests >>= (.second)) of
+      (Open, Just second) -> do
+        writeTVar queue.unsure $ Unsure { ref, txs = second.txs, second = Nothing } : others
+        modifyTVar' queue.waiting (|> second.run)
+        pure Nothing
+      (_, second) -> second <$ writeTVar queue.unsure others
+  fileFor test txs = (\dir -> dir </> waitingFolder </> show (abs $ hash (show test.testType, show txs)) <.> "txt") <$> env.cfg.campaignConf.corpusDir
   ignore :: IOException -> IO ()
   ignore _ = pure ()
 
@@ -73,7 +99,13 @@ goesBeside env kind = isJust env.hevmQueue && kind == Foundry
 
 -- | The tests that failed in evm2 and that hevm has not looked at yet.
 unsureTests :: Env -> IO [IORef EchidnaTest]
-unsureTests env = maybe (pure []) (readTVarIO . (.unsure)) env.hevmQueue
+unsureTests env = maybe (pure []) (fmap (fmap (.ref)) . readTVarIO . (.unsure)) env.hevmQueue
+
+-- | Those of them that nobody has to look at until hevm has.
+testsWithSecond :: Env -> IO [IORef EchidnaTest]
+testsWithSecond env = case env.hevmQueue of
+  Nothing -> pure []
+  Just queue -> (\tests -> [ ref | Unsure { ref, second = Just _ } <- tests ]) <$> readTVarIO queue.unsure
 
 -- | Whether the worker that found this failure leaves it to the other thread to
 -- make the sequence shorter.

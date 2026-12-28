@@ -41,7 +41,7 @@ import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked)
 import Echidna.Exec
 import Echidna.Foundry (SavedState(..))
-import Echidna.HevmQueue (goesBeside, later, unsureTests)
+import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
@@ -555,8 +555,8 @@ askInvariants vm0 vm soFar = do
   slot <- gets (.covSlot)
   how <- gets (.nowRunning)
   let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
-  unsure <- liftIO $ unsureTests env
-  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) $ filter (`notElem` unsure) env.invariantRefs
+  enough <- liftIO $ testsWithSecond env
+  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) $ filter (`notElem` enough) env.invariantRefs
   let asked = Map.fromListWith (flip (<>))
         [ (addr, [(signature, (ref, test))]) | (ref, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests ]
   forM_ (Map.toList asked) $ \(addr, invariants) -> do
@@ -631,14 +631,15 @@ updateOpenTest vm0 fastVm reproducer testRef test = do
   case test.state of
     Open -> do
       env <- ask
-      waits <- liftIO $ (testRef `elem`) <$> unsureTests env
-      unless waits $ do
+      enough <- liftIO $ (testRef `elem`) <$> testsWithSecond env
+      unless enough $ do
         slot <- gets (.covSlot)
         (value, vm') <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
         kind <- gets (.core)
         case env.evm2 of
           Just evm2 | value == BoolValue False -> do
-            when (goesBeside env kind) $ pushWorkerEvent $ Log $
+            waits <- liftIO $ (testRef `elem`) <$> unsureTests env
+            when (goesBeside env kind && not waits) $ pushWorkerEvent $ Log $
               "Test " <> T.unpack (showTest test) <> " fails in evm2, hevm checks the " <> show (length reproducer) <> " calls"
             -- the text now, so that no state of the EVM waits with it
             let !fastSays = force $ says env value vm'

@@ -47,6 +47,11 @@ contract Shorter is Failures {
     function after_(uint256) external { if (stale() == 0 || stepped) emit AssertionFailed("after step"); }
 }
 
+// The same test fails in evm2 only with 1, and in both with 2.
+contract Twice is Failures {
+    function some(uint256 x) external { if ((x == 1 && stale() == 0) || x == 2) emit AssertionFailed("some"); }
+}
+
 // Before any call: evm2 has another answer than hevm to the first one, both have the same to the second.
 contract FromStart is Failures {
     function echidna_start() external view returns (bool) { return stale() != 0; }

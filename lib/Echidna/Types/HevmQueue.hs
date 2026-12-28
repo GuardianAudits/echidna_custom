@@ -15,11 +15,27 @@ data HevmQueue = HevmQueue
     -- ^ Sequences that hevm has to run
   , underWay :: TVar Int
     -- ^ How many threads are at one of these, or shorten a sequence
-  , unsure :: TVar [IORef EchidnaTest]
+  , unsure :: TVar [Unsure]
     -- ^ The tests that failed in evm2 and of which hevm has not said yet whether
-    -- it is so. They are open, but nobody looks at them again until then
+    -- it is so. They stay open until then
   , shortening :: IORef (Map Int Shortening)
     -- ^ How far the sequences of failed tests are, by the place in 'testRefs'
+  }
+
+data Unsure = Unsure
+  { ref :: IORef EchidnaTest
+  , txs :: [Tx]
+  , second :: Maybe Second
+  }
+
+-- | Another sequence that fails a test while hevm has not run the first one. It
+-- may come from a start file, which is replayed only once, so it must not be
+-- lost if hevm refuses the first.
+data Second = Second
+  { txs :: [Tx]
+  , run :: IO ()
+  , forget :: IO ()
+    -- ^ when the first was enough
   }
 
 newHevmQueue :: IO HevmQueue

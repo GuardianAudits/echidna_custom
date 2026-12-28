@@ -3,6 +3,7 @@
 -- The attempts run in evm2; what a test gets as its sequence hevm has seen fail.
 module Echidna.Shorten
   ( withThreads
+  , runWaiting
   , waitUntilDone
   , firstStage
   , candidate
@@ -14,7 +15,7 @@ import Control.Monad (foldM, forM, forever, unless, void, when)
 import Control.Monad.Random.Strict (runRandT)
 import Control.Monad.Reader (liftIO, runReaderT)
 import Data.Hashable (hash)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', readIORef)
+import Data.IORef (IORef, modifyIORef', readIORef)
 import Data.List (minimumBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isNothing)
