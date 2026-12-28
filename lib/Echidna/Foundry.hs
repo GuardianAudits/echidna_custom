@@ -233,7 +233,7 @@ newCore env number vm seed = do
             waitsLonger kept tx = maybe tx (\c -> waitLonger c kept tx) clock
         (end, (calls, _), _) <- foldM play (vm, ([], (0, 0)), (0, 0)) txs
         let !state = compactVM end
-        pure SavedState { state, calls }
+        pure SavedState { state, calls, leftBy = Nothing }
   pure FoundryCore
     { core, worker, shared, works, runIsOpen, pace, playAhead, saved, sofar, clock
     , functions = functionsOf targets.callable
@@ -516,7 +516,7 @@ afterCall foundry tx (result, vm) = do
   writeIORef foundry.worker.advice noAdvice
   forM_ keepAs $ \number -> do
     let !state = compactVM vm
-    modifyIORef' foundry.saved $ IntMap.insert number SavedState { state, calls }
+    modifyIORef' foundry.saved $ IntMap.insert number SavedState { state, calls, leftBy = Nothing }
   unless (null forget) $ modifyIORef' foundry.saved $ \states -> foldr IntMap.delete states forget
 
 -- | The calls that lead to a state, the last one first, and how long it is since

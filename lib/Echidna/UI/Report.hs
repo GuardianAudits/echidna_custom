@@ -84,7 +84,7 @@ ppCampaign workerStates = do
     , corpusPrinted
     , seedPrinted
     , callsPrinted
-    ] ++ kindsPrinted ++ toList (ppFoundryCores env workerStates) ++
+    ] ++ kindsPrinted ++ ppUsedStarts workerStates ++ toList (ppFoundryCores env workerStates) ++
     [ logicalCoveragePrinted ]
 
 -- | A line for each kind of fuzz worker, when there are several.
@@ -116,15 +116,24 @@ ppFoundBy env = forM env.foundBy readIORef >>= \case
     let conf = env.cfg.campaignConf
         -- a failure that only hevm saw is not in the table
         first test = [ (coreOf conf.cores worker, Nothing) | Just worker <- [test.workerId], worker < getNFuzzWorkers conf ]
-        kindsOf (ref, test) = nubBy ((==) `on` fst) $ [ (kind, Just calls) | ((kind, ref'), calls) <- reverse found, ref' == ref ] <> first test
+        kindsOf (ref, test) = nubBy ((==) `on` fst) $ [ (kind, Just how) | ((kind, ref'), how) <- reverse found, ref' == ref ] <> first test
         line (test, kinds) = "Found by: " <> T.unpack (showTest test) <> ": " <> intercalate ", "
-          [ nameOf kind <> maybe " in hevm only" (\calls -> " after " <> show calls <> " calls of a worker") after | (kind, after) <- kinds ]
+          [ nameOf kind <> maybe " in hevm only" after how | (kind, how) <- kinds ]
+        after (calls, stateOf) = " after " <> show calls <> " calls of a worker" <> foldMap (\kind -> ", from a state of " <> nameOf kind) stateOf
         tests = [ (test, kindsOf (ref, test)) | (ref, test) <- failed, not $ isOptimizationTest test ]
         only kind = length [ () | (_, [(kind', _)]) <- tests, kind' == kind ]
         several = length [ () | (_, _ : _ : _) <- tests ]
     pure $ map line tests
       <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kindsIn conf.cores ] <> ["several " <> show several]) ]
   _ -> pure []
+
+-- | How often each kind began at states that each kind left, when there was a pool of them.
+ppUsedStarts :: [WorkerState] -> [String]
+ppUsedStarts workerStates = [ "Began at states: " <> intercalate ", " (map line $ Map.toList used) | not (null used) ]
+  where
+  used = Map.unionsWith add [ Map.mapKeys (state.core,) state.usedStarts | state <- workerStates ]
+  add (a, b) (c, d) = (a + c, b + d)
+  line ((kind, leftBy), (times, new)) = nameOf kind <> " at those of " <> nameOf leftBy <> " " <> show times <> " (" <> show new <> " with new coverage)"
 
 ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
 ppLogicalCoverage workerStates = do

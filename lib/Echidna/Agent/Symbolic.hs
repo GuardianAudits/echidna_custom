@@ -97,6 +97,8 @@ instance Agent SymbolicAgent where
           , startFile = Nothing
           , diedOf = Nothing
           , nowRunning = Nothing
+          , beganAt = Nothing
+          , usedStarts = mempty
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0

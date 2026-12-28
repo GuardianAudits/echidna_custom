@@ -171,6 +171,19 @@ coreTests = testGroup "Kinds of workers"
       -- a medusish worker leaves states as well
       byMedusish <- campaign [Medusish, EchidnaDeep] [0]
       maybe (pure mempty) readIORef byMedusish.starts >>= assertBool "no states of a medusish worker" . isPool
+  , testCase "the report says who left the state that a failure began at" $ when Evm2.available $ do
+      made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
+        conf { cores = [Echidna, EchidnaDeep], workers = Just 2, seqLen = 100, testLimit = 60000, sourceNumbers = Just False }
+      states <- forM [0, 1] (`stateAfter` made)
+      report <- lines <$> runReaderT (ppCampaign states) env
+      let found = concat [ line | line <- report, "Found by: far()" `isPrefixOf` line ]
+      assertBool found $ ", from a state of echidna" `isInfixOf` found
+      -- the echidna worker ran first and began none of its sequences at such a state
+      let used = (.usedStarts) <$> states
+      Map.keys <$> used @?= [[], [Echidna, EchidnaDeep]]
+      let sums = (sum $ fst <$> concatMap toList used, sum $ snd <$> concatMap toList used)
+      assertBool (show sums) $ snd sums > 0 && fst sums > snd sums && fst sums <= sum ((.ncallseqs) <$> states)
+      length [ () | line <- report, "Began at states: echidna-deep at those of echidna " `isPrefixOf` line ] @?= 1
   , testCase "each kind has a corpus of its own" $ do
       -- by the rules of an echidna worker, so that only the corpus differs
       campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->

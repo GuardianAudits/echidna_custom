@@ -9,6 +9,7 @@ module Echidna.FoundBy (stillLooks, noteFound) where
 import Data.IORef (IORef, atomicModifyIORef', readIORef)
 import Data.Maybe (isNothing)
 
+import Echidna.Types.Campaign (WorkerState(..))
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Core (CoreKind)
 import Echidna.Types.Test (EchidnaTest)
@@ -20,11 +21,10 @@ stillLooks env kind test = case env.foundBy of
   Nothing -> pure False
   Just found -> isNothing . lookup (kind, test) <$> readIORef found
 
--- | A worker of this kind met the failure after so many calls of its own. Says
--- whether it is the first of its kind.
-noteFound :: Env -> CoreKind -> IORef EchidnaTest -> Int -> IO Bool
-noteFound env kind test calls = case env.foundBy of
+-- | This worker met the failure. Says whether it is the first of its kind.
+noteFound :: Env -> IORef EchidnaTest -> WorkerState -> IO Bool
+noteFound env test worker = case env.foundBy of
   Nothing -> pure False
-  Just ref -> atomicModifyIORef' ref $ \found -> case lookup (kind, test) found of
+  Just ref -> atomicModifyIORef' ref $ \found -> case lookup (worker.core, test) found of
     Just _ -> (found, False)
-    Nothing -> (((kind, test), calls) : found, True)
+    Nothing -> (((worker.core, test), (worker.ncalls, worker.beganAt)) : found, True)

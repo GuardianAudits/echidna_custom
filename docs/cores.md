@@ -189,6 +189,11 @@ Found by: withdraw(uint256): foundry after 5210 calls of a worker, echidna after
 Failures found by: only echidna 2, only foundry 1, several 14
 ```
 
+With `echidna-deep` workers the first line also says who left the state at which the
+sequence of the failure began, as in `echidna-deep after 71185 calls of a worker, from a
+state of foundry`. The line `Began at states:` counts for each kind how many sequences began
+at states of each kind, and how many of these found new coverage.
+
 The status line has the numbers of the cores while the run goes on:
 
 ```

@@ -275,6 +275,12 @@ data WorkerState = WorkerState
   , nowRunning  :: !(Maybe Text)
     -- ^ Who runs the sequence of now and where it is from, for messages about
     -- what it finds. Nothing when the config names no kinds of workers
+  , beganAt     :: !(Maybe CoreKind)
+    -- ^ Who left the state of 'starts' at which the sequence of now began. Nothing:
+    -- it began after setUp, or at a state that only this worker has
+  , usedStarts  :: !(Map CoreKind (Int, Int))
+    -- ^ How many sequences began at states of each kind, and how many of these found
+    -- new coverage
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -306,6 +312,8 @@ initialWorkerState =
               , diedOf = Nothing
               , startFile = Nothing
               , nowRunning = Nothing
+              , beganAt = Nothing
+              , usedStarts = Map.empty
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0

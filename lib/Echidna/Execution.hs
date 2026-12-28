@@ -205,6 +205,8 @@ callseqWith coreRun origin publishState vm choices = do
       saved = coreRun >>= (.from)
       start = maybe vm0 (resetTxTransientState . (.state)) saved
       before = foldMap (reverse . (.calls)) saved
+      stateOf = saved >>= (.leftBy)
+  modify' $ \worker -> worker { beganAt = stateOf }
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
   foundRef <- liftIO $ newIORef (length before, [])
@@ -300,7 +302,7 @@ callseqWith coreRun origin publishState vm choices = do
       -- the corpus of a deep worker is for the calls after a start, the file has all
       AllCalls -> ran <$ keepSequence (if kind == EchidnaDeep then made else ran)
       UpToFinding -> liftIO $ readIORef keptRef
-    liftIO $ leaveStart env ran vm'
+    liftIO $ leaveStart env kind ran vm'
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -330,11 +332,13 @@ callseqWith coreRun origin publishState vm choices = do
     workerState
       { -- Reset the new coverage flag
         newCoverage = False
+      , usedStarts = maybe id (\kind -> Map.insertWith add kind (1, fromEnum newCoverage)) stateOf workerState.usedStarts
         -- Keep track of the number of calls to `callseq`
       , ncallseqs = workerState.ncallseqs + 1
       }
 
   pure (resetTxTransientState vm', newCoverage)
+  where add (a, b) (c, d) = (a + c, b + d)
 
 -- | Append values to the dictionary of the worker, if it makes calls with it
 learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
@@ -430,14 +434,14 @@ keepSequence txs = do
   liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
 
 -- | Let 'EchidnaDeep' workers begin at the state that these calls led to.
-leaveStart :: Env -> [Tx] -> VM Concrete -> IO ()
-leaveStart env txs vm = forM_ env.starts $ \starts ->
+leaveStart :: Env -> CoreKind -> [Tx] -> VM Concrete -> IO ()
+leaveStart env kind txs vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
   when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
     let !end = compactVM vm
         !calls = reverse txs
     atomicModifyIORef' starts $ \others ->
-      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls } <| others, ())
+      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls, leftBy = Just kind } <| others, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
@@ -742,7 +746,7 @@ updateOpenTest vm0 fastVm reproducer testRef test = do
   if not looks then pure False else do
     slot <- gets (.covSlot)
     (value, vm') <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
-    firstTime <- if value == BoolValue False then gets (.ncalls) >>= liftIO . noteFound env kind testRef else pure False
+    firstTime <- if value == BoolValue False then get >>= liftIO . noteFound env testRef else pure False
     when wanted $ case env.evm2 of
       Just evm2 | value == BoolValue False -> do
         waits <- liftIO $ (testRef `elem`) <$> unsureTests env
