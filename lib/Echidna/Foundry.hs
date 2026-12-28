@@ -186,6 +186,8 @@ newCore env number vm seed = do
     report $ "Foundry workers use " <> describeCode env.projectCode
     unless (null targets.leftOut) $ report $ "Foundry workers do not call, as in forge: " <> names targets.leftOut
     report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
+    unless (null targets.writes) $ report $ "What these write is thrown away by foundry workers, as in forge. "
+      <> "A check that remembers a value there needs an echidna worker: " <> names targets.writes
   pure FoundryCore
     { core, worker, works, saved, begunAt, sofar, clock
     , functions = functionsOf targets.callable
@@ -272,6 +274,8 @@ data Targets = Targets
     -- ^ What a foundry worker calls of it, with its functions and events as Solidity writes them
   , leftOut  :: [Text]
     -- ^ The names of the others
+  , writes   :: [Text]
+    -- ^ The invariants that can write. Nothing is kept of that after the question
   }
 
 targetsOf :: Env -> VM Concrete -> IO Targets
@@ -281,9 +285,11 @@ targetsOf env vm = do
   contracts <- forM callable $ \(addr, signatures) -> do
     (_, source) <- lookupUsingCodehash env.codehashMap (vm.env.contracts Map.! LitAddr addr) env.dapp (snd <$> env.dapp.solcByHash)
     let (views, others) = partition (onlyReads source) $ filter (mayCall source) $ toList signatures
-    pure (addr, source, views, others)
-  let nothingElse = and [ null others | (_, _, _, others) <- contracts ]
-      used = [ (addr, source, functions) | (addr, source, views, others) <- contracts
+        writes = [ name | signature@(name, _) <- toList signatures, signature `Set.member` env.world.invariants
+                 , isJust (methodOf source signature), not (onlyReads source signature) ]
+    pure (addr, source, views, others, writes)
+  let nothingElse = and [ null others | (_, _, _, others, _) <- contracts ]
+      used = [ (addr, source, functions) | (addr, source, views, others, _) <- contracts
              , let functions = if withViews || nothingElse then views <> others else others, not (null functions) ]
       calls = Set.fromList [ (addr, signature) | (addr, _, signatures) <- used, signature <- signatures ]
   when (null used) $ throwIO $ userError "there is no function that a foundry worker may call, see callTestFunctions in the config"
@@ -291,6 +297,7 @@ targetsOf env vm = do
     { callable
     , chosen = [ ((addr, NE.fromList signatures), declarations env.projectCode source signatures) | (addr, source, signatures) <- used ]
     , leftOut = [ name | (addr, signatures) <- callable, signature@(name, _) <- toList signatures, (addr, signature) `Set.notMember` calls ]
+    , writes = concat [ names | (_, _, _, _, names) <- contracts ]
     }
   where
   conf = env.cfg.campaignConf

@@ -65,6 +65,11 @@ getters of forge-std, and functions `test*` and `table*`. Functions `invariant_*
 without arguments are not called but asked after each call. The first lines of the
 log name what is left out and what is asked.
 
+What an asked function writes is thrown away, as in `forge`. A check that remembers
+its last value inside such a function, to compare the next one with it, can never fail
+this way: it needs an echidna worker, which calls the function as a transaction, or the
+value has to be written by a handler. The log names the functions that can write.
+
 ## Settings
 
 | Key | Default | |

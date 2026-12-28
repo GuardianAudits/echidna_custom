@@ -216,6 +216,7 @@ foundryWorkerTests = testGroup "Foundry workers"
         targets <- targetsOf env vm
         sort targets.leftOut @?= sort (["setUp", "IS_TEST", "testLook", "invariant_small", "invariant_view"] <> more)
         length (concat [ toList signatures | (_, signatures) <- targets.callable ]) @?= 8
+        targets.writes @?= ["invariant_small"]
   , testCase "functions named like a test are called only with callTestFunctions, other names always" $
       forM_ [(False, []), (True, ["testOrder"])] $ \(callTestFunctions, more) -> do
         (env, vm, _) <- prepare "cores/Foundry.sol" "Handlers" Hevm $ \conf -> conf { cores = [Echidna, Foundry], callTestFunctions }
