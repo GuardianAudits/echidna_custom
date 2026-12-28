@@ -291,7 +291,7 @@ setupTxAs Nothing tx@Tx{call = NoCall} = fromEVM $ do
 
 setupTxAs known tx@Tx{call} = fromEVM $ do
   resetState
-  modify' $ \vm -> vm
+  modify' $ \vm -> let !accessed = subState vm in vm
     { result = Nothing
     , state = vm.state
                  { gas = tx.gas
@@ -304,7 +304,7 @@ setupTxAs known tx@Tx{call} = fromEVM $ do
     -- every later SLOAD/SSTORE of the campaign in memory.
     , tx = vm.tx { gasprice = tx.gasprice
                  , origin = LitAddr tx.src
-                 , subState = subState vm
+                 , subState = accessed
                  , recordingStorageAccesses = False
                  , recordedStorageReads = []
                  , recordedStorageWrites = []
@@ -342,9 +342,11 @@ setupTxAs known tx@Tx{call} = fromEVM $ do
       SolCreate bc -> bc
       SolCall cd -> encode cd
       SolCalldata cd -> cd
+    -- evm2 never looks at it, so it must not refer to the 'VM' before the call
     subState vm = let
+        !coinbase = vm.block.coinbase
         initialAccessedAddrs = Set.fromList $
-            [LitAddr tx.src, LitAddr tx.dst, vm.block.coinbase]
+            [LitAddr tx.src, LitAddr tx.dst, coinbase]
           ++ fmap LitAddr ([1..0x11] ++ [0x100]) -- precompile addresses
         touched = if isCreate then [LitAddr tx.src] else [LitAddr tx.src, LitAddr tx.dst]
       in SubState mempty touched initialAccessedAddrs mempty mempty mempty

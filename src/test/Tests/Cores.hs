@@ -3,9 +3,9 @@
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
 module Tests.Cores (coreTests, Campaign, prepare, prepareFor, prepareWith, fuzzAs) where
 
-import Control.Concurrent (forkFinally, forkIO, isEmptyMVar, mkWeakThreadId, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, isEmptyMVar, mkWeakThreadId, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
-import Control.Exception (ErrorCall(..), throwIO, try)
+import Control.Exception (ErrorCall(..), evaluate, throwIO, try)
 import Control.Monad (forM, forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom(..), Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
@@ -25,17 +25,18 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Vector qualified as V
 import Data.Yaml qualified as Y
+import GHC.Conc (ThreadStatus(..), threadStatus)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Mem (performMajorGC)
-import System.Mem.Weak (deRefWeak)
+import System.Mem.Weak (Weak, deRefWeak)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
 import EVM (cheatCode)
 import EVM.ABI (AbiType(..), AbiValue(..))
 import EVM.Solidity (BuildOutput(..), Contracts(..), SolcContract(..))
-import EVM.Types (VM(..), VMType(Concrete), W256, keccak')
+import EVM.Types (Expr(ConcreteBuf, Lit, LogEntry), VM(..), VMType(Concrete), W256, keccak')
 import EVM.Types qualified as EVM (Env(..))
 
 import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
@@ -49,6 +50,7 @@ import Echidna.Exec (execTxWithCov)
 import Echidna.Evm2 (newJudging)
 import Echidna.Execution (beginningAt, callseqDeciding, callseqFrom, callseqWith, keepSequence, updateTests)
 import Echidna.LogicalCoverage (CallStats(..), LogicalCoverage(..), logicalCoverageByCore)
+import Echidna.Minimize.Replay (compactVM)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Prune (pruneCorpus)
@@ -205,6 +207,31 @@ coreTests = testGroup "Kinds of workers"
         (gone,) <$> gets (.usedStarts)
       used @?= Map.singleton Echidna (2, 0)
       assertBool "the state during the first sequence is still there" gone
+  , testCase "a state that is kept does not refer to those before it" $ when Evm2.available $ do
+      (env, vm, _) <- prepare "cores/Cores.sol" "Steps" FastEvm id
+      let forgets = forgetsWith compactVM
+          forgetsWith keep calls = do
+            (marked, weak) <- withMark vm
+            (_, end) <- runReaderT (runStateT (forM_ calls $ execTxWithCov (V.head env.coverageSlots)) marked) env
+            kept <- evaluate $ keep end
+            performMajorGC
+            forgotten <- isNothing <$> deRefWeak weak
+            -- it is still in use here
+            _ <- evaluate $ length kept.logs
+            pure forgotten
+          -- only the state before the first call has this event, which nobody reads, and only
+          -- the event has the thread
+          withMark :: VM Concrete -> IO (VM Concrete, Weak ThreadId)
+          withMark before = do
+            thread <- forkIO $ pure ()
+            let wait = threadStatus thread >>= \status -> when (status /= ThreadFinished) $ threadDelay 1000 >> wait
+            wait
+            (before { logs = [LogEntry (Lit $ fromIntegral $ length $ show thread) (ConcreteBuf "") []] },) <$> mkWeakThreadId thread
+          works = [call "first" 5, call "second" 3]
+      -- nobody has looked at the events; the last call of the second one reverts
+      sequence [forgets works, forgets (works <> [call "first" 1]), forgets [call "first" 1], forgets []] >>= (@?= replicate 4 True)
+      -- a state that is kept as it is has all events of its sequence, or this test shows nothing
+      forgetsWith id works >>= (@?= False)
   , testCase "a medusish-deep worker begins at states of the pool, and changes nothing for a medusish one" $ when Evm2.available $ do
       let campaign cores numbers = do
             made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->

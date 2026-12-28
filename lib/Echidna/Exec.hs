@@ -232,10 +232,11 @@ execTxWith executeTx tx = do
   handleErrorsAndConstruction vmResult vmBeforeTx = case (vmResult, tx.call) of
     (Reversion, _) -> do
       tracesBeforeVMReset <- gets (.traces)
-      logsBeforeVMReset <- gets (.logs)
-      codeContractBeforeVMReset <- gets (.state.codeContract)
-      calldataBeforeVMReset <- gets (.state.calldata)
-      callvalueBeforeVMReset <- gets (.state.callvalue)
+      -- evaluated, or the state after the call would keep the one at its end
+      !logsBeforeVMReset <- gets (.logs)
+      !codeContractBeforeVMReset <- gets (.state.codeContract)
+      !calldataBeforeVMReset <- gets (.state.calldata)
+      !callvalueBeforeVMReset <- gets (.state.callvalue)
       burnedGas <- gets (.burned)
       -- If a transaction reverts reset VM to state before the transaction.
       put vmBeforeTx

@@ -437,14 +437,14 @@ getLogs = times $ do
 
 -- | The state after a reverted call: that before it, but later. What the call was
 -- and how it ended stays, the tests look at it. 'ready' is the 'VM' that was set
--- up for the call.
+-- up for the call. Nothing in the new state refers to that one.
 revertedTo :: VM Concrete -> VM Concrete -> VMResult Concrete -> VM Concrete
 revertedTo vm ready result = vm
-  & #block .~ ready.block
-  & #result ?~ result
-  & #state % #calldata .~ ready.state.calldata
-  & #state % #callvalue .~ ready.state.callvalue
-  & #state % #codeContract .~ ready.state.codeContract
+  & #block !~ ready.block
+  & #result !~ Just result
+  & #state % #calldata !~ ready.state.calldata
+  & #state % #callvalue !~ ready.state.callvalue
+  & #state % #codeContract !~ ready.state.codeContract
 
 data NoAnswer
   = Missing (IO ()) -- ^ Do this and run the call again
@@ -466,17 +466,20 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     changes <- times getChange
     let !contracts = foldl' (applyChange learned) vm.env.contracts changes
         result = if reverted then VMFailure (Revert output) else VMSuccess output
-        end = ready & #result ?~ result
-                    & #logs .~ reverse logs ++ ready.logs
-                    & #burned .~ ready.burned + (ready.state.gas - gasLeft)
-                    & #env .~ vm.env
-                    & #env % #contracts .~ contracts
-                    & #block % #number .~ Lit number
-                    & #block % #timestamp .~ Lit timestamp
+        !earlier = ready.logs
+        -- All of it is evaluated. A field that nobody reads could else refer to the 'VM'
+        -- before the call, and that one to the 'VM' before it.
+        end = ready & #result !~ Just result
+                    & #logs !~ reverse logs ++ earlier
+                    & #burned !~ ready.burned + (ready.state.gas - gasLeft)
+                    & #env !~ vm.env
+                    & #env % #contracts !~ contracts
+                    & #block % #number !~ Lit number
+                    & #block % #timestamp !~ Lit timestamp
         after
           | reverted = revertedTo vm ready result
-              & #logs .~ end.logs
-              & #burned .~ end.burned
+              & #logs !~ end.logs
+              & #burned !~ end.burned
           | otherwise = end
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
