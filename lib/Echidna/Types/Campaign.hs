@@ -193,7 +193,7 @@ data CampaignConf = CampaignConf
   , medusishRules :: Rules
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
   , startsKept :: Int
-    -- ^ How many states wait for 'EchidnaDeep' workers to begin at, the newest ones
+    -- ^ How many states wait for workers of 'isDeep' kinds to begin at, the newest ones
   , smallSteps :: Bool
     -- ^ Whether workers without a core also change numbers by a little, see 'Echidna.ABI.mutateNum'
   , sourceNumbers :: Maybe Bool
@@ -371,6 +371,7 @@ fillsDictionary worker = worker.core /= Foundry
 rulesFor :: CampaignConf -> CoreKind -> Rules
 rulesFor conf = \case
   Medusish -> conf.medusishRules
+  MedusishDeep -> conf.medusishRules { pruneEvery = (rulesOf MedusishDeep).pruneEvery }
   Foundry -> (rulesOf Foundry) { invariants = Just conf.foundryCheckInterval }
   kind -> rulesOf kind
 

@@ -49,7 +49,7 @@ import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), kindsIn)
+import Echidna.Types.Core (CoreKind(..), isDeep, isMedusish, kindsIn)
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
@@ -166,7 +166,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
 -- medusish worker knows a contract by it, see `source_hash` in coverage.rs.
 withoutSourceHash :: [CoreKind] -> [ByteString] -> Maybe String
 withoutSourceHash cores codes
-  | Medusish `elem` cores && not (any hasHash codes) = Just $
+  | any isMedusish cores && not (any hasHash codes) = Just $
       "WARNING: no contract has a hash of its sources in its metadata (bytecode_hash = \"none\"?). For a medusish worker"
       <> " a contract with other immutables or constructor arguments is then a new one each time, and its corpus fills with copies."
   | otherwise = Nothing
@@ -211,11 +211,11 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
   hevmStopped <- newIORef 0
-  foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || Medusish `elem` cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
+  foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || any isMedusish cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
   otherCorpora <- Map.fromList <$> sequence [ (kind,) <$> newIORef mempty | kind <- [minBound ..], kind /= Echidna ]
-  starts <- if EchidnaDeep `elem` cfg.campaignConf.cores then Just <$> newIORef mempty else pure Nothing
+  starts <- if any isDeep cfg.campaignConf.cores then Just <$> newIORef mempty else pure Nothing
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   -- One coverage slot per agent (fuzz workers and the optional symbolic
   -- worker) plus a trailing one for deployment-time coverage.
@@ -225,7 +225,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
       -- others only an assertion is, and they have to go on when it reverted. So
       -- what medusish workers ask are tests of their own.
       properties = [ test { testType = AssertionTest OnRevertOrFalse signature addr } :: EchidnaTest
-                   | Medusish `elem` cfg.campaignConf.cores
+                   | any isMedusish cfg.campaignConf.cores
                    , test@EchidnaTest { testType = AssertionTest OnAssertion signature addr } <- givenTests
                    , signature `Set.member` world.medusaFunctions.properties ]
       tests = givenTests <> properties

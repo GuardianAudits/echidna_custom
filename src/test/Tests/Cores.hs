@@ -184,6 +184,38 @@ coreTests = testGroup "Kinds of workers"
       let sums = (sum $ fst <$> concatMap toList used, sum $ snd <$> concatMap toList used)
       assertBool (show sums) $ snd sums > 0 && fst sums > snd sums && fst sums <= sum ((.ncallseqs) <$> states)
       length [ () | line <- report, "Began at states: echidna-deep at those of echidna " `isPrefixOf` line ] @?= 1
+  , testCase "a medusish-deep worker begins at states of the pool, and changes nothing for a medusish one" $ when Evm2.available $ do
+      let campaign cores numbers = do
+            made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
+              conf { cores, workers = Just 2, seqLen = 100, testLimit = 30000, shrinkLimit = 0 }
+            states <- forM numbers (`stateAfter` made)
+            pure (env, (.usedStarts) <$> states)
+      (alone, _) <- campaign [Medusish] [0]
+      plain <- readIORef (corpusFor alone Medusish)
+      assertBool "the medusish worker kept nothing" $ not (null plain)
+      -- it takes what the other kind left, and what its own sequences leave
+      (env, used) <- campaign [Medusish, MedusishDeep] [0, 1]
+      Map.keys <$> used @?= [[], [Medusish, MedusishDeep]]
+      readIORef (corpusFor env Medusish) >>= (@?= plain)
+      own <- map snd . toList <$> readIORef (corpusFor env MedusishDeep)
+      assertBool "nothing was kept, or calls before a start" $ not (null own) && all ((<= 100) . length) own
+      (other, usedAlone) <- campaign [Medusish, MedusishDeep] [1, 0]
+      Map.keys <$> usedAlone @?= [[MedusishDeep], []]
+      readIORef (corpusFor other Medusish) >>= (@?= plain)
+  , testCase "a failure of a medusish-deep worker has all calls from setUp on" $ when Evm2.available $ do
+      made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
+        conf { cores = [MedusishDeep], seqLen = 100, testLimit = 60000, shrinkLimit = 0 }
+      fuzzAs 0 made
+      let failed e = filter didFail <$> traverse readIORef e.testRefs
+      calls <- failed env >>= \case
+        [test] | length test.reproducer > 150 -> pure test.reproducer
+        tests -> assertFailure $ show [ (test.testType, length test.reproducer) | test <- tests ]
+      -- what hevm said there it says again, in a campaign that knows only these calls
+      (again, vm, dict) <- prepare "cores/Cores.sol" "Far" Hevm $ \conf -> conf { testLimit = 0, shrinkLimit = 0 }
+      bus <- newBroadcastTChanIO
+      stateRef <- newIORef initialWorkerState
+      runAgent (FuzzerAgent 0 0 vm dict [("", pure $ Just calls)] 0 stateRef True) bus again
+      map (.testType) <$> failed again >>= \types -> length types @?= 1
   , testCase "each kind has a corpus of its own" $ do
       -- by the rules of an echidna worker, so that only the corpus differs
       campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->

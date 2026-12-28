@@ -22,7 +22,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, nameOf, rulesOf, startsLater, switchesOff)
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, isDeep, isMedusish, nameOf, rulesOf, startsLater, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -278,16 +278,16 @@ checkCores cfg
   | kind : _ <- filter (/= Echidna) conf.cores, conf.engine == Hevm = Left $ nameOf kind <> " workers need engine: evm2"
   -- Without coverage nothing is kept. A core also learns from what evm2 sees
   | kind : _ <- filter startsLater conf.cores, not conf.coverageEnabled = Left $ nameOf kind <> " workers need coverage: true"
-  | EchidnaDeep `elem` conf.cores, conf.startsKept < 1 = Left "startsKept: a number from 1"
-  | Medusish `elem` conf.cores && cfg.allEvents = Left "medusish workers need allEvents: false, with it every call runs in hevm"
-  | Medusish `elem` conf.cores && noEchidna = Left $ needsEchidna "medusish"
+  | any isDeep conf.cores, conf.startsKept < 1 = Left "startsKept: a number from 1"
+  | kind : _ <- filter isMedusish conf.cores, cfg.allEvents = Left $ nameOf kind <> " workers need allEvents: false, with it every call runs in hevm"
+  | kind : _ <- filter isMedusish conf.cores, noEchidna = Left $ needsEchidna $ nameOf kind
   | Foundry `notElem` conf.cores = Right ()
   | cfg.allEvents = Left "foundry workers need allEvents: false, with it every call runs in hevm"
   | noEchidna = Left $ needsEchidna "foundry"
   | otherwise = Right ()
   where
     conf = cfg.campaignConf
-    noEchidna = isJust cfg.clusterConf && all (`elem` [Medusish, Foundry]) kinds
+    noEchidna = isJust cfg.clusterConf && all (\kind -> isMedusish kind || kind == Foundry) kinds
     needsEchidna kind = "a shard with " <> kind <> " workers needs an echidna worker too, to replay what other shards found"
     kinds = coreOf conf.cores <$> [0 .. getNFuzzWorkers conf - 1]
 

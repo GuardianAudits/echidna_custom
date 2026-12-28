@@ -17,7 +17,7 @@ import Data.Map qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 
-data CoreKind = Echidna | EchidnaDeep | Medusish | Foundry
+data CoreKind = Echidna | EchidnaDeep | Medusish | MedusishDeep | Foundry
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 instance FromJSON CoreKind where
@@ -44,12 +44,22 @@ kindsIn kinds = nub kinds
 nameOf :: CoreKind -> String
 nameOf = \case
   EchidnaDeep -> "echidna-deep"
+  MedusishDeep -> "medusish-deep"
   kind -> toLower <$> show kind
 
 -- | Whether sequences of this kind can begin at a state that another one left. All
 -- calls from setUp on are up to five times 'seqLen' then, which takes hevm long.
 startsLater :: CoreKind -> Bool
-startsLater = (`elem` [EchidnaDeep, Foundry])
+startsLater kind = isDeep kind || kind == Foundry
+
+-- | Whether each sequence begins at a state of the pool that all workers fill. Else
+-- such a kind is like the one without "deep" in its name.
+isDeep :: CoreKind -> Bool
+isDeep = (`elem` [EchidnaDeep, MedusishDeep])
+
+-- | Whether it goes by the rules of Medusa.
+isMedusish :: CoreKind -> Bool
+isMedusish = (`elem` [Medusish, MedusishDeep])
 
 -- | What each worker of these kinds replays at the start. The workers of one
 -- kind have all sequences between them, so every kind makes its corpus from
@@ -156,6 +166,9 @@ rulesOf Medusish = Rules
   , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
   , pruneEvery = Just 5       -- fuzzing/config/config_defaults.go:48
   }
+-- The corpus has only the calls after a start. The pruner runs them after setUp, where
+-- most reach nothing, and would throw them away.
+rulesOf MedusishDeep = (rulesOf Medusish) { pruneEvery = Nothing }
 -- What the core learns from a call never gets here. A sequence that is kept here
 -- is one for the corpus folder, so it has to have something that no file has.
 rulesOf Foundry = (rulesOf Echidna)

@@ -34,7 +34,11 @@ while there is none.
   shortened beside the workers.
 - It needs `engine: evm2` and `coverage: true`.
 - In a cluster the pieces that it takes from other shards still begin after `setUp`.
-- Without this name in the list no state is kept, and everything runs as before.
+- Without a `-deep` kind in the list no state is kept, and everything runs as before.
+
+A `medusish-deep` worker is the same for the rules of Medusa: a medusish worker (see below)
+whose sequences begin at such states, from the same pool. Its corpus is not pruned, because
+it has only the calls after a start, and those cannot be judged from `setUp`.
 
 ## Foundry workers
 
@@ -189,7 +193,7 @@ Found by: withdraw(uint256): foundry after 5210 calls of a worker, echidna after
 Failures found by: only echidna 2, only foundry 1, several 14
 ```
 
-With `echidna-deep` workers the first line also says who left the state at which the
+With `-deep` workers the first line also says who left the state at which the
 sequence of the failure began, as in `echidna-deep after 71185 calls of a worker, from a
 state of foundry`. The line `Began at states:` counts for each kind how many sequences began
 at states of each kind, and how many of these found new coverage.

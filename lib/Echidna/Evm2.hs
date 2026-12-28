@@ -91,7 +91,7 @@ import Echidna.Transaction (hasSelfdestructed, setupTxAs)
 import Echidna.Types (emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..), getNFuzzWorkers, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Core (CoreKind(..), NewRule(..), Rules(..), coreOf, kindsIn)
+import Echidna.Types.Core (CoreKind(..), NewRule(..), Rules(..), coreOf, isMedusish, kindsIn)
 import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry(..), copyCovEntry, newCovEntryLike, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
@@ -224,7 +224,7 @@ workerFor shared ref counts rule = readIORef ref >>= \case
 -- By the first one Echidna's rule says what is new.
 coveragesOf :: Shared -> CoreKind -> [KindCoverage]
 coveragesOf shared kind = mapMaybe (`Map.lookup` shared.coverageOf) $
-  kind : [ Foundry | kind `notElem` [Medusish, Foundry] ]
+  kind : [ Foundry | not (isMedusish kind), kind /= Foundry ]
 
 -- | Note which contracts the machine has now. They are compared by pointer,
 -- so it has to be the map itself, not a computation that gives it.
@@ -581,7 +581,7 @@ getCoverage env evm2 worker entryOf result = do
       if evm2.reports == NewCoverage
         then do
           entry <- entriesOf contract
-          when (any (`elem` env.cfg.campaignConf.cores) [Medusish, Foundry]) $ sameAsBefore unit entry
+          when (any (\kind -> isMedusish kind || kind == Foundry) env.cfg.campaignConf.cores) $ sameAsBefore unit entry
           modifyIORef' worker.units $ IntMap.insert unit entry
         else modifyIORef' worker.codes $ IntMap.insert unit contract
   let entryAt unit = IntMap.lookup unit <$> readIORef worker.units >>= \case

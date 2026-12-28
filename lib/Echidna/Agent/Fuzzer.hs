@@ -59,7 +59,7 @@ import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, nameOf, placeOf)
+import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
@@ -242,7 +242,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
   -- What other shards found is replayed by the echidna workers of a shard, see
   -- 'Echidna.Config.checkCores'. A medusish worker does the same there as elsewhere.
   fuzzAsEchidna = ((,) <$> gets (.core) <*> asks (.cluster)) >>= \case
-    (kind, Just cluster) | kind /= Medusish -> clusterStep cluster callback vm ownSequence
+    (kind, Just cluster) | not (isMedusish kind) -> clusterStep cluster callback vm ownSequence
     _ -> ownSequence
 
   ownSequence = do
@@ -250,11 +250,11 @@ fuzzerLoop foundry callback vm testLimit bus = do
     void $ randseq vm.env.contracts >>= callseqWith (Just $ beginningAt start) Generated callback vm . map (fmap Just)
 
   -- the others throw no dice for it
-  chooseStart = gets (.core) >>= \case
-    EchidnaDeep -> do
+  chooseStart = gets (isDeep . (.core)) >>= \case
+    False -> pure Nothing
+    True -> do
       starts <- maybe (pure mempty) (liftIO . readIORef) =<< asks (.starts)
       if null starts then pure Nothing else Just . Seq.index starts <$> getRandomR (0, length starts - 1)
-    _ -> pure Nothing
 
   checkMessages = do
      -- Non-blocking read
@@ -525,7 +525,7 @@ genStandardSeq deployedContracts = do
        -- A foundry worker comes here for a sequence that its core cannot give, and
        -- its rule is for the calls of the core.
        core <- gets (.core)
-       let decide = if core == Medusish then rules.decide else SequenceFirst
+       let decide = if isMedusish core then rules.decide else SequenceFirst
        randTxs <- decideBy decide $ replicate seqLen (genTx world deployedContracts)
        -- Generate a random mutator
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)

@@ -29,7 +29,7 @@ import Echidna.Types.Cache
 import Echidna.Types.Campaign (CampaignConf)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
 import Echidna.SourceAnalysis.Literals (ProjectCode)
-import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Core (CoreKind(..), isMedusish)
 import Echidna.Types.SavedState (SavedState)
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
@@ -225,7 +225,7 @@ data Env = Env
     -- ^ of the other kinds, see 'corpusFor'. That of 'Foundry' has what they found that is
     -- new to all. They fuzz with another corpus, which only the core has.
   , starts :: Maybe (IORef (Seq SavedState))
-    -- ^ With 'EchidnaDeep' workers: the states that the last kept sequences of all
+    -- ^ With workers of 'isDeep' kinds: the states that the last kept sequences of all
     -- workers left, the newest first
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
 
@@ -267,9 +267,9 @@ corpusFor env = \case
 -- | The tests that workers of this kind ask after calls.
 invariantsOf :: Env -> CoreKind -> [(IORef EchidnaTest, ByteString)]
 invariantsOf env = \case
-  Echidna -> []
-  Medusish -> env.medusishInvariants
   Foundry -> env.foundryInvariants
+  kind | isMedusish kind -> env.medusishInvariants
+       | otherwise -> []
 
 -- | How many sequences the corpora of all kinds have together.
 totalCorpusSize :: Env -> IO Int

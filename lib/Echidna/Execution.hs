@@ -51,7 +51,7 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..), nameOf)
+import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..), isMedusish, nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -206,6 +206,8 @@ callseqWith coreRun origin publishState vm choices = do
       start = maybe vm0 (resetTxTransientState . (.state)) saved
       before = foldMap (reverse . (.calls)) saved
       stateOf = saved >>= (.leftBy)
+      -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
+      afterStart = if isJust stateOf then drop (length before) else id
   modify' $ \worker -> worker { beganAt = stateOf }
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
@@ -245,7 +247,7 @@ callseqWith coreRun origin publishState vm choices = do
       when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
       when (rules.keep == UpToFinding && new && maybe True (\cluster -> isReplaying || isOwnCall cluster tx) env.cluster) $ do
         calls <- liftIO $ reverse <$> readIORef ranRef
-        keepSequence calls
+        keepSequence $ afterStart calls
         liftIO $ writeIORef keptRef calls
       r <$ liftIO (forM_ coreRun $ \core -> core.afterCall tx r)
     -- keeps how each call ended, for the comparison
@@ -299,8 +301,7 @@ callseqWith coreRun origin publishState vm choices = do
   when intoCorpus $ do
     kind <- gets (.core)
     inCorpus <- case rules.keep of
-      -- the corpus of a deep worker is for the calls after a start, the file has all
-      AllCalls -> ran <$ keepSequence (if kind == EchidnaDeep then made else ran)
+      AllCalls -> ran <$ keepSequence (afterStart ran)
       UpToFinding -> liftIO $ readIORef keptRef
     liftIO $ leaveStart env kind ran vm'
     newSize <- liftIO $ totalCorpusSize env
@@ -433,7 +434,7 @@ keepSequence txs = do
   let !entry = force (ncallseqs + 1, txs)
   liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
 
--- | Let 'EchidnaDeep' workers begin at the state that these calls led to.
+-- | Let the workers of 'isDeep' kinds begin at the state that these calls led to.
 leaveStart :: Env -> CoreKind -> [Tx] -> VM Concrete -> IO ()
 leaveStart env kind txs vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
@@ -673,7 +674,7 @@ askInvariants vm0 vm soFar = do
 -- | What of an invariant is a failure for a worker of this kind.
 failsOn :: CampaignConf -> CoreKind -> FailsOn
 failsOn conf = \case
-  Medusish -> OnRevertOrFalse
+  kind | isMedusish kind -> OnRevertOrFalse
   _ | conf.foundryInvariantReverts -> OnAssertionOrRevert
     | otherwise -> OnAssertion
 
