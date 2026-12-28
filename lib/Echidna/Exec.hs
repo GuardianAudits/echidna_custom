@@ -49,7 +49,6 @@ import EVM.GetCode qualified as GetCode
 import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
-import Echidna.ABI (abiCalldata, encodeSig)
 import Echidna.Events (emptyEvents)
 import Echidna.Evm2 (askAll, askEvm2, callEvm2, callName, countsIn, judgeIn, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
 import Echidna.Evm2.Precompiles (hevmSettings)
@@ -61,7 +60,6 @@ import Echidna.Transaction
 import Echidna.Types (ExecException(..), fromEVM, emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (Env(..), EConfig(..), UIConf(..), OperationMode(..), OutputFormat(Text))
-import Echidna.Types.Signature (SolSignature)
 import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry, isJumpOp, newCovEntry, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
@@ -306,16 +304,16 @@ clearTxBookkeeping vm =
      , keccakPreImgs = mempty
      }
 
--- | What these functions of a contract return, called from this sender in the
--- same state. 'Nothing' for one that does more than return, 'execQuestion' has
--- to run it.
-execQuestions :: (MonadIO m, MonadReader Env m) => CovSlot -> VM Concrete -> Addr -> Addr -> [SolSignature] -> m [Maybe BS.ByteString]
-execQuestions slot vm sender target signatures = do
+-- | What a contract returns for each calldata, called from this sender in the
+-- same state. 'Nothing' when it does more than return, 'execQuestion' has to
+-- run it.
+execQuestions :: (MonadIO m, MonadReader Env m) => CovSlot -> VM Concrete -> Addr -> Addr -> [BS.ByteString] -> m [Maybe BS.ByteString]
+execQuestions slot vm sender target questions = do
   env <- ask
   case env.evm2 of
-    Just evm2 | env.cfg.campaignConf.engine == FastEvm, not (null signatures) ->
-      liftIO $ askAll env evm2 slot vm sender target env.cfg.txConf.txGas [ abiCalldata (encodeSig s) mempty | s <- signatures ]
-    _ -> pure $ Nothing <$ signatures
+    Just evm2 | env.cfg.campaignConf.engine == FastEvm, not (null questions) ->
+      liftIO $ askAll env evm2 slot vm sender target env.cfg.txConf.txGas questions
+    _ -> pure $ Nothing <$ questions
 
 -- | Run a call whose changes nobody needs, only its answer, in evm2 if it can.
 execQuestion

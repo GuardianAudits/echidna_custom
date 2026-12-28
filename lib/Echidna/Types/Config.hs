@@ -1,6 +1,7 @@
 module Echidna.Types.Config where
 
 import Control.Concurrent.STM (TChan)
+import Data.ByteString (ByteString)
 import Data.Aeson (FromJSON(..), withText)
 import Data.Aeson.Key (Key)
 import Data.IORef (IORef, atomicModifyIORef', readIORef, writeIORef)
@@ -194,8 +195,9 @@ data Env = Env
   , bus :: Bus
 
   , testRefs :: [IORef EchidnaTest]
-  , invariantRefs :: [IORef EchidnaTest]
-    -- ^ Those of 'testRefs' that foundry workers ask after calls, found once: they ask often
+  , invariantRefs :: [(IORef EchidnaTest, ByteString)]
+    -- ^ Those of 'testRefs' that foundry workers ask after calls, each with the
+    -- calldata of the question. Made once: they ask often
   , hevmQueue :: Maybe HevmQueue
     -- ^ What hevm has to run while foundry workers go on, see 'Echidna.Shorten.withThreads'
   , coverageRefInit :: IORef CoverageMap

@@ -556,13 +556,13 @@ askInvariants vm0 vm soFar = do
   how <- gets (.nowRunning)
   let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
   enough <- liftIO $ testsWithSecond env
-  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) $ filter (`notElem` enough) env.invariantRefs
+  tests <- liftIO $ sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- env.invariantRefs, ref `notElem` enough ]
   let asked = Map.fromListWith (flip (<>))
-        [ (addr, [(signature, (ref, test))]) | (ref, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests ]
+        [ (addr, [(calldata, (signature, ref, test))]) | (ref, calldata, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests ]
   forM_ (Map.toList asked) $ \(addr, invariants) -> do
     returned <- execQuestions (env.coverageSlots V.! slot) vm (env.cfg.testConf.testSender addr) addr (fst <$> invariants)
     -- the others may have failed
-    forM_ [ invariant | (invariant, Nothing) <- zip invariants returned ] $ \(signature@(name, _), (testRef, open)) -> do
+    forM_ [ invariant | ((_, invariant), Nothing) <- zip invariants returned ] $ \(signature@(name, _), testRef, open) -> do
       let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
           whole = reverse $ question : soFar
           test = open { testType = AssertionTest failsOn signature addr }

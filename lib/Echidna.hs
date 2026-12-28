@@ -195,7 +195,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coverageSlots <- V.generateM (getNWorkers cfg.campaignConf + 1) newCovSlot
   let deploymentSlot = V.last coverageSlots
   testRefs <- traverse newIORef tests
-  let invariantRefs = [ ref | (ref, EchidnaTest { testType = AssertionTest _ signature _ }) <- zip testRefs tests, signature `Set.member` world.invariants ]
+  let invariantRefs = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest _ signature _ }) <- zip testRefs tests, signature `Set.member` world.invariants ]
   evm2 <- if cfg.campaignConf.engine == Hevm then pure Nothing else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
   forkContracts <- newIORef mempty
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
