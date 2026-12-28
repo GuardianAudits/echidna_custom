@@ -85,7 +85,7 @@ later env kind failure run = case env.hevmQueue of
         modifyTVar' queue.waiting (|> second.run)
         pure Nothing
       (_, second) -> second <$ writeTVar queue.unsure others
-  fileFor test txs = (\dir -> dir </> waitingFolder </> show (abs $ hash (show test.testType, show txs)) <.> "txt") <$> env.cfg.campaignConf.corpusDir
+  fileFor test txs = (\dir -> dir </> waitingFolder </> show (abs $ hash (show test.testType, txs)) <.> "txt") <$> env.cfg.campaignConf.corpusDir
   ignore :: IOException -> IO ()
   ignore _ = pure ()
 
