@@ -298,13 +298,17 @@ foundryWorkerTests = testGroup "Foundry workers"
         let long call = fst call.delay > env.cfg.txConf.maxTimeDelay || snd call.delay > env.cfg.txConf.maxBlockDelay
         [ any long test.reproducer | test <- tests, didFail test ] @?= [ True | _ <- wanted ]
   , withCores "whole runs in Rust keep that time too, and hevm confirms what fails" $
-      forM_ [(ways, keeps) | ways <- [StepByStep, WholeRuns], keeps <- [True, False]] $ \(foundryRuns, foundryKeepsTimeOfReverts) -> do
-        (env, vm, dict) <- prepare "cores/Foundry.sol" "Passing" FastEvm $ \conf ->
+      -- without waits the core leaves reverted calls out of the way to a saved state
+      forM_ [(ways, keeps, waits) | ways <- [StepByStep, WholeRuns], keeps <- [True, False], waits <- [True, False]] $ \(foundryRuns, foundryKeepsTimeOfReverts, waits) -> do
+        (env0, vm, dict) <- prepare "cores/Foundry.sol" "Passing" FastEvm $ \conf ->
           (alone Foundry conf) { foundryKeepsTimeOfReverts, foundryRuns, foundryBatch = Just 100, shrinkLimit = 100, testLimit = 60000 }
+        let env = if waits then env0 else env0 { cfg = env0.cfg { txConf = env0.cfg.txConf { maxTimeDelay = 0, maxBlockDelay = 0 } } }
         void $ agent env vm dict { defSeed = 1 } [] 60000
         failed <- sort <$> failures env
         if foundryKeepsTimeOfReverts then failed @?= ["high", "invariant_now", "invariant_seen", "lastOne", "late", "row"]
           else assertBool (show failed) $ not $ any (`elem` failed) ["high", "row"]
+        notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+        [ note | note <- Map.keys notes, any (`isPrefixOf` note) ["evm2: a run of a foundry worker ends differently", "evm2: sequences checked in hevm, DIFFERENT"] ] @?= []
   , withCores "the invariants are asked at the time that a reverted call left, if wanted" $
       -- after the last call and between two calls
       forM_ [(ways, keeps, at) | ways <- [StepByStep, WholeRuns], keeps <- [True, False], at <- [("OnlyThen", 1), ("Between", 20)]] $ \(foundryRuns, foundryKeepsTimeOfReverts, (contract, seqLen)) -> do
