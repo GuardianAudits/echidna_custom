@@ -81,6 +81,11 @@ data ValueRule = EchidnaValues | MedusaValues
 data Build = EchidnaMutators | MedusaStrategies
   deriving (Eq, Show)
 
+-- | Which function a fresh call is of: any with the same chance, or by the
+-- groups of 'MedusaFunctions'.
+data Choose = AllAlike | MedusaChoice
+  deriving (Eq, Show)
+
 data Rules = Rules
   { decide      :: !Decide
   , keep        :: !Keep
@@ -94,9 +99,16 @@ data Rules = Rules
   , freshShare  :: !Double
     -- ^ The share of sequences that take no call from the corpus
   , build       :: !Build
+  , choose      :: !Choose
   , invariants  :: !(Maybe Int)
-    -- ^ With a number the invariants, see 'isInvariant', are asked after every
+    -- ^ With a number the invariants, see 'invariantsOf', are asked after every
     -- so many calls of a sequence and after its last one. With 0 only then.
+  , endAtFailure :: !Bool
+    -- ^ Whether a sequence ends with the call after which a test failed that
+    -- had not failed before
+  , pruneEvery  :: !(Maybe Int)
+    -- ^ After how many minutes, again and again, sequences leave the corpus that
+    -- the others make needless, see "Echidna.Prune"
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -110,7 +122,10 @@ rulesOf Echidna = Rules
   , arithmetic = False
   , freshShare = 0
   , build = EchidnaMutators
+  , choose = AllAlike
   , invariants = Nothing
+  , endAtFailure = False
+  , pruneEvery = Nothing
   }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
@@ -122,7 +137,10 @@ rulesOf Medusish = Rules
   , arithmetic = True         -- fuzzing/valuegeneration/generator_mutational.go:116-145
   , freshShare = 0.3          -- fuzzing/fuzzer.go:916
   , build = MedusaStrategies  -- fuzzing/fuzzer_worker_sequence_generator.go:376-480
-  , invariants = Nothing
+  , choose = MedusaChoice     -- fuzzing/fuzzer_worker_sequence_generator.go:282-304
+  , invariants = Just 1       -- fuzzing/test_case_property_provider.go:265-298
+  , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
+  , pruneEvery = Just 5       -- fuzzing/config/config_defaults.go:48
   }
 -- What the core learns from a call never gets here. A sequence that is kept here
 -- is one for the corpus folder, so it has to have something that no file has.
@@ -145,6 +163,10 @@ switches =
   , ("arithmetic",       \rules -> rules { arithmetic = echidna.arithmetic })
   , ("freshShare",       \rules -> rules { freshShare = echidna.freshShare })
   , ("medusaStrategies", \rules -> rules { build = echidna.build })
+    -- together, for a function has to be either chosen or asked
+  , ("medusaFunctions",  \rules -> rules { choose = echidna.choose, invariants = echidna.invariants })
+  , ("endAtFailure",     \rules -> rules { endAtFailure = echidna.endAtFailure })
+  , ("prune",            \rules -> rules { pruneEvery = echidna.pruneEvery })
   ]
   where echidna = rulesOf Echidna
 

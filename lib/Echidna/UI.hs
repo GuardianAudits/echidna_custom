@@ -44,6 +44,7 @@ import Echidna.MCP (runStreamableMCPServer)
 import Echidna.Onchain (showError)
 import Echidna.HevmQueue (hasWaiting, unsureTests, waitingFolder)
 import Echidna.Shorten (withThreads)
+import Echidna.Prune (startPruning)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
@@ -124,6 +125,8 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
         forM (zip corpusChunks [0..(nworkers-1)]) $
           liftIO . uncurry (spawnWorker perWorkerTestLimit)
 
+  pruners <- liftIO $ startPruning env vm dict.defSeed
+
   case effectiveMode of
     Interactive -> do
       -- Channel to push events to update UI
@@ -202,7 +205,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       forM_ [uiEventsForwarderStopVar, corpusSaverStopVar] takeMVar
       liftIO stopBeside
 
-      liftIO $ killThread ticker
+      liftIO $ mapM_ killThread (ticker : pruners)
 
       states <- workerStates workers
       liftIO . putStrLn =<< ppCampaign states
@@ -254,7 +257,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       forM_ [uiEventsForwarderStopVar, corpusSaverStopVar] takeMVar
       liftIO stopBeside
 
-      liftIO $ killThread ticker
+      liftIO $ mapM_ killThread (ticker : pruners)
 
       -- print final status regardless of the last scheduled update
       liftIO printStatus

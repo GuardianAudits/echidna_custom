@@ -1,4 +1,4 @@
--- | The threads beside the workers of a campaign with foundry workers. They let
+-- | The threads beside the workers of a campaign with other cores than Echidna's. They let
 -- hevm run what waits for it, and make the sequences of failed tests shorter.
 -- The attempts run in evm2; what a test gets as its sequence hevm has seen fail.
 module Echidna.Shorten
@@ -43,12 +43,12 @@ import Echidna.Unconfirmed (Dispute(..), askHevm, keepFirst)
 import Echidna.Worker (pushCampaignEvent)
 
 -- | The environment for a campaign with these threads, and what ends them. It is
--- the same as before without foundry workers or evm2. Two threads: a failure
+-- the same as before without other cores or evm2. Two threads: a failure
 -- that hevm looks at for a minute does not hold up the others. More would take
 -- more memory. Only one of them shortens.
 withThreads :: Env -> VM Concrete -> IO (Env, IO ())
 withThreads env0 vm
-  | isNothing env0.evm2 || Foundry `notElem` env0.cfg.campaignConf.cores = pure (env0, pure ())
+  | isNothing env0.evm2 || all (== Echidna) env0.cfg.campaignConf.cores = pure (env0, pure ())
   | otherwise = do
       queue <- newHevmQueue
       let env = env0 { hevmQueue = Just queue }

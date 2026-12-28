@@ -1,49 +1,72 @@
+{-# LANGUAGE DerivingStrategies #-}
+
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
 module Tests.Cores (coreTests, Campaign, prepare, prepareFor, prepareWith, fuzzAs) where
 
 import Control.Concurrent (forkFinally, isEmptyMVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Concurrent.STM (TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
-import Control.Exception (throwIO)
-import Control.Monad (forM, forM_, void, when)
-import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Random.Strict (evalRandT, mkStdGen)
-import Control.Monad.Reader (runReaderT)
-import Control.Monad.State.Strict (runStateT)
+import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
+import Control.Exception (ErrorCall(..), throwIO, try)
+import Control.Monad (forM, forM_, replicateM, void, when)
+import Control.Monad.Catch (MonadThrow(..))
+import Control.Monad.Random.Strict (MonadRandom(..), Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
+import Control.Monad.Reader (ReaderT, runReaderT)
+import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, runStateT, state)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
-import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (isInfixOf, isPrefixOf, sort)
+import Data.IORef (modifyIORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (genericLength, isInfixOf, isPrefixOf, sort)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Vector qualified as V
 import Data.Yaml qualified as Y
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
-import EVM.Types (VM, VMType(Concrete), W256, keccak')
+import EVM (cheatCode)
+import EVM.ABI (AbiType(..), AbiValue(..))
+import EVM.Solidity (BuildOutput(..), Contracts(..), SolcContract(..))
+import EVM.Types (VM(..), VMType(Concrete), W256, keccak')
+import EVM.Types qualified as EVM (Env(..))
 
-import Common (overrideQuiet, runContract, solcV, withSolcVersion)
-import Echidna (prepareContract)
-import Echidna.ABI (GenDict)
-import Echidna.Agent.Fuzzer (FuzzerAgent(..))
+import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
+import Echidna (prepareContract, withoutSourceHash)
+import Echidna.ABI (GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt, medusaLiterals)
+import Echidna.Agent.Fuzzer (FuzzerAgent(..), genMedusishSeq)
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
-import Echidna.Execution (updateTests)
+import Echidna.Evm2 (judgeIn)
+import Echidna.Exec (execTxWithCov)
+import Echidna.Evm2 (newJudging)
+import Echidna.Execution (callseqDeciding, callseqFrom, keepSequence, updateTests)
 import Echidna.LogicalCoverage (CallStats(..), LogicalCoverage(..), logicalCoverageByCore)
+import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy)
+import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
+import Echidna.Prune (pruneCorpus)
 import Echidna.Solidity (compileContracts)
+import Echidna.SourceAnalysis.Literals (Literals(..))
+import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
+import Echidna.SymExec.Symbolic (forceAddr)
+import Echidna.Transaction (changeTx, genTx)
+import Echidna.Types (ExecException(..))
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
-import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
+import Echidna.Types.Cluster (SequenceOrigin(..))
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep(..), NewRule(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
-import Echidna.Types.Solidity (SolConf(..))
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail)
+import Echidna.Types.Solidity (Filter(..), SolConf(..))
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail)
+import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.UI.Report (ppCampaign)
 
 coreTests :: TestTree
@@ -80,12 +103,16 @@ coreTests = testGroup "Kinds of workers"
         wrong ("foundryMaxFuzzDictionaryLiterals: " <> value) "foundryMaxFuzzDictionaryLiterals: a number from 1, or max"
   , testCase "what other kinds of workers cannot have is refused" $ do
       let refused yaml = either id (const "nothing") . checkCores <$> right yaml
-      refused "cores: [echidna, medusish]" >>= (@?= "medusish workers are not finished yet")
+      refused "cores: [medusish]\nengine: hevm" >>= (@?= "medusish workers need engine: evm2")
       refused "cores: [foundry]\nengine: hevm" >>= (@?= "foundry workers need engine: evm2")
       refused "cores: [echidna]\nengine: hevm" >>= (@?= "nothing")
       when Evm2.available $ do
         let foundry more = refused $ "cores: [echidna, foundry]\nengine: evm2" <> more
         foundry "" >>= (@?= "nothing")
+        refused "cores: [echidna, medusish, foundry]\nengine: evm2" >>= (@?= "nothing")
+        forM_ ["medusish", "echidna, medusish, foundry"] $ \cores ->
+          refused ("cores: [" <> cores <> "]\nengine: evm2\ncluster:\n  isolated: true")
+            >>= (@?= "medusish workers do not work in a cluster yet")
         foundry "\ncoverage: false" >>= (@?= "foundry workers need coverage: true")
         foundry "\nallEvents: true" >>= (@?= "foundry workers need allEvents: false, with it every call runs in hevm")
         foundry "\nworkers: 2\ncluster:\n  isolated: true" >>= (@?= "nothing")
@@ -178,6 +205,14 @@ coreTests = testGroup "Kinds of workers"
         update $ \test -> if this test /= first then pure Nothing else
           Just test { state = Large 99, workerId = Just 0 } <$ liftIO (change other)
         (.workerId) <$> readIORef testRef >>= (@?= Just other)
+  , testCase "for whom a call is new, by the kind of the worker" $ when Evm2.available $ do
+      let judges cores = do
+            (env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, workers = Just $ fromIntegral $ length cores }
+            evm2 <- maybe (assertFailure "no evm2") pure env.evm2
+            pure $ judgeIn env evm2 <$> take (length cores) (toList env.coverageSlots)
+      judges [Echidna, Medusish, Foundry] >>= (@?= [Just (Echidna, EchidnaNew), Just (Medusish, MedusaNew), Nothing])
+      judges [Echidna] >>= (@?= [Nothing])
+      judges [Foundry] >>= (@?= [Nothing])
   , testCase "an echidna worker finds the same beside another kind" $ when Evm2.available $ do
       let corpusOf cores workersBefore = do
             campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
@@ -193,6 +228,432 @@ coreTests = testGroup "Kinds of workers"
       (beside, more) <- corpusOf [Echidna, Medusish] [1]
       beside @?= corpus
       assertBool "the coverage of all lost something" $ more >= points
+  , testCase "a sequence is kept up to each call that found something" $
+      withSystemTempDirectory "corpus" $ \dir -> do
+        campaign@(env, vm, _) <- prepare "cores/Cores.sol" "Finds" Hevm $ \conf -> conf { corpusDir = Just dir }
+        events <- atomically $ dupTChan env.eventQueue
+        let calls = [call "plain" 1, call "plain" 2, call "branch" 7, call "plain" 3, call "plain" 4]
+            run = void . callseqFrom Generated (pure ()) vm
+        asWorker (rulesOf Echidna) { keep = UpToFinding } campaign $ do
+          -- everything but the two branches is known after this
+          run $ [call name x | name <- ["plain", "branch"], x <- [0, 1, 1]] <> [call "plain" 1]
+          liftIO $ writeIORef env.medusishCorpusRef mempty
+          void $ liftIO $ atomically $ flushTChan events
+          run calls
+          run calls -- nothing is new any more
+        -- it was the second sequence, which is its weight
+        readIORef env.medusishCorpusRef >>= (@?= [(2, take 3 calls)]) . toList
+        length <$> readIORef env.corpusRef >>= (@?= 0)
+        atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
+        map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 3 calls])
+  , testCase "two finds of one sequence are two entries and one file" $
+      withSystemTempDirectory "corpus" $ \dir -> do
+        campaign@(env, vm, _) <- prepare "cores/Cores.sol" "Finds" Hevm $ \conf -> conf { corpusDir = Just dir }
+        events <- atomically $ dupTChan env.eventQueue
+        let calls = [call "plain" 1, call "branch" 7, call "plain" 2, call "branch" 9, call "plain" 3]
+            run = void . callseqFrom Generated (pure ()) vm
+        asWorker (rulesOf Echidna) { keep = UpToFinding } campaign $ do
+          run $ [call name x | name <- ["plain", "branch"], x <- [0, 1, 1]] <> [call "plain" 1]
+          liftIO $ writeIORef env.medusishCorpusRef mempty
+          void $ liftIO $ atomically $ flushTChan events
+          run calls
+        readIORef env.medusishCorpusRef >>= (@?= [(2, take 2 calls), (2, take 4 calls)]) . toList
+        atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
+        map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 4 calls])
+  , testCase "the four ways to use the corpus" $ do
+      let short = ["a1", "a2", "a3", "a4"]
+          long = ["b1", "b2", "b3", "b4", "b5", "b6"]
+          free n = replicate n "."
+          padded names = names <> free (10 - length names)
+          -- everything that 5,000 draws give, for a first entry and a second one
+          shapes strategy seqLen first second = Set.fromList
+            [ evalRand (layOut strategy seqLen [first, second]) (mkStdGen seed) | seed <- [1 .. 5000] ]
+      shapes Head 10 short long @?= Set.fromList [padded short]
+      shapes Tail 10 short long @?= Set.fromList [free (10 - n) <> drop (4 - n) short | n <- [1 .. 4]]
+      shapes Splice 10 short long @?= Set.fromList
+        [padded $ take n short <> drop (6 - m) long | n <- [1 .. 4], m <- [0 .. 6]]
+      shapes Interleave 10 short long @?= Set.fromList
+        [ padded $ concat [take 1 (drop i (take n short)) <> take 1 (drop i (take m long)) | i <- [0 .. 5]]
+        | n <- [1 .. 4], m <- [0 .. 6] ]
+      -- entries that do not fit are cut
+      shapes Head 3 short long @?= Set.fromList [["a1", "a2", "a3"]]
+      shapes Tail 3 short long @?= Set.fromList [free (3 - n) <> drop (4 - n) short | n <- [1 .. 3]]
+      shapes Splice 3 short long @?= Set.fromList
+        [take 3 $ take n short <> drop (6 - m) long <> free 3 | n <- [1 .. 3], m <- [0 .. 3 - n]]
+  , testCase "how often each way is taken" $ do
+      let draws = evalRand (replicateM 100000 $ pickStrategy 0.3) (mkStdGen 1)
+          share picked = genericLength (filter picked draws) / 100000 :: Double
+          -- as a part of what is expected, so that the rare ones count too:
+          -- of the rarest there are some 530
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.15 * expected
+          weightsOfMedusa = -- fuzzing/fuzzer.go:917-924
+            [ (Head, False, 800), (Tail, False, 100), (Splice, False, 200), (Interleave, False, 100)
+            , (Head, True, 80), (Tail, True, 10), (Splice, True, 20), (Interleave, True, 10) ]
+      near 0.3 $ share isNothing
+      forM_ weightsOfMedusa $ \(strategy, changed, weight) ->
+        near (0.7 * weight / 1320) $ share (== Just (strategy, changed))
+      share (const True) @?= 1
+      -- without a corpus everything is fresh
+      evalRand (medusishBase 0 5 mempty) (mkStdGen 1) @?= (replicate 5 Fresh, False)
+  , testCase "a returned value is there for the next call and gone after the sequence" $ do
+      let both engine = do
+            (before, during, after) <- learnedBy (rulesOf Medusish) { keep = AllCalls } engine
+            -- before the first call, before the second and before the third
+            during @?= [(False, False, 0), (True, False, 0), (True, False, 1)]
+            after @?= before
+      both Hevm
+      when Evm2.available $ both FastEvm
+  , testCase "an echidna worker learns at the end, from events too, and keeps it" $ do
+      (before, during, (values, wholeCalls)) <- learnedBy (rulesOf Echidna) Hevm
+      during @?= [(False, False, 0), (False, False, 0), (False, False, 0)]
+      let new = Set.map toInteger $ values `Set.difference` fst before
+      new @?= Set.fromList [1111111116, 2222222227]
+      assertBool "no whole call was kept" $ wholeCalls > snd before
+  , testCase "with noEvents switched off a medusish worker learns from events" $ do
+      (before, during, after) <- learnedBy (rulesOf Medusish) { keep = AllCalls, learnEvents = True } Hevm
+      during @?= [(False, False, 0), (True, True, 0), (True, True, 1)]
+      after @?= before
+  , testCase "integers by the rule of Medusa" $ do
+      let big = [1000003, 2 ^ (200 :: Int) + 5]
+          numbers = big <> [-7]
+          dict steps = emptyDict { valueRule = MedusaValues, arithmetic = steps, integers = Set.fromList numbers }
+          draws steps from signed bits = evalRand (replicateM 100000 $ medusaInt (dict steps) from signed bits) (mkStdGen 3)
+          wrapped :: Bool -> Int -> Integer -> Integer
+          wrapped signed bits x
+            | signed && low >= 2 ^ (bits - 1) = low - 2 ^ bits
+            | otherwise = low
+            where low = x `mod` (2 ^ bits)
+          ends signed bits = if signed then [-(2 ^ (bits - 1)), 2 ^ (bits - 1) - 1] else [2 ^ bits - 1]
+          share p xs = genericLength (filter p xs) / genericLength xs :: Double
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.01
+      forM_ [(signed, bits) | signed <- [False, True], bits <- [8, 32, 256 :: Int]] $ \(signed, bits) -> do
+        let known = Set.fromList $ wrapped signed bits <$> numbers <> ends signed bits
+            plain = draws False Nothing signed bits
+            lowest = if signed then -(2 ^ (bits - 1)) else 0
+        assertBool "outside its type" $ all (\x -> x >= lowest && x < lowest + 2 ^ bits) $ plain <> draws True Nothing signed bits
+        assertEqual "an integer of the dictionary never came" mempty $ known `Set.difference` Set.fromList plain
+        -- a small type gets some of them by chance
+        when (bits > 8) $ near 0.5 $ share (`Set.member` known) plain
+        assertBool "one integer comes too often" $
+          and [ abs (share (== x) plain - 0.5 / genericLength (Set.toList known)) < 0.01 | bits > 8, x <- Set.toList known ]
+      -- with arithmetic: a quarter as they are, a quarter after one step
+      let inputs = numbers <> ends False 256
+          sums x = Set.fromList $ wrapped False 256 <$> concat [[x + y, x - y, x * y] | y <- inputs]
+          one = Set.unions $ sums . wrapped False 256 <$> inputs
+          stepped = draws True Nothing False 256
+      -- a quarter of all, less those that leave the number and some divisions
+      let ofOneStep = share (\x -> x `Set.member` one && x `notElem` (wrapped False 256 <$> inputs)) stepped
+      assertBool (show ofOneStep) $ ofOneStep > 0.12 && ofOneStep < 0.25
+      -- from a value of its own
+      near 0.5 $ share (== 77) $ draws False (Just 77) False 256
+  , testCase "one step of arithmetic gives the numbers that it gives in Go" $ do
+      -- Worked out by hand with the operations of generator_mutational.go:116-145
+      -- on Go's big.Int, whose Div and Mod leave a remainder that is never
+      -- negative (Div(-7, -2) is 4), and with ConstrainIntegerToBounds.
+      -- A random integer of so many bits does not come twice.
+      let gives number start signed bits =
+            let dict = emptyDict { valueRule = MedusaValues, arithmetic = True, integers = Set.singleton number }
+                drawn = evalRand (replicateM 20000 $ medusaInt dict (Just start) signed bits) (mkStdGen 4)
+            in Map.keysSet $ Map.filter (> (1 :: Int)) $ Map.fromListWith (+) $ (, 1) <$> drawn
+          half = 2 ^ (255 :: Int)
+          word = 2 ^ (256 :: Int)
+      -- as it is; +, -, *, / and % with -7; the same with the highest number
+      gives (-7) 100 False 256 @?= Set.fromList
+        [100, 93, 107, word - 700, word - 14, 2, 99, 101, word - 100, 0]
+      -- the same with -2, the highest and the lowest number of the type
+      gives (-2) (-7) True 256 @?= Set.fromList
+        [-7, -9, -5, 14, 4, 1, half - 8, half - 6, 7 - half, -1, half - 7, -half]
+      -- nothing can be divided by zero: / gives 1, % leaves the number
+      gives 0 100 False 64 @?= Set.fromList [100, 0, 1, 99, 101, 2 ^ (64 :: Int) - 100]
+      -- a learned number keeps its sign
+      let learned = learnValues (Map.singleton (AbiIntType 64) $ Set.singleton $ AbiInt 64 (-5)) (dictFor (rulesOf Medusish) emptyDict)
+      learned.integers @?= Set.fromList [0, 1, 2, -1, -5]
+  , testCase "waits and ether by the rule of Medusa" $ do
+      (env, vm, dict) <- prepare "cores/Pays.sol" "Pays" Hevm id
+      let learned = 777
+          -- the known integers are this one and the highest of 64 bits
+          values = dict { valueRule = MedusaValues, integers = Set.singleton (toInteger learned) }
+      txs <- asWorker (rulesOf Medusish) (env, vm, values) $ replicateM 20000 $ genTx env.world vm.env.contracts
+      let share p xs = genericLength (filter p xs) / genericLength xs :: Double
+          near expected got = assertBool (show (expected, got)) $ abs (expected - got) < 0.02
+          etherOf name = [ tx.value | tx@Tx { call = SolCall (name', _) } <- txs, name == name' ]
+          (times, blocks) = unzip $ (.delay) <$> txs
+      -- half are random, the others one of the two
+      near 0.25 $ share (== learned) (etherOf "pays")
+      near 0.25 $ share (== 2 ^ (64 :: Int) - 1) (etherOf "pays")
+      near 0.5 $ share (`notElem` [learned, 2 ^ (64 :: Int) - 1]) (etherOf "pays")
+      near 0.25 $ share (== learned) (etherOf "paysOrder")
+      Set.fromList (etherOf "free") @?= Set.singleton 0
+      near 0.25 $ share (== learned) times
+      let ofRandom = [ time | time <- times, time `notElem` [0, learned, (2 ^ (64 :: Int) - 1) `mod` (env.cfg.txConf.maxTimeDelay + 1)] ]
+      near 0.5 $ genericLength ofRandom / genericLength times
+      -- evenly over the range
+      near 0.5 $ share (< env.cfg.txConf.maxTimeDelay `div` 2) ofRandom
+      assertBool "more blocks than seconds" $ and $ zipWith (<=) blocks times
+      assertBool "over the limit" $ all (<= env.cfg.txConf.maxTimeDelay) times && all (<= env.cfg.txConf.maxBlockDelay) blocks
+  , testCase "a sequence starts in a block of its own" $ do
+      (env, vm, dict) <- prepareFile "cores/Pays.sol" 7 "Pays" Hevm id
+      let delays limits = do
+            let withLimits = env { cfg = env.cfg { txConf = limits env.cfg.txConf } }
+            txs <- asWorker (rulesOf Medusish) (withLimits, vm, dictFor (rulesOf Medusish) dict) $ replicateM 300 $ genMedusishSeq vm.env.contracts >>= sequence . take 2
+            pure ((.delay) . head <$> txs, (.delay) . last <$> txs)
+      (firsts, seconds) <- delays id
+      assertBool "no wait before the first call" $ all (\(time, blocks) -> blocks >= 1 && time >= blocks) firsts
+      assertBool "a wait before every other call" $ (0, 0) `elem` seconds
+      -- a suite that lets no time pass keeps it so
+      (still, _) <- delays $ \conf -> conf { maxTimeDelay = 0 }
+      Set.fromList still @?= Set.singleton (0, 0)
+  , testCase "functions are chosen as Medusa does" $ do
+      campaign@(env, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" Hevm id
+      let chosenBy rules = asWorker rules campaign $
+            map nameIn <$> replicateM 40000 (genTx env.world vm.env.contracts)
+          nameIn tx = case tx.call of { SolCall (name, _) -> name; other -> error $ show other }
+          changing = Set.fromList ["add", "take", "invariant_returnsNothing", "invariant_takes", "optimize_takes", "optimize_unsigned"]
+          views = Set.fromList ["look", "same"]
+          properties = Set.fromList ["invariant_true", "invariant_false", "invariant_reverts", "invariant_asserts"]
+      chosen <- chosenBy $ rulesOf Medusish
+      Set.fromList chosen @?= changing <> views
+      -- 40 are expected
+      let ofViews = length $ filter (`Set.member` views) chosen
+      assertBool (show ofViews <> " calls of views") $ ofViews > 15 && ofViews < 75
+      Set.fromList <$> chosenBy (rulesOf Echidna) >>= (@?= changing <> views <> properties <> Set.fromList ["optimize_n"])
+      -- a contract that has only views is fuzzed with these
+      let onlyViews = env.world { medusaFunctions = env.world.medusaFunctions { changing = mempty } }
+      few <- asWorker (rulesOf Medusish) campaign $ replicateM 100 $ genTx onlyViews vm.env.contracts
+      Set.fromList (nameIn <$> few) @?= views
+  , testCase "functions named like a test are not chosen by default" $ do
+      let chosen contract change = do
+            campaign@(env, vm, _) <- prepareWith "cores/Properties.sol" 7 contract change
+            calls <- asWorker (rulesOf Medusish) campaign $ replicateM 1000 $ genTx env.world vm.env.contracts
+            pure (Set.fromList $ calledIn <$> calls, Set.map fst env.world.medusaFunctions.leftOut)
+          tests conf = conf { campaignConf = conf.campaignConf { callTestFunctions = True } } :: EConfig
+          listed methodFilter conf = conf { solConf = conf.solConf { methodFilter } } :: EConfig
+          always = ["failed", "setUp"]
+      chosen "Named" id >>= (@?= (Set.fromList ["handler"], Set.fromList $ always <> ["testOrder"]))
+      chosen "Named" tests >>= (@?= (Set.fromList ["handler", "testOrder"], Set.fromList always))
+      -- the list of the suite has the last word, in both directions
+      chosen "Named" (listed $ Whitelist ["Named.testOrder(uint8)"]) >>= (@?= (Set.fromList ["testOrder"], mempty))
+      chosen "Named" (tests . listed (Blacklist ["Named.testOrder(uint8)"])) >>= (@?= (Set.fromList ["handler"], Set.fromList always))
+      -- if nothing is left there is no call, and not one of a test
+      try (chosen "Named" $ listed $ Blacklist ["Named.handler()"]) >>= \case
+        Left (NoCallableContracts _) -> pure ()
+        other -> assertFailure $ show other
+  , testCase "properties are asked after every call" $ do
+      let failures contract engine kind = do
+            campaign@(env, _, _) <- prepareFile "cores/Properties.sol" 7 contract engine $ \conf ->
+              conf { cores = [kind], workers = Just 1, testLimit = 20000, shrinkLimit = 0 }
+            fuzzAs 0 campaign
+            tests <- filter didFail <$> mapM readIORef env.testRefs
+            pure $ Map.fromList [ (name, reproducer) | EchidnaTest { testType = AssertionTest _ (name, _) _, reproducer } <- tests ]
+          -- how many calls of add count at the end, and the last call
+          ending reproducer =
+            let names = reverse [ name | Tx { call = SolCall (name, _) } <- reproducer ]
+            in (length $ filter (== "add") $ takeWhile (/= "take") names, take 1 names)
+      forM_ (Hevm : [FastEvm | Evm2.available]) $ \engine -> do
+        -- what the property that never fails writes is gone after each question
+        Map.map ending <$> failures "Properties" engine Medusish >>= (@?= Map.fromList
+          [("invariant_asserts", (5, ["invariant_asserts"])), ("invariant_false", (3, ["invariant_false"])), ("invariant_reverts", (4, ["invariant_reverts"]))])
+        Map.keys <$> failures "Waits" engine Medusish >>= (@?= ["invariant_early"])
+        -- for an echidna worker they are functions with assertions, as always
+        Map.keys <$> failures "Waits" engine Echidna >>= (@?= [])
+        others <- Map.keys <$> failures "Properties" engine Echidna
+        filter (/= "invariant_asserts") others @?= []
+  , testCase "a sequence ends when a test fails that had not failed" $ when Evm2.available $ do
+      let adds = replicate 8 (call "add" 1) { call = SolCall ("add", [AbiUInt 8 1]) }
+          callsOf rules origin = do
+            campaign@(_, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" FastEvm $ \conf -> conf { cores = [Medusish], workers = Just 1 }
+            asWorker rules campaign $ replicateM 4 $ do
+              before <- gets (.ncalls)
+              void $ callseqFrom origin (pure ()) vm adds
+              after <- gets (.ncalls)
+              pure $ after - before - 1 -- the state before the first call counts too
+          medusish = rulesOf Medusish
+      -- one property fails after three calls, one after four and one after five
+      callsOf medusish Generated >>= (@?= [3, 4, 5, 8])
+      callsOf medusish { endAtFailure = False } Generated >>= (@?= [8, 8, 8, 8])
+      -- the corpus is there to reach again what it reached before
+      callsOf medusish StartupCorpus >>= (@?= [8, 8, 8, 8])
+  , testCase "sequences that add nothing leave the corpus" $ when Evm2.available $ do
+      campaign@(env, vm, _) <- prepareFile "cores/Properties.sol" 7 "Properties" FastEvm $ \conf -> conf { cores = [Medusish], workers = Just 1 }
+      evm2 <- maybe (assertFailure "no evm2") pure env.evm2
+      judging <- newJudging
+      let calls = map $ \name -> (call name 1) { call = SolCall (name, [AbiUInt 8 1]) }
+          -- evm2 cannot say anything about this one
+          elsewhere = [(call "add" 1) { dst = 0xdead }]
+          prune sequences seed = do
+            writeIORef env.medusishCorpusRef Set.empty
+            asWorker (rulesOf Medusish) campaign $ mapM_ keepSequence sequences
+            removed <- pruneCorpus env evm2 judging Medusish vm seed
+            (removed,) . map snd . toList <$> readIORef env.medusishCorpusRef
+      -- in whatever order they run
+      forM_ [1 .. 20] $ \seed -> do
+        -- the calls before the last one do not count: the first two stay both
+        prune [calls ["add"], calls ["add", "take"], elsewhere] seed >>= (@?= ((0, 3), [calls ["add"], calls ["add", "take"], elsewhere]))
+        (removed, left) <- prune [calls ["add"], calls ["add", "add"], calls ["take", "add"], calls ["take"]] seed
+        removed @?= (2, 4)
+        sort (map (calledIn . last) left) @?= ["add", "take"]
+  , testCase "what the dictionary has at the start" $ do
+      -- the constants of the source: a number, itself and negated, and no neighbours
+      let source = emptySlitherInfo { constantValues = Map.singleton "C" $ Map.singleton "f"
+            [AbiUInt 32 86400, AbiInt 16 (-5), AbiUInt 256 (2 ^ (255 :: Int) + 9), AbiAddress 0xabc, AbiBool True] }
+      medusaConstants source @?= MedusaStart
+        (Set.fromList [86400, -86400, 5, -5, 2 ^ (255 :: Int) + 9, -(2 ^ (255 :: Int)) - 9]) (Set.fromList [AbiAddress 0xabc, AbiBool True])
+      -- literals: the address of a number too
+      medusaLiterals mempty { numbers = Set.fromList [2 ^ (160 :: Int) + 3], strings = Set.fromList ["s"] } @?= MedusaStart
+        (Set.fromList [2 ^ (160 :: Int) + 3, -(2 ^ (160 :: Int)) - 3]) (Set.fromList [AbiAddress 3, AbiString "s"])
+      -- a contract, without Slither: the literals, no times, no limits of the types
+      campaign@(env, vm, dict) <- prepare "cores/Planted.sol" "Planted" Hevm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 200 }
+      let medusish = dictFor (rulesOf Medusish) dict
+          solConf = env.cfg.solConf
+          planted = [0x3b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe, 163960667679950000000000000000000000000077]
+          atStart = Set.fromList $ [0, 1, 2, -1] <> planted <> map negate planted
+          addresses = Set.fromList $ filter (/= forceAddr cheatCode) $
+            solConf.deployer : Set.toList solConf.sender <> (forceAddr <$> Map.keys vm.env.contracts) <> map fromInteger planted
+      medusish.integers @?= atStart
+      Map.lookup AbiAddressType medusish.constants @?= Just (Set.map AbiAddress addresses)
+      -- a value that was put there otherwise stays
+      let more = dict { dictValues = Set.insert 12345678 dict.dictValues }
+      (dictFor (rulesOf Medusish) more).integers @?= Set.insert 12345678 atStart
+      -- in one run each worker has its own, and an echidna worker what it always had
+      let sameAs expected got = do
+            got.sourceConstants @?= expected.sourceConstants
+            assertBool "numbers are missing" $ expected.dictValues `Set.isSubsetOf` got.dictValues
+            assertBool "integers are missing" $ expected.integers `Set.isSubsetOf` got.integers
+      assertBool "nothing to compare" $ Set.size dict.dictValues > 50
+      stateAfter 0 campaign >>= sameAs dict . (.genDict)
+      stateAfter 1 campaign >>= sameAs medusish . (.genDict)
+  , testCase "the other values, and changing those of a kept call" $ do
+      let own = AbiAddress 0xabc
+          dict = dictFor (rulesOf Medusish) emptyDict { constants = Map.singleton AbiAddressType (Set.singleton own) }
+          many action = evalRand (replicateM 100000 action) (mkStdGen 5)
+          share p xs = genericLength (filter p xs) / 100000 :: Double
+          between low high got = assertBool (show got) $ low < got && got < high
+      dict.integers @?= Set.fromList [0, 1, 2, -1]
+      between 0.94 0.96 $ share (== own) $ many (genAbiValueM dict AbiAddressType)
+      between 0.49 0.51 $ share (== AbiBool True) $ many (genAbiValueM dict AbiBoolType)
+      let tx = (call "f" 0) { delay = (3, 4) }
+          args = [AbiUInt 256 123456, own, AbiArrayDynamic (AbiIntType 64) (V.fromList [AbiInt 64 77777, AbiInt 64 88888]), AbiBytesDynamic "abcdefgh"]
+          changed = [ after | Tx { call = SolCall (_, after), delay = (3, 4) } <- many $ changeTx dict tx { call = SolCall ("f", args) } ]
+          share' i = share (\after -> after !! i /= args !! i) changed
+      length changed @?= 100000
+      -- one of eight comes out as it was: from its own value, without a step
+      between 0.08 0.095 $ share' 0
+      between 0.095 0.105 $ share' 1
+      -- two integers in one array
+      between 0.155 0.185 $ share' 2
+      between 0.05 0.105 $ share' 3
+      assertBool "another length" $ all (\after -> case after !! 2 of { AbiArrayDynamic _ v -> length v == 2; _ -> False }) changed
+      -- a wait and raw calldata stay as they are
+      forM_ [NoCall, SolCalldata "1234"] $ \other ->
+        Set.fromList (many $ changeTx dict tx { call = other }) @?= Set.singleton tx { call = other }
+  , testCase "what is new for a medusish worker" $ when Evm2.available $ do
+      (env, vm, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2 }
+      let new slot calls = do
+            let results = runStateT (mapM (fmap snd . execTxWithCov (env.coverageSlots V.! slot)) calls) vm
+            fst <$> runReaderT results env
+          same = replicate 3 (call "first" 1)
+      -- the first echidna worker marks the maps of the campaign
+      new 0 same >>= (@?= [True, False, False])
+      -- to a medusish one the same calls are new, once
+      new 1 same >>= (@?= [True, False, False])
+      -- and the other way round
+      let other = replicate 3 (call "second" 1)
+      new 1 other >>= (@?= [True, False, False])
+      new 0 other >>= (@?= [True, False, False])
+  , testCase "the end report has a line for each kind when there are several" $ do
+      let report cores = do
+            (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)
+              { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
+              , campaignConf = defaultConfig.campaignConf { cores, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
+              } FuzzWorker
+            lines <$> runReaderT (ppCampaign [state]) env
+      plain <- report []
+      report [Echidna] >>= (@?= plain)
+      several <- report [Echidna, Medusish]
+      map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
+        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
+  , testCase "the outcome: three failures, 200,000 calls for each contract" $ when Evm2.available $
+      forM_ [ (contract, failures, seed) | (contract, failures) <- [("Outcome", ["guess", "top"]), ("Sum", ["narrow"])], seed <- [1, 2, 3] ] $
+       \(contract, failures, seed) -> do
+        campaign@(env, _, _) <- prepareFile ("cores/" <> T.unpack contract <> ".sol") seed contract FastEvm $ \conf ->
+          conf { cores = [Medusish], seqLen = 100, testLimit = 200000 }
+        fuzzAs 0 campaign
+        tests <- traverse readIORef env.testRefs
+        let failed = [ name | test <- tests, didFail test, AssertionTest _ (name, _) _ <- [test.testType] ]
+        assertEqual (T.unpack contract <> ", seed " <> show seed) failures $ sort failed
+  , testCase "a new entry is evaluated in full, and those of the corpus are left alone" $ do
+      campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm id
+      let keeps txs = asWorker (rulesOf Medusish) campaign $ keepSequence txs
+          broken = (call "first" 1) { delay = error "evaluated" }
+      -- as a lazy entry, so that only evaluating all of the corpus finds the error
+      writeIORef (corpusFor env Medusish) $ Set.fromDistinctAscList [(0, [call "first" 0, broken])]
+      keeps [call "second" 2]
+      length <$> readIORef (corpusFor env Medusish) >>= (@?= 2)
+      try (keeps [broken]) >>= \case
+        Left (ErrorCall _) -> pure ()
+        Right () -> assertFailure "the new entry was not evaluated"
+  , testCase "a contract made with other arguments and immutables is nothing new" $ when Evm2.available $ do
+      let entries cores = do
+            campaign@(env, _, _) <- prepare "cores/Maker.sol" "Maker" FastEvm $ \conf ->
+              conf { cores, seqLen = 100, testLimit = 20000 }
+            fuzzAs 0 campaign
+            length <$> readIORef (corpusFor env $ coreOf cores 0)
+      echidna <- entries []
+      medusish <- entries [Medusish]
+      assertBool (show (echidna, medusish)) $ medusish > 1 && medusish <= 2 * echidna
+  , testCase "a build without the hash of the sources gives a warning" $ do
+      build <- compileContracts defaultConfig.solConf { quiet = True } ("cores/Maker.sol" :| [])
+      let Contracts contracts = build.contracts
+          codes = (.runtimeCode) <$> Map.elems contracts
+          -- all that is before the name of the hash
+          stripped = fst . BS8.breakSubstring "\xa2\x64ipfs" <$> codes
+      withoutSourceHash [Echidna, Medusish] codes @?= Nothing
+      withoutSourceHash [Echidna] stripped @?= Nothing
+      assertBool "no warning" $ isJust $ withoutSourceHash [Echidna, Medusish] stripped
+  , testCase "two contracts that carry the same old bytecode are two" $ when Evm2.available $ do
+      campaign@(env, _, _) <- prepare "cores/Carrier.sol" "Carrier" FastEvm $ \conf ->
+        conf { cores = [Medusish], seqLen = 10, testLimit = 20000 }
+      fuzzAs 0 campaign
+      kept <- map snd . toList <$> readIORef (corpusFor env Medusish)
+      -- only the contract that is made has a branch for 7
+      let found = Set.fromList [ (function, x == 7) | txs <- kept, SolCall (function, [AbiUInt 8 x]) <- [(last txs).call] ]
+      found @?= Set.fromList [(function, seven) | function <- ["makeC", "makeD"], seven <- [False, True]]
+  , testCase "a failure that hevm does not confirm is kept with the calls that were chosen" $
+      when Evm2.available $ withSolcVersion (Just (>= solcV (0,8,25))) $
+        -- one of the two also compares the whole sequence with hevm
+        forM_ [0, 1] $ \engineCheck -> withSystemTempDirectory "unconfirmed" $ \dir -> do
+          campaign@(_, vm, _) <- prepare "basic/engines-failures.sol" "Failures" FastEvm $ \conf ->
+            conf { cores = [Medusish], corpusDir = Just dir, engineCheck }
+          chosenRef <- newIORef []
+          let chosen choose = do
+                tx <- choose
+                tx <$ liftIO (modifyIORef' chosenRef (<> [tx]))
+              anyNumber = call "real" . (* 5) <$> getRandomR (1, 10 ^ (9 :: Int))
+              onlyInEvm2 = (call "evm2Only" 0) { call = SolCall ("evm2Only", []) }
+          _ <- asWorker (rulesOf Medusish) campaign $
+            callseqDeciding Generated (pure ()) vm $ map (fmap Just . chosen) [anyNumber, anyNumber, anyNumber, pure onlyInEvm2]
+          expected <- readIORef chosenRef
+          length expected @?= 4
+          kept <- map snd <$> loadTxs (dir </> "unconfirmed")
+          assertBool "nothing was kept" $ not (null kept)
+          forM_ kept (@?= expected)
+  , testGroup "from a config file, without Slither"
+      [ testContract' "cores/Planted.sol" (Just "Planted") Nothing (Just "cores/medusish.yaml") False FuzzWorker
+          [ ("the sum of two numbers of the source is not found", solved "narrow")
+          , ("not all workers are medusish", \(env, _) -> null <$> readIORef env.corpusRef) ]
+      | Evm2.available ]
+  , testCase "without Slither the sum of two numbers of the source is found" $ when Evm2.available $
+      forM_ [1, 2, 3] $ \seed -> do
+        campaign@(env, _, _) <- prepareFile "cores/Planted.sol" seed "Planted" FastEvm $ \conf ->
+          conf { cores = [Medusish], seqLen = 100, testLimit = 200000 }
+        fuzzAs 0 campaign
+        tests <- traverse readIORef env.testRefs
+        assertBool ("seed " <> show seed) $ any didFail tests
+  , testCase "a medusish worker fuzzes with its corpus" $ do
+      campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf -> conf { cores = [Medusish], testLimit = 20000 }
+      fuzzAs 0 campaign
+      tests <- traverse readIORef env.testRefs
+      assertBool "no test failed" $ any (not . null . (.reproducer)) tests
   ]
   where
   parse yaml = (\(EConfigWithUsage conf _ _) -> conf) <$> Y.decodeEither' (BS8.pack yaml)
@@ -205,46 +666,119 @@ type Campaign = (Env, VM Concrete, GenDict)
 
 -- | A contract of this file, deployed.
 prepare :: FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepare = prepareFor "assertion"
+prepare path = prepareFile path 7
+
+prepareFile :: FilePath -> Int -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
+prepareFile path seed contract engine change = prepareWith path seed contract $ \conf ->
+  conf { campaignConf = change conf.campaignConf { engine } }
 
 -- | The same for tests of another mode.
 prepareFor :: String -> FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepareFor = prepareWith id
+prepareFor testMode path contract engine change = prepareWith path 7 contract $ \conf ->
+  conf { solConf = conf.solConf { testMode }, campaignConf = change conf.campaignConf { engine } }
 
--- | With a change of the settings about the contracts too.
-prepareWith :: (SolConf -> SolConf) -> String -> FilePath -> Text -> Engine -> (CampaignConf -> CampaignConf) -> IO Campaign
-prepareWith changeSol testMode path contract engine change = do
+prepareWith :: FilePath -> Int -> Text -> (EConfig -> EConfig) -> IO Campaign
+prepareWith path seed contract change = do
   let file = path :| []
-      conf = overrideQuiet defaultConfig
-        { solConf = changeSol defaultConfig.solConf { testMode, disableSlither = True }
-        , campaignConf = change defaultConfig.campaignConf { engine, seqLen = 10, shrinkLimit = 0 }
+      conf = change $ overrideQuiet defaultConfig
+        { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
+        , campaignConf = defaultConfig.campaignConf { engine = Hevm, seqLen = 10, shrinkLimit = 0 }
         }
   buildOutput <- compileContracts conf.solConf file
-  (vm, env, dict) <- prepareContract conf file buildOutput (Just contract) 7
+  (vm, env, dict) <- prepareContract conf file buildOutput (Just contract) seed
   pure (env, vm, dict)
 
 -- | All events that came into this channel.
 allOf :: TChan a -> IO [a]
-allOf channel = atomically (tryReadTChan channel) >>= maybe (pure []) (\event -> (event :) <$> allOf channel)
+allOf = atomically . flushTChan
 
 -- | Fuzz with one worker, to the limit of the campaign.
 fuzzAs :: Int -> Campaign -> IO ()
-fuzzAs number (env, vm, dict) = do
+fuzzAs number = void . stateAfter number
+
+-- | The same, and the state of the worker at the end.
+stateAfter :: Int -> Campaign -> IO WorkerState
+stateAfter number (env, vm, dict) = do
   bus <- newBroadcastTChanIO
   stateRef <- newIORef initialWorkerState
   runAgent (FuzzerAgent number number vm dict [] env.cfg.campaignConf.testLimit stateRef True) bus env
+  readIORef stateRef
+
+-- | Do something as a medusish worker with these rules.
+asWorker :: Rules -> Campaign -> Worker a -> IO a
+asWorker rules (env, _, dict) action = evalRandT unwrapped (mkStdGen 1)
+  where
+  start = initialWorkerState { genDict = dict, core = Medusish, rules } :: WorkerState
+  Random unwrapped = runReaderT (evalStateT action start) env
+
+type Worker = StateT WorkerState (ReaderT Env Random)
+
+-- | Two modules of Echidna define the MonadThrow instance of RandT, and both
+-- are visible here, so this one has its own.
+newtype Random a = Random (RandT StdGen IO a)
+  deriving newtype (Functor, Applicative, Monad, MonadIO, MonadRandom)
+
+instance MonadThrow Random where
+  throwM = Random . liftIO . throwM
+
+-- | A call of the contract under test with one number.
+call :: Text -> Integer -> Tx
+call name x = Tx
+  { call = SolCall (name, [AbiUInt 256 (fromInteger x)]), src = 0x10000, dst = defaultConfig.solConf.contractAddr
+  , gas = defaultConfig.txConf.txGas, gasprice = 0, value = 0, delay = (0, 0) }
+
+calledIn :: Tx -> Text
+calledIn tx = case tx.call of { SolCall (name, _) -> name; _ -> "" }
+
+flushTChan :: TChan a -> STM [a]
+flushTChan channel = tryReadTChan channel >>= maybe (pure []) (\first -> (first :) <$> flushTChan channel)
+
+-- | Run three calls that return a value, tell one and make a contract. Gives
+-- the numbers and the count of whole calls in the dictionary before and
+-- after, and before each call: whether the returned value is there, whether
+-- the one of the event is, and how many addresses more than at the start.
+learnedBy :: Rules -> Engine -> IO ((Set.Set W256, Int), [(Bool, Bool, Int)], (Set.Set W256, Int))
+learnedBy rules engine = do
+  campaign@(_, vm, dict) <- prepare "cores/Cores.sol" "Tells" engine id
+  duringRef <- newIORef []
+  let look known = (known.dictValues, sum $ length <$> known.wholeCalls)
+      addresses known = maybe 0 length $ Map.lookup AbiAddressType known.constants
+      looking next = do
+        known <- gets (.genDict)
+        let has x = x `Set.member` known.dictValues
+              && maybe False (AbiUInt 256 (fromIntegral x) `Set.member`) (Map.lookup (AbiUIntType 256) known.constants)
+        liftIO $ modifyIORef duringRef ((has 2222222227, has 1111111116, addresses known - addresses dict) :)
+        pure next
+  after <- asWorker rules campaign $ do
+    void $ callseqDeciding Generated (pure ()) vm $ fmap Just . looking <$> [call "tell" 5, call "make" 0, call "make" 0]
+    gets (.genDict)
+  during <- readIORef duringRef
+  pure (look dict, reverse during, look after)
+
+-- | The places of a sequence that is made of these entries, by the names of
+-- the calls, and a point for a fresh call.
+layOut :: Strategy -> Int -> [[Text]] -> Rand StdGen [Text]
+layOut strategy seqLen = evalStateT $ map name <$> arrange strategy seqLen nextEntry
+  where
+  nextEntry = state $ \case
+    entry : others -> (map (`call` 0) entry, others)
+    [] -> error "more than two entries"
+  name = \case
+    Kept Tx { call = SolCall (function, _) } -> function
+    Kept _ -> "?"
+    Fresh -> "."
 
 -- | A hash of everything that some 300 sequences leave behind: the corpus, the
 -- failed tests with their calls, and how much was covered. The numbers in the
 -- test are those from before there were kinds of workers.
 fingerprint :: Engine -> IO W256
 fingerprint engine = do
-  (env, state) <- runContract "cores/Cores.sol" (Just "Steps") conf FuzzWorker
+  (env, end) <- runContract "cores/Cores.sol" (Just "Steps") conf FuzzWorker
   corpus <- readIORef env.corpusRef
   tests <- traverse readIORef env.testRefs
   points <- readPrimVar env.coveragePoints
   edges <- readPrimVar env.coverageEdgePoints
-  assertBool "too few sequences" $ state.ncallseqs >= 300
+  assertBool "too few sequences" $ end.ncallseqs >= 300
   assertBool "no sequence was kept" $ length corpus > 3
   assertBool "no test failed" $ any (not . null . (.reproducer)) tests
   pure $ keccak' $ encodeUtf8 $ T.pack $ show (toList corpus, (.reproducer) <$> tests, points, edges)

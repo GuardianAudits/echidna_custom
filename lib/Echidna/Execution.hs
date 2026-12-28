@@ -49,16 +49,17 @@ import Echidna.Types.Cluster (BreakCollector(..), SequenceOrigin(..))
 import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
-import Echidna.Types.Core (CoreKind(..), Rules(invariants), nameOf)
+import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.Signature (FunctionName)
+import Echidna.Types.Signature (FunctionName, SolSignature)
 import Echidna.Types.Test
-import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM)
+import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent, showTest)
 
@@ -199,15 +200,15 @@ callseqWith coreRun origin publishState vm choices = do
   foundRef <- liftIO $ newIORef (length before, [])
   -- the calls so far, the last one first
   ranRef <- liftIO $ newIORef $ reverse before
+  -- with 'UpToFinding' the calls up to the last one that found something
+  keptRef <- liftIO $ newIORef []
+  rules <- gets (.rules)
+  dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
   let
     watched vmi tx = do
-      earlier <- gets (.newCoverage)
-      modify' $ \ws -> ws { newCoverage = False }
-      r <- execFunc vmi tx
-      new <- gets (.newCoverage)
-      modify' $ \ws -> ws { newCoverage = earlier || new }
+      (r, new) <- foundNew $ execFunc vmi tx
       (ix, _) <- liftIO $ readIORef foundRef
       let !stateBefore = if new && keepsStates then Just $! compactVM vmi else Nothing
       liftIO $ modifyIORef' foundRef $ \(_, found) -> (ix + 1, if new then (ix, stateBefore) : found else found)
@@ -228,7 +229,12 @@ callseqWith coreRun origin publishState vm choices = do
   let
     run vmi tx = do
       liftIO $ modifyIORef' ranRef (tx :)
-      r <- maybe execFunc (const watched) env.breakCollector vmi tx
+      (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
+      when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
+      when (rules.keep == UpToFinding && new) $ do
+        calls <- liftIO $ reverse <$> readIORef ranRef
+        keepSequence calls
+        liftIO $ writeIORef keptRef calls
       r <$ liftIO (forM_ coreRun $ \core -> core.afterCall tx r)
     -- keeps how each call ended, for the comparison
     kept vmi tx = do
@@ -237,7 +243,9 @@ callseqWith coreRun origin publishState vm choices = do
       pure r
   disputed <- liftIO $ newIORef mempty
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
-  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (start, before) (if isJust checked then kept else run) choices
+  -- a sequence of the corpus runs whole: what it reached before, it has to reach again
+  let endAtFailure = rules.endAtFailure && not isReplaying
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState endAtFailure vm0 (start, before) (if isJust checked then kept else run) choices
   let made = fst <$> results
       ran = before <> made
   disputes <- liftIO $ readIORef disputed
@@ -276,7 +284,9 @@ callseqWith coreRun origin publishState vm choices = do
       (_, found) <- readIORef foundRef
       finishSequence cluster origin [ (ix, stateBefore) | (ix, Just stateBefore) <- found ] before made
   when intoCorpus $ do
-    keepSequence ran
+    inCorpus <- case rules.keep of
+      AllCalls -> ran <$ keepSequence ran
+      UpToFinding -> liftIO $ readIORef keptRef
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -285,74 +295,107 @@ callseqWith coreRun origin publishState vm choices = do
                                 , numCodehashes
                                 , edges
                                 , corpusSize = newSize
-                                , transactions = ran
+                                , transactions = inCorpus
                                 , foundHow
                                 }
 
     -- Broadcast new coverage to other agents (e.g. Symbolic)
     workerId <- gets (.workerId)
-    liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points ran isReplaying)))
+    liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points inCorpus isReplaying)))
+
+  -- Unless it was done after each call, we now try to parse the return values as
+  -- solidity constants, and add them to 'GenDict', together with the new addresses
+  when (rules.decide == SequenceFirst) $
+    learn $ Map.unionsWith Set.union
+      [returnValues results dictBefore.rTypes, eventDiffs, newAddresses vm vm']
+  when (rules.valuesLive == OneSequence) $
+    modify' $ \workerState -> workerState { genDict = dictBefore }
 
   modify' $ \workerState ->
-
-    let
-      -- compute the addresses not present in the old VM via set difference
-      newAddrs = Map.keys $ vm'.env.contracts \\ vm.env.contracts
-      -- and construct a set to union to the constants table
-      diffs = Map.fromList [(AbiAddressType, Set.fromList $ AbiAddress . forceAddr <$> newAddrs)]
-      -- Now we try to parse the return values as solidity constants, and add them to 'GenDict'
-      resultMap = returnValues results workerState.genDict.rTypes
-      -- union the return results with the new addresses
-      !additions | fillsDictionary workerState = force $ Map.unionsWith Set.union [resultMap, eventDiffs, diffs]
-                 | otherwise = Map.empty
-      -- append to the constants dictionary
-      !updatedDict = learnValues additions workerState.genDict
-
     -- Update the worker state
-    in workerState
-      { genDict = updatedDict
-        -- Reset the new coverage flag
-      , newCoverage = False
+    workerState
+      { -- Reset the new coverage flag
+        newCoverage = False
         -- Keep track of the number of calls to `callseq`
       , ncallseqs = workerState.ncallseqs + 1
       }
 
   pure (resetTxTransientState vm', newCoverage)
 
-  where
-  -- Given a list of transactions and a return typing rule, checks whether we
-  -- know the return type for each function called. If yes, try to parse the
-  -- return value as a value of that type. Returns a 'GenDict' style Map.
-  returnValues
-    :: [(Tx, VMResult Concrete)]
-    -> (FunctionName -> Maybe AbiType)
-    -> Map AbiType (Set AbiValue)
-  returnValues txResults returnTypeOf =
-    Map.unionsWith Set.union . mapMaybe extractValues $ txResults
-    where
-      extractValues (tx, result) = case result of
-        VMSuccess (ConcreteBuf buf) -> do
-          fname <- case tx.call of
-            SolCall (fname, _) -> Just fname
-            _ -> Nothing
-          type' <- returnTypeOf fname
-          case runGetOrFail (getAbi type') (LBS.fromStrict buf) of
-            Right (_, _, abiValue) ->
-              if isTuple type'
-                then Just $ Map.fromListWith Set.union
-                      [ (abiValueType val, Set.singleton val)
-                      | val <- filter (/= AbiAddress (forceAddr cheatCode)) $ V.toList $ getTupleVector abiValue
-                      ]
-                else if abiValue /= AbiAddress (forceAddr cheatCode)
-                  then Just $ Map.singleton type' (Set.singleton abiValue)
-                  else Nothing
-            _ -> Nothing
-        _ -> Nothing
+-- | Append values to the dictionary of the worker, if it makes calls with it
+learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
+learn values = gets fillsDictionary >>= \fills -> when fills $ do
+  let !additions = force values
+  modify' $ \workerState ->
+    let !updatedDict = learnValues additions workerState.genDict
+    in workerState { genDict = updatedDict }
 
-      isTuple (AbiTupleType _) = True
-      isTuple _ = False
-      getTupleVector (AbiTuple ts) = ts
-      getTupleVector _ = error "Not a tuple!"
+-- | What a worker that learns after every call takes from one: the values it
+-- returned, the contracts it made, and with 'learnEvents' those of its events.
+valuesOfCall
+  :: Env -> Rules -> GenDict -> VM Concrete -> Tx -> (VMResult Concrete, VM Concrete)
+  -> Map AbiType (Set AbiValue)
+valuesOfCall env rules dict vm tx (result, vm') = Map.unionsWith Set.union $
+  [returnValues [(tx, result)] dict.rTypes]
+  <> [newAddresses vm vm' | Map.size vm'.env.contracts > Map.size vm.env.contracts]
+  <> [eventValues env dict vm vm' | rules.learnEvents]
+
+-- | The addresses that are not present in the old VM
+newAddresses :: VM Concrete -> VM Concrete -> Map AbiType (Set AbiValue)
+newAddresses vm vm' =
+  Map.singleton AbiAddressType $ Set.fromList $ AbiAddress . forceAddr <$> Map.keys (vm'.env.contracts \\ vm.env.contracts)
+
+-- | Values from the events of a call. Those of a reverted call stay out of the
+-- dictionary.
+eventValues :: Env -> GenDict -> VM Concrete -> VM Concrete -> Map AbiType (Set AbiValue)
+eventValues env dict vm vm' = case vm'.result of
+  Just (VMFailure _) -> Map.empty
+  _ -> extractEventValues env.dapp (isUseful dict) (vm { logs = [] }) vm'
+
+-- | Given a list of transactions and a return typing rule, checks whether we
+-- know the return type for each function called. If yes, try to parse the
+-- return value as a value of that type. Returns a 'GenDict' style Map.
+returnValues
+  :: [(Tx, VMResult Concrete)]
+  -> (FunctionName -> Maybe AbiType)
+  -> Map AbiType (Set AbiValue)
+returnValues txResults returnTypeOf =
+  Map.unionsWith Set.union . mapMaybe extractValues $ txResults
+  where
+    extractValues (tx, result) = case result of
+      VMSuccess (ConcreteBuf buf) -> do
+        fname <- case tx.call of
+          SolCall (fname, _) -> Just fname
+          _ -> Nothing
+        type' <- returnTypeOf fname
+        case runGetOrFail (getAbi type') (LBS.fromStrict buf) of
+          Right (_, _, abiValue) ->
+            if isTuple type'
+              then Just $ Map.fromListWith Set.union
+                    [ (abiValueType val, Set.singleton val)
+                    | val <- filter (/= AbiAddress (forceAddr cheatCode)) $ V.toList $ getTupleVector abiValue
+                    ]
+              else if abiValue /= AbiAddress (forceAddr cheatCode)
+                then Just $ Map.singleton type' (Set.singleton abiValue)
+                else Nothing
+          _ -> Nothing
+      _ -> Nothing
+
+    isTuple (AbiTupleType _) = True
+    isTuple _ = False
+    getTupleVector (AbiTuple ts) = ts
+    getTupleVector _ = error "Not a tuple!"
+
+-- | Run something and say whether it found new coverage. Afterwards the
+-- worker's flag also stands for what was found before.
+foundNew :: MonadState WorkerState m => m a -> m (a, Bool)
+foundNew action = do
+  earlier <- gets (.newCoverage)
+  modify' $ \ws -> ws { newCoverage = False }
+  result <- action
+  new <- gets (.newCoverage)
+  modify' $ \ws -> ws { newCoverage = earlier || new }
+  pure (result, new)
 
 -- | Whether the sequence with this number of a worker runs in hevm as well.
 turnOfHevm :: CampaignConf -> Int -> Int -> Bool
@@ -367,13 +410,10 @@ keepSequence txs = do
   env <- ask
   core <- gets (.core)
   ncallseqs <- gets (.ncallseqs)
-  -- Even if this takes a bit of time, this is okay as finding new coverage
-  -- is expected to be infrequent in the long term
-  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp ->
-    -- Corpus is a bit too lazy, force the evaluation to reduce the memory usage.
-    -- What was in it before has been evaluated already.
-    let !corp' = Set.insert (ncallseqs + 1, force txs) corp
-    in (corp', ())
+  -- An entry that is not evaluated keeps much more in memory than its calls.
+  -- Only the new one can be, so the time does not grow with the corpus.
+  let !entry = force (ncallseqs + 1, txs)
+  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
@@ -491,12 +531,13 @@ execTxOptCObserving observe vm tx = do
 evalSeq
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => m () -- ^ Publish the current worker state
+  -> Bool -- ^ Whether the sequence ends where a test fails that was open
   -> VM Concrete -- ^ after setUp
   -> (VM Concrete, [Tx]) -- ^ Where the sequence begins, and the calls that led there
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
   -> [m (Maybe Tx)]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) Map.empty where
+evalSeq publishState endAtFailure vm0 (start, before) execFunc = go 0 start (reverse before) Map.empty where
   go made vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
@@ -508,8 +549,8 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
         cannotFail test = case test.testType of
           AssertionTest OnAssertion _ _ | calm -> True
           _ -> otherFunction lastCall test
-    forTests $ \testRef test ->
-      unless (cannotFail test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
+    failedInCall <- forTests $ \testRef test ->
+      if cannotFail test then pure False else updateOpenTest vm0 vm (reverse executedSoFar) testRef test
     interval <- gets (.rules.invariants)
     -- Where a sequence begins they were asked when that state was made. Foundry asks
     -- there only once for each worker, crates/evm/evm/src/executors/invariant/mod.rs
@@ -521,25 +562,23 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
           (tx : _, Just (VMFailure _)) -> tx.delay == (0, 0)
           _ -> False
     -- before the next call is chosen: a core that chose one waits for its end
-    when (due && not asBefore) $ askInvariants vm0 vm executedSoFar
+    failedWhenAsked <- if due && not asBefore then askInvariants vm0 vm executedSoFar else pure False
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
-    chosen <- maybe (pure Nothing) fst (List.uncons choices)
+    let ends = endAtFailure && (or failedInCall || failedWhenAsked)
+    chosen <- if ends then pure Nothing else maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
       Nothing -> do
-        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
+        when (isJust interval && not due) $ void $ askInvariants vm0 vm executedSoFar
         pure ([], resetTxTransientState vm, eventDiffs)
       Just tx -> do
         (result, vm') <- execFunc vm tx
         env <- ask
-        useful <- gets (isUseful . (.genDict))
-        learns <- gets fillsDictionary
+        dict <- gets (.genDict)
+        rules <- gets (.rules)
         let
-          -- Values from the events of a reverted call stay out of the dictionary.
-          !txEventDiffs = case vm'.result of
-            Just (VMFailure _) -> Map.empty
-            _ | not learns -> Map.empty
-            _ -> force $ extractEventValues env.dapp useful (vm { logs = [] }) vm'
+          atEnd = rules.learnEvents && rules.decide == SequenceFirst
+          !txEventDiffs = if atEnd then force $ eventValues env dict vm vm' else Map.empty
           !eventDiffs' = MapStrict.unionWith Set.union txEventDiffs eventDiffs
         modify' $ \workerState -> workerState { totalGas = workerState.totalGas + fromIntegral (vm'.burned - vm.burned) }
         -- NOTE: we don't use the intermediate VMs, just the last one. If any of
@@ -551,31 +590,42 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
 -- | See if one of the invariants fails in this state, for a worker with the rule
 -- 'invariants'. The call changes nothing and nobody counts it, but it is the
 -- last one of the failing sequence. Those that failed before are not asked.
+-- Says whether one failed.
 askInvariants
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => VM Concrete -- ^ after setUp
   -> VM Concrete
   -> [Tx] -- ^ the calls that led there, the last one first
-  -> m ()
+  -> m Bool
 askInvariants vm0 vm soFar = do
   env <- ask
   slot <- gets (.covSlot)
-  how <- gets (.nowRunning)
-  let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
+  origin <- gets (.nowRunning)
+  how <- gets (failsOn env.cfg.campaignConf . (.core))
+  invariantRefs <- gets (invariantsOf env . (.core))
   enough <- liftIO $ testsWithSecond env
-  tests <- liftIO $ sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- env.invariantRefs, ref `notElem` enough ]
+  tests <- liftIO $ sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- invariantRefs, ref `notElem` enough ]
   let asked = Map.fromListWith (flip (<>))
         [ (addr, [(calldata, (signature, ref, test))]) | (ref, calldata, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests ]
-  forM_ (Map.toList asked) $ \(addr, invariants) -> do
+      holds answer = how /= OnRevertOrFalse || not (isFalse answer)
+  fmap (or . concat) $ forM (Map.toList asked) $ \(addr, invariants) -> do
     returned <- execQuestions (env.coverageSlots V.! slot) vm (env.cfg.testConf.testSender addr) addr (fst <$> invariants)
     -- the others may have failed
-    forM_ [ invariant | ((_, invariant), Nothing) <- zip invariants returned ] $ \(signature@(name, _), testRef, open) -> do
+    forM [ invariant | ((_, invariant), answer) <- zip invariants returned, not (any holds answer) ] $ \(signature@(name, _), testRef, open) -> do
       let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
           whole = reverse $ question : soFar
-          test = open { testType = AssertionTest failsOn signature addr }
+          test = open { testType = AssertionTest how signature addr }
       (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
-      updateOpenTest vm0 after whole testRef test
-      forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) how vm0 after.logs whole question after
+      failed <- updateOpenTest vm0 after whole testRef test
+      forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) origin vm0 after.logs whole question after
+      pure failed
+
+-- | What of an invariant is a failure for a worker of this kind.
+failsOn :: CampaignConf -> CoreKind -> FailsOn
+failsOn conf = \case
+  Medusish -> OnRevertOrFalse
+  _ | conf.foundryInvariantReverts -> OnAssertionOrRevert
+    | otherwise -> OnAssertion
 
 -- | The test for the assertions of one function cannot fail after a call of a
 -- function with another name. Saying so here saves every such test a hash of
@@ -588,11 +638,11 @@ otherFunction _ _ = False
 
 forTests
   :: (MonadIO m, MonadReader Env m)
-  => (IORef EchidnaTest -> EchidnaTest -> m ())
-  -> m ()
+  => (IORef EchidnaTest -> EchidnaTest -> m a)
+  -> m [a]
 forTests f = do
   testRefs <- asks (.testRefs)
-  forM_ testRefs $ \testRef -> liftIO (readIORef testRef) >>= f testRef
+  forM testRefs $ \testRef -> liftIO (readIORef testRef) >>= f testRef
 
 -- | Write what a worker made of a test, unless the test has changed hands since
 -- the worker read it. That can be long ago: it may have asked hevm in between.
@@ -614,7 +664,7 @@ updateTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => (EchidnaTest -> m (Maybe EchidnaTest))
   -> m ()
-updateTests f = forTests $ \testRef test ->
+updateTests f = void $ forTests $ \testRef test ->
   f test >>= mapM_ (liftIO . replaceTest testRef test)
 
 findFailedTests
@@ -633,13 +683,13 @@ updateOpenTest
   -> [Tx] -- ^ potential reproducer
   -> IORef EchidnaTest
   -> EchidnaTest -- ^ what was in there
-  -> m ()
+  -> m Bool -- ^ Whether it failed. If hevm looks at that beside the worker, evm2 decides
 updateOpenTest vm0 fastVm reproducer testRef test = do
   case test.state of
     Open -> do
       env <- ask
       enough <- liftIO $ (testRef `elem`) <$> testsWithSecond env
-      unless enough $ do
+      if enough then pure False else do
         slot <- gets (.covSlot)
         (value, vm') <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
         kind <- gets (.core)
@@ -654,9 +704,11 @@ updateOpenTest vm0 fastVm reproducer testRef test = do
           -- a better value has to be known before the next one is compared with it
           Just evm2 | IntValue _ <- value, better value -> beside Echidna Nothing $ confirm False evm2 value (says env value vm')
           _ -> void $ recordAnswer reproducer testRef test fastVm value vm'
+        if goesBeside env kind then pure $ value == BoolValue False
+          else not . isOpen <$> liftIO (readIORef testRef)
     _ ->
       -- not an open test, skip
-      pure ()
+      pure False
   where
   -- What evm2 found counts only when hevm ends the whole sequence the same way.
   confirm alone evm2 value fastSays = do
@@ -679,7 +731,7 @@ updateOpenTest vm0 fastVm reproducer testRef test = do
     _ -> True
 
 -- | Let hevm do something of which a worker of this kind needs no answer, beside
--- the worker if it is a foundry worker, see 'later'.
+-- the worker if 'goesBeside' says so, see 'later'.
 beside
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => CoreKind -> Maybe (IORef EchidnaTest, EchidnaTest, [Tx]) -> StateT WorkerState (ReaderT Env IO) () -> m ()

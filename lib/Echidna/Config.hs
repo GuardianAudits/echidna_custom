@@ -270,7 +270,8 @@ instance FromJSON EConfigWithUsage where
 -- | What the kinds of workers of a campaign do not work with, if it has it.
 checkCores :: EConfig -> Either String ()
 checkCores cfg
-  | Medusish `elem` conf.cores = Left "medusish workers are not finished yet"
+  | Medusish `elem` conf.cores && conf.engine == Hevm = Left "medusish workers need engine: evm2"
+  | Medusish `elem` conf.cores && isJust cfg.clusterConf = Left "medusish workers do not work in a cluster yet"
   | Foundry `notElem` conf.cores = Right ()
   -- the core learns from what evm2 sees, and only calls with coverage are watched
   | conf.engine == Hevm = Left "foundry workers need engine: evm2"

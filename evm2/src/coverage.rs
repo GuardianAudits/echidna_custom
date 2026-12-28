@@ -1,6 +1,7 @@
 //! Coverage by pieces of straight code: Echidna marks every instruction and
 //! every jump, here each piece and jump is reported once per worker and depth.
 use alloy_primitives::{B256, hex, keccak256, map::{HashMap, HashSet}};
+use crate::history::{Step, Steps};
 use evm2::interpreter::op;
 use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
 
@@ -133,8 +134,14 @@ struct Mark {
     reverted: u64,
 }
 
+/// Whether it creates a contract, and a hash: that of the code, or of what
+/// `code_program` leaves of it.
+pub type CodeKey = (bool, B256);
+
 /// What one worker has seen of a code.
 pub struct Unit {
+    /// For Medusa's rule for what is new, see `source_hash`.
+    pub key: CodeKey,
     pub code: Arc<Code>,
     /// Echidna knows the bytes behind this number.
     pub sent: bool,
@@ -150,7 +157,7 @@ pub struct Unit {
 pub struct Seen {
     pub units: Vec<Unit>,
     /// The unit of a code. Several codes can be one unit.
-    numbers: HashMap<(bool, B256), u32>,
+    numbers: HashMap<CodeKey, u32>,
     /// The codes that Echidna has not been sent yet. One that only runs
     /// deeper than the depths that are marked is never new, and still counted.
     pub unsent: Vec<u32>,
@@ -184,6 +191,8 @@ pub struct Seen {
     run: Option<OfRun>,
     /// Another number as soon as what was known here, or the numbers of the codes, are gone.
     pub generation: u64,
+    /// For a worker that goes by Medusa's rule for what is new.
+    pub steps: Steps,
 }
 
 /// How a call ended, as far as Echidna's coverage tells it apart: `getResult` in Tx.hs.
@@ -287,6 +296,33 @@ pub fn code_program(creation: bool, bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
     (end < bytes.len()).then(|| bytes[..end].into())
 }
 
+/// The hash of the sources and settings in the metadata of a runtime code.
+/// Contracts of one source that differ in their immutables have it in common.
+/// `None` without such metadata.
+///
+/// The metadata at the very end of the code comes first. Medusa only searches
+/// (compilation/types/contract_metadata.go:14-19, :32-51, :75-86), so for it all
+/// contracts that carry the same old bytecode as a constant are one.
+pub fn source_hash(runtime: &[u8]) -> Option<B256> {
+    // the last two bytes are the length of the metadata before them
+    let own = runtime.split_last_chunk::<2>().and_then(|(code, length)| {
+        code.get(code.len().checked_sub(u16::from_be_bytes(*length) as usize)?..)
+    });
+    // which starts with a map in CBOR
+    let own = own.filter(|own| matches!(own.first(), Some(0xa0..=0xbf)));
+    own.and_then(find_hash).or_else(|| find_hash(runtime))
+}
+
+fn find_hash(code: &[u8]) -> Option<B256> {
+    const HASHES: [&[u8]; 4] =
+        [b"\xa1\x65bzzr0\x58\x20", b"\xa2\x65bzzr0\x58\x20", b"\xa2\x65bzzr1\x58\x20", b"\xa2\x64ipfs\x58\x22"];
+    HASHES.into_iter().find_map(|name| {
+        let start = code.windows(name.len()).rposition(|part| part == name)? + name.len();
+        let hash = code.get(start..start + name[name.len() - 1] as usize)?;
+        Some(B256::from_slice(&hash[hash.len() - 32..]))
+    })
+}
+
 impl Seen {
     pub fn unit(&mut self, codes: &Codes, creation: bool, hash: B256, bytes: &[u8]) -> u32 {
         // All clones of one implementation are one unit, with one table, and so
@@ -302,7 +338,10 @@ impl Seen {
         if number as usize == self.units.len() {
             let code = codes.get(creation, hash, bytes);
             let marks = vec![Mark::default(); code.blocks.len()];
-            self.units.push(Unit { code, sent: false, marks, edges: vec![0; 1024], immutables: Vec::new() });
+            // fuzzing/coverage/coverage_maps.go:93-108, but see `source_hash`
+            let source = if creation { None } else { source_hash(bytes) };
+            let key = (creation, source.unwrap_or(hash));
+            self.units.push(Unit { key, code, sent: false, marks, edges: vec![0; 1024], immutables: Vec::new() });
             self.unsent.push(number);
         }
         number
@@ -382,6 +421,29 @@ impl Seen {
             }
         }
         (at, fresh)
+    }
+
+    /// Notes for Medusa's rule that a frame at `place` goes from block `from`,
+    /// or from `START`, to the instruction at `pc`.
+    pub fn step(&mut self, place: u32, number: u32, from: u32, pc: usize) {
+        let code = &self.units[number as usize].code;
+        // Behind the end of the code is a STOP that is no instruction of it.
+        if pc >= code.bytes.len() {
+            return;
+        }
+        if from == START {
+            self.steps.note(place, Step::Enter);
+        } else if let block = code.blocks[from as usize] && block.jumps {
+            self.steps.note(place, Step::Jump { from: block.last, to: pc as u32 });
+        }
+    }
+
+    /// Notes for Medusa's rule that a frame at `place` ended in `block`, at
+    /// its last instruction or, if it stopped before that, at `at`.
+    pub fn end(&mut self, place: u32, number: u32, block: u32, at: Option<u32>, failed: bool) {
+        if let Some(block) = self.units[number as usize].code.blocks.get(block as usize) {
+            self.steps.note(place, Step::End { at: at.unwrap_or(block.last), failed });
+        }
     }
 
     /// A frame stopped at the instruction `at` and did not finish `block`,
@@ -540,6 +602,7 @@ impl Seen {
     /// The call is given back to hevm, which reports its coverage itself, or
     /// it runs again.
     pub fn undo(&mut self) {
+        self.steps.undo();
         for (unit, block) in self.entered.drain(..) {
             self.units[unit as usize].marks[block as usize].in_call = 0;
         }

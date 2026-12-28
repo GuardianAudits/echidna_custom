@@ -916,8 +916,8 @@ fn states_of(answer: &[u64]) -> (Option<u64>, Vec<u64>) {
     many(input, |code| (code.u64(), code.u64(), code.bytes()));
     many(input, |block| (block.u64(), block.u64(), many(block, Reader::u64)));
     many(input, |edge| skip(edge, 3));
-    // the last instruction, the numbers of the codes, new coverage
-    skip(input, 4);
+    // the last instruction, new to its kind, the numbers of the codes, new coverage
+    skip(input, 5);
     let keep = (input.u64() != 0).then(|| input.u64());
     let drop = many(input, Reader::u64);
     assert!(input.is_empty());

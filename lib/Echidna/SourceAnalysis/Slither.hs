@@ -14,7 +14,7 @@ import Data.List (isPrefixOf)
 import Data.List.NonEmpty qualified as NE
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isNothing)
 import Data.SemVer (Version, fromText)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -28,7 +28,7 @@ import Text.Read (readMaybe)
 import EVM.ABI (AbiValue(..))
 import EVM.Types (Addr(..))
 
-import Echidna.ABI (makeNumAbiValues, makeArrayAbiValues)
+import Echidna.ABI (MedusaStart(..), makeNumAbiValues, makeArrayAbiValues)
 import Echidna.Types.Signature (ContractName, FunctionName)
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Utility (measureIO)
@@ -41,6 +41,22 @@ enhanceConstants si =
     enh (AbiInt _ n) = makeNumAbiValues (fromIntegral n)
     enh (AbiString s) = makeArrayAbiValues s
     enh v = [v]
+
+-- | The constants as Medusa takes them (fuzzing/valuegeneration/value_set_from_slither.go
+-- :12-52): of a number itself and its negation.
+-- Strings and bytes are those of 'enhanceConstants'.
+medusaConstants :: SlitherInfo -> MedusaStart
+medusaConstants si = MedusaStart
+  { integers = Set.fromList $ concat [ [n, negate n] | Just n <- integer <$> constants ]
+  , others = Set.fromList $ concat [ other value | value <- constants, isNothing (integer value) ]
+  }
+  where
+    constants = concat . concat . Map.elems $ Map.elems <$> si.constantValues
+    integer (AbiUInt _ n) = Just $ toInteger n
+    integer (AbiInt _ n) = Just $ toInteger n
+    integer _ = Nothing
+    other (AbiString s) = makeArrayAbiValues s
+    other v = [v]
 
 data AssertLocation = AssertLocation
   { start :: Int

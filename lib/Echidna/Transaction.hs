@@ -32,11 +32,12 @@ import Echidna.SourceMapping (lookupUsingCodehash)
 import Echidna.SymExec.Symbolic (forceWord, forceAddr)
 import Echidna.Types (ExecException(..), fromEVM, Gas)
 import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Core (Choose(..), Rules(..), ValueRule(..))
 import Echidna.Types.Random
 import Echidna.Types.Signature
   (SignatureMap, SolCall, ContractA)
 import Echidna.Types.Tx
-import Echidna.Types.World (World(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Types.Campaign
 
 hasSelfdestructed :: VM Concrete -> Addr -> Bool
@@ -58,6 +59,18 @@ getSignatures hmm (Just lmm) =
   -- once in a while, this will use the low-priority signature for the input generation
   usuallyVeryRarely hmm lmm
 
+-- | One of the groups of functions, and the others to take when nothing in it can
+-- be called. fuzzing/fuzzer_worker_sequence_generator.go:288-304: a view or the
+-- fallback function has one of 1,000 calls.
+medusaGroups :: MonadRandom m => World -> m [SignatureMap]
+medusaGroups world = getRandomR (0, 999 :: Int) <&> \case
+  0 -> groups.fallbacks : others
+  1 -> groups.views : others
+  _ -> others
+  where
+  groups = world.medusaFunctions
+  others = [groups.changing, groups.views, groups.fallbacks]
+
 -- | Generate a random 'Transaction' with either synthesis or mutation of dictionary entries.
 genTx
   :: (MonadIO m, MonadRandom m, MonadState WorkerState m, MonadReader Env m)
@@ -68,16 +81,17 @@ genTx world deployedContracts = do
   env <- ask
   let txConf = env.cfg.txConf
   genDict <- gets (.genDict)
-  sigMap <- getSignatures world.highSignatureMap world.lowSignatureMap
+  sigMaps <- gets (.rules.choose) >>= \case
+    AllAlike -> pure <$> getSignatures world.highSignatureMap world.lowSignatureMap
+    MedusaChoice -> medusaGroups world
   sender <- rElem' world.senders
-  allContracts <- callableContracts env sigMap deployedContracts
+  allContracts <- firstCallable env sigMaps deployedContracts
 
   (addr, sigs) <- rElem' $ Set.fromList allContracts
   solCall <- genInteractionsM genDict sigs
 
-  value <- genValue txConf.maxValue genDict.dictValues world.payableSigs solCall
-  ts <- (,) <$> genDelay txConf.maxTimeDelay genDict.dictValues
-            <*> genDelay txConf.maxBlockDelay genDict.dictValues
+  value <- genValueFor genDict txConf.maxValue world solCall
+  ts <- genDelays genDict txConf
   pure $ Tx { call = SolCall solCall
             , src = sender
             , dst = addr
@@ -124,9 +138,8 @@ genTxFromPrototype world deployedContracts (pName, pArgs) = do
        vals <- zipWithM genArg pArgs types
        pure (addr, (name, vals))
 
-  value <- genValue txConf.maxValue genDict.dictValues world.payableSigs solCall
-  ts <- (,) <$> genDelay txConf.maxTimeDelay genDict.dictValues
-            <*> genDelay txConf.maxBlockDelay genDict.dictValues
+  value <- genValueFor genDict txConf.maxValue world solCall
+  ts <- genDelays genDict txConf
   pure $ Tx { call = SolCall solCall
             , src = sender
             , dst = dstAddr
@@ -141,14 +154,47 @@ genTxFromPrototype world deployedContracts (pName, pArgs) = do
 -- "Set.elemAt: index out of range".
 callableContracts
   :: MonadIO m => Env -> SignatureMap -> Map (Expr EAddr) Contract -> m [ContractA]
-callableContracts env sigMap deployedContracts = do
-  matched <- liftIO $ catMaybes <$> mapM toContractA (toList deployedContracts)
-  when (null matched) $
-    liftIO $ throwIO $ NoCallableContracts (length deployedContracts)
-  pure matched
+callableContracts env sigMap = firstCallable env [sigMap]
+
+-- | The same with the first of these maps for which there are any.
+firstCallable
+  :: MonadIO m => Env -> [SignatureMap] -> Map (Expr EAddr) Contract -> m [ContractA]
+firstCallable env sigMaps deployedContracts = go sigMaps
   where
-    toContractA (addr, c) =
+    go [] = liftIO $ throwIO $ NoCallableContracts (length deployedContracts)
+    go (sigMap : others) = do
+      matched <- liftIO $ catMaybes <$> mapM (toContractA sigMap) (toList deployedContracts)
+      if null matched then go others else pure matched
+    toContractA sigMap (addr, c) =
       fmap (forceAddr addr,) . snd <$> lookupUsingCodehash env.codehashMap c env.dapp sigMap
+
+-- | The time and the blocks to wait before a call, by the rule of the worker.
+genDelays :: MonadRandom m => GenDict -> TxConf -> m (W256, W256)
+genDelays dict txConf = case dict.valueRule of
+  EchidnaValues -> (,) <$> genDelay txConf.maxTimeDelay dict.dictValues
+                       <*> genDelay txConf.maxBlockDelay dict.dictValues
+  MedusaValues -> do
+    -- fuzzing/fuzzer_worker_sequence_generator.go:349-367. Each block has a time
+    -- of its own, so there are never more blocks than seconds.
+    blocks <- medusaUpTo txConf.maxBlockDelay dict
+    time <- medusaUpTo txConf.maxTimeDelay dict
+    pure (time, if blocks <= time then blocks else if time == 0 then 0 else blocks `mod` time)
+
+-- | The ether of a call, by the rule of the worker.
+genValueFor :: MonadRandom m => GenDict -> W256 -> World -> SolCall -> m W256
+genValueFor dict maxValue world call = case dict.valueRule of
+  EchidnaValues -> genValue maxValue dict.dictValues world.payableSigs call
+  -- fuzzing/fuzzer_worker_sequence_generator.go:311-315
+  MedusaValues | signatureCall call `Set.member` world.payableInAbi -> medusaUpTo maxValue dict
+               | otherwise -> pure 0
+
+-- | An integer of 64 bits by Medusa's rule, up to a limit. What is above it is
+-- wrapped around.
+medusaUpTo :: MonadRandom m => W256 -> GenDict -> m W256
+medusaUpTo limit dict = fromInteger . (`mod` (toInteger limit + 1)) <$> medusaInt dict Nothing False 64
+
+selectorOf :: SolCall -> FunctionSelector
+selectorOf = hashSig . encodeSig . signatureCall
 
 genDelay :: MonadRandom m => W256 -> Set W256 -> m W256
 genDelay mv ds =
@@ -164,14 +210,13 @@ genValue
   -> SolCall
   -> m W256
 genValue mv ds ps sc =
-  if sig `elem` ps then
+  if selectorOf sc `elem` ps then
     join $ oftenUsually fromDict randValue
   else
     -- once in a while, this will generate value in a non-payable function
     join $ usuallyVeryRarely (pure 0) randValue
   where
     randValue = fromIntegral <$> getRandomR (0 :: Integer, fromIntegral mv)
-    sig = (hashSig . encodeSig . signatureCall) sc
     fromDict = (`mod` (mv + 1)) <$> rElem' ds
 
 -- | Check if a 'Transaction' is as \"small\" (simple) as possible (using ad-hoc heuristics).
@@ -219,6 +264,14 @@ mutateTx tx@Tx{call = SolCall c} = do
   where mutate z = mutateAbiCall z >>= \c' -> pure tx { call = SolCall c' }
         skip _ = pure tx
 mutateTx tx = pure tx
+
+-- | Change the values of a call of the corpus a little, by the rule of the
+-- worker. A wait and raw calldata stay as they are, and so does the delay.
+changeTx :: MonadRandom m => GenDict -> Tx -> m Tx
+changeTx dict tx = case (dict.valueRule, tx.call) of
+  (EchidnaValues, _) -> mutateTx tx
+  (MedusaValues, SolCall call) -> (\changed -> tx { call = SolCall changed }) <$> mutateCallMedusa dict call
+  (MedusaValues, _) -> pure tx
 
 -- | Given a 'Transaction', set up some 'VM' so it can be executed. Effectively, this just brings
 -- 'Transaction's \"on-chain\".

@@ -195,11 +195,11 @@ data Env = Env
   , bus :: Bus
 
   , testRefs :: [IORef EchidnaTest]
-  , invariantRefs :: [(IORef EchidnaTest, ByteString)]
-    -- ^ Those of 'testRefs' that foundry workers ask after calls, each with the
+  , foundryInvariants, medusishInvariants :: [(IORef EchidnaTest, ByteString)]
+    -- ^ Those of 'testRefs' that these workers ask after calls, each with the
     -- calldata of the question. Made once: they ask often
   , hevmQueue :: Maybe HevmQueue
-    -- ^ What hevm has to run while foundry workers go on, see 'Echidna.Shorten.withThreads'
+    -- ^ What hevm has to run while workers go on, see 'Echidna.Shorten.withThreads'
   , coverageRefInit :: IORef CoverageMap
   , coverageRefRuntime :: IORef CoverageMap
   -- | Number of covered pcs across both coverage maps, bumped when a pc's
@@ -252,6 +252,13 @@ corpusFor env = \case
   Echidna -> env.corpusRef
   Medusish -> env.medusishCorpusRef
   Foundry -> env.foundryCorpusRef
+
+-- | The tests that workers of this kind ask after calls.
+invariantsOf :: Env -> CoreKind -> [(IORef EchidnaTest, ByteString)]
+invariantsOf env = \case
+  Echidna -> []
+  Medusish -> env.medusishInvariants
+  Foundry -> env.foundryInvariants
 
 -- | How many sequences the corpora of all kinds have together.
 totalCorpusSize :: Env -> IO Int

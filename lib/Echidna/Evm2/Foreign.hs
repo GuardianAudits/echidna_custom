@@ -26,6 +26,8 @@ foreign import ccall safe "evm2_machine_check" c_machineCheck :: Ptr Machine -> 
 foreign import ccall safe "evm2_machine_count" c_machineCount :: Ptr Machine -> IO ()
 foreign import ccall safe "evm2_machine_counts" c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_precompile" c_precompile :: Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_machine_judge" c_machineJudge :: Ptr Machine -> Word64 -> IO ()
+foreign import ccall safe "evm2_machine_judge_alone" c_machineJudgeAlone :: Ptr Machine -> IO ()
 foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 
 -- the core of a foundry worker, evm2/src/cores.rs
@@ -65,6 +67,10 @@ c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 c_machineCounts = notBuilt
 c_precompile :: Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 c_precompile = notBuilt
+c_machineJudge :: Ptr Machine -> Word64 -> IO ()
+c_machineJudge = notBuilt
+c_machineJudgeAlone :: Ptr Machine -> IO ()
+c_machineJudgeAlone = notBuilt
 c_free :: Ptr Word64 -> CSize -> IO ()
 c_free = notBuilt
 c_coreNew :: Ptr Base -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)

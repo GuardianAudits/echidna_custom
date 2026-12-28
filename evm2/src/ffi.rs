@@ -153,12 +153,15 @@ pub unsafe extern "C" fn evm2_machine_call(
     unsafe { give(out.0, out_len) }
 }
 
-/// Nothing of a machine that broke off in the middle can be trusted. It starts again from nothing.
+/// Nothing of a machine that broke off in the middle can be trusted. It starts again from nothing,
+/// but what is new to its kind it is still asked for.
 pub(crate) fn replace(machine: &mut Machine) {
     let (counting, uses, generation) = (machine.counting, machine.uses, machine.seen().generation);
+    let history = machine.history.take();
     *machine = Machine::new(machine.base.clone());
     machine.uses = uses + 1;
     machine.seen().generation = generation + 1;
+    machine.history = history;
     if counting {
         machine.count();
     }
@@ -175,6 +178,20 @@ pub(crate) unsafe fn give(out: Vec<u64>, out_len: *mut usize) -> *mut u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_count(machine: *mut Machine) {
     unsafe { &mut *machine }.count();
+}
+
+/// From now on the machine says for each call whether it is new to the
+/// workers of this kind, by Medusa's rule.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_judge(machine: *mut Machine, kind: u64) {
+    unsafe { &mut *machine }.judge(kind);
+}
+
+/// From now on the machine says for each call whether it is new to the calls
+/// after this one, by Medusa's rule. Nothing else is compared with them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_judge_alone(machine: *mut Machine) {
+    unsafe { &mut *machine }.judge_alone();
 }
 
 /// The counts since the last time, see `Seen::take_counts`. The answer belongs to the caller.
@@ -361,6 +378,7 @@ pub(crate) fn write_end(out: &mut Writer, machine: &mut Machine, done: &Done) {
     machine.seen().ended(done.last, ending(done));
     out.u64(done.last.0 as u64);
     out.u64(done.last.1 as u64);
+    out.u64(done.new as u64);
     // 1: the numbers of the codes start again with the next call, 2: take the counts first
     out.u64(machine.seen().after_call());
 }

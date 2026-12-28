@@ -50,15 +50,16 @@ selectAndMutate f corpus = do
 selectAndCombine
   :: MonadRandom m
   => ([Tx] -> [Tx] -> m [Tx])
+  -> (Tx -> a)
   -> Int
   -> Corpus
-  -> [Tx]
-  -> m [Tx]
-selectAndCombine f ql corpus gtxs = do
+  -> [a]
+  -> m [a]
+selectAndCombine f kept ql corpus gtxs = do
   rtxs1 <- selectFromCorpus corpus
   rtxs2 <- selectFromCorpus corpus
   txs <- f rtxs1 rtxs2
-  pure . take ql $ txs <> gtxs
+  pure . take ql $ map kept txs <> gtxs
 
 selectFromCorpus
   :: MonadRandom m
@@ -67,21 +68,24 @@ selectFromCorpus
 selectFromCorpus =
   weighted . map (\(i, txs) -> (txs, fromIntegral i)) . Set.toDescList
 
+-- | Put a sequence together from the corpus and generated calls. These may
+-- still be actions that make a call, so the function turns a call of the
+-- corpus into the same.
 getCorpusMutation
   :: MonadRandom m
   => CorpusMutation
-  -> (Int -> Corpus -> [Tx] -> m [Tx])
+  -> ((Tx -> a) -> Int -> Corpus -> [a] -> m [a])
 getCorpusMutation (RandomAppend m) = mut (mutator m)
   where
-    mut f ql ctxs gtxs = do
+    mut f kept ql ctxs gtxs = do
       rtxs' <- selectAndMutate f ctxs
-      pure . take ql $ rtxs' ++ gtxs
+      pure . take ql $ map kept rtxs' ++ gtxs
 getCorpusMutation (RandomPrepend m) = mut (mutator m)
   where
-    mut f ql ctxs gtxs = do
+    mut f kept ql ctxs gtxs = do
       rtxs' <- selectAndMutate f ctxs
       k <- getRandomR (0, ql - 1)
-      pure . take ql $ take k gtxs ++ rtxs'
+      pure . take ql $ take k gtxs ++ map kept rtxs'
 getCorpusMutation RandomSplice = selectAndCombine spliceAtRandom
 getCorpusMutation RandomInterleave = selectAndCombine interleaveAtRandom
 

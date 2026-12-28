@@ -45,8 +45,12 @@ coverageEdges: true
 cores: []
 #switchesOff names rules of the medusish workers that go back to those of an
 #echidna worker, to measure what each is worth: callByCall, upToFinding, medusaNew,
-#oneSequence, noEvents, medusaValues, arithmetic, freshShare, medusaStrategies
+#oneSequence, noEvents, medusaValues, arithmetic, freshShare, medusaStrategies,
+#medusaFunctions, endAtFailure, prune
 switchesOff: []
+#whether workers other than echidna call functions test* and table*, for a suite that
+#has its handlers under such names. With filterBlacklist: false they call the listed ones
+callTestFunctions: false
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null

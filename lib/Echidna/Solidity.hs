@@ -51,13 +51,13 @@ import Echidna.Test (createTests, isAssertionMode, isPropertyMode, isFoundryMode
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Signature
-  (isInvariant, ContractName, SolSignature, SignatureMap, FunctionName)
+  (isInvariant, ContractName, SolSignature, SignatureMap, FunctionName, isEntryPoint)
 import Echidna.Types.Solidity
-import Echidna.Types.Test (EchidnaTest(..))
+import Echidna.Types.Test (TestMode, EchidnaTest(..))
 import Echidna.Types.Tx
   ( basicTx, createTxWithValue, unlimitedGasPerBlock, initialTimestamp
   , initialBlockNumber )
-import Echidna.Types.World (World(..))
+import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Utility (applyAnsiColor, measureIO)
 
 -- | Read the crytic-compile exports in a directory, one per compilation unit.
@@ -460,35 +460,79 @@ chooseContract cs (Just n) =
 -- for running a 'Campaign' against the tests found.
 mkWorld
   :: SolConf
+  -> Bool -- ^ callTestFunctions
   -> SolcContract -- ^ the one that has the tests
   -> SignatureMap
   -> Maybe ContractName
   -> SlitherInfo
   -> [SolcContract]
   -> World
-mkWorld SolConf{sender, testMode, methodFilter} mainContract sigMap maybeContract slitherInfo contracts =
+mkWorld SolConf{sender, testMode, methodFilter} callTests mainContract sigMap maybeContract slitherInfo contracts =
   let
     eventMap = Map.unions $ map (.eventMap) contracts
     payableSigs = filterResults maybeContract slitherInfo.payableFunctions
+    payableInAbi = Set.fromList
+      [ signatureOf method | contract <- contracts, method <- Map.elems contract.abiMap, method.mutability == Payable ]
     assertSigs = filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts)
     as = if isAssertionMode testMode then filterResults maybeContract (assertFunctionList <$> slitherInfo.asserts) else []
     cs = if isFoundryMode testMode then [] else filterResults maybeContract slitherInfo.constantFunctions \\ as
-    (highSignatureMap, lowSignatureMap) = prepareHashMaps cs as $
-      filterFallbacks slitherInfo.fallbackDefined slitherInfo.receiveDefined contracts sigMap
+    callable = filterFallbacks slitherInfo.fallbackDefined slitherInfo.receiveDefined contracts sigMap
+    (highSignatureMap, lowSignatureMap) = prepareHashMaps cs as callable
+    -- with a list the suite says itself what to call, and only that is callable
+    mayChoose = case methodFilter of { Whitelist _ -> const True; Blacklist _ -> isEntryPoint callTests }
+    -- what the lists of the suite leave of the tested contract
+    listed = Set.fromList $ maybe [] (filterMethods mainContract.contractName methodFilter) $
+      NE.nonEmpty [ signatureOf method | method <- Map.elems mainContract.abiMap ]
   in World { senders = sender
            , highSignatureMap
            , lowSignatureMap
            , payableSigs
+           , payableInAbi
+           , medusaFunctions = groupFunctions testMode mayChoose listed mainContract contracts callable
            , assertSigs
            , eventMap
-           , invariants = Set.fromList $ filter (isInvariant $ isFoundryTest mainContract) $
-               maybe [] (filterMethods mainContract.contractName methodFilter) $
-                 NE.nonEmpty [ (method.name, snd <$> method.inputs) | method <- Map.elems mainContract.abiMap ]
+           , invariants = Set.filter (isInvariant $ isFoundryTest mainContract) listed
            }
 
 -- | Whether it inherits the test contract of forge-std or ds-test.
 isFoundryTest :: SolcContract -> Bool
 isFoundryTest contract = any ((== "IS_TEST") . (.name)) contract.abiMap
+
+-- | Who is in which group. Only in assertion mode a property is a test of its own
+-- and can be asked, see 'Echidna.Types.Test.AssertionTest'.
+groupFunctions :: TestMode -> (SolSignature -> Bool) -> Set SolSignature -> SolcContract -> [SolcContract] -> SignatureMap -> MedusaFunctions
+groupFunctions testMode mayChoose listed mainContract contracts callable = MedusaFunctions
+  { changing = those (\hash sig -> sig /= fallback && not (isView hash sig) && not (isProperty hash sig))
+  , views = those (\hash sig -> isView hash sig && not (isProperty hash sig))
+  , fallbacks = those (\_ sig -> sig == fallback)
+  , properties
+  , leftOut = Set.fromList
+      [ sig | (hash, sigs) <- Map.toList callable, sig <- NE.toList sigs, not (isChosen hash sig), not (isProperty hash sig) ]
+  }
+  where
+  those wanted = Map.mapMaybeWithKey (\hash -> NE.nonEmpty . NE.filter (\sig -> isChosen hash sig && wanted hash sig)) callable
+  isChosen hash sig = not (isOptimization hash sig) && mayChoose sig
+  isView hash sig = any (Set.member sig) (Map.lookup hash viewsOf)
+  viewsOf = Map.fromList
+    [ (contract.runtimeCodehash, Set.fromList [ signatureOf m | m <- Map.elems contract.abiMap, m.mutability `elem` [View, Pure] ])
+    | contract <- contracts ]
+  -- Tests of another mode, which is on by default in Medusa: fuzzing/utils/fuzz_method_utils.go:14-29, :66-70
+  isOptimization hash sig = any (Set.member sig) (Map.lookup hash optimizationsOf)
+  optimizationsOf = Map.fromList
+    [ (contract.runtimeCodehash, Set.fromList
+        [ signatureOf m | m <- Map.elems contract.abiMap
+        , "optimize_" `T.isPrefixOf` m.name, null m.inputs, (snd <$> m.output) == [AbiIntType 256] ])
+    | contract <- contracts ]
+  isProperty hash sig = hash == mainContract.runtimeCodehash && Set.member sig properties
+  -- fuzzing/utils/fuzz_method_utils.go:33-49, with the prefix that its users set
+  properties = Set.intersection listed $ Set.fromList
+    [ signatureOf m | isAssertionMode testMode, m <- Map.elems mainContract.abiMap
+    , "invariant_" `T.isPrefixOf` m.name, null m.inputs, (snd <$> m.output) == [AbiBoolType] ]
+
+-- | By this a function is known, not by its selector: hevm's is wrong when an
+-- argument is a struct.
+signatureOf :: Method -> SolSignature
+signatureOf method = (method.name, snd <$> method.inputs)
 
 -- | This function is used to filter the lists of function names according to the supplied
 -- contract name (if any) and returns a list of hashes

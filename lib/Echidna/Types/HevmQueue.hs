@@ -1,4 +1,4 @@
--- | What waits for hevm while foundry workers go on, see "Echidna.HevmQueue".
+-- | What waits for hevm while workers go on, see "Echidna.HevmQueue".
 module Echidna.Types.HevmQueue where
 
 import Control.Concurrent.STM (TVar, newTVarIO)

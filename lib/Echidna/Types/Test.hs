@@ -59,6 +59,9 @@ data FailsOn
     -- ^ In Foundry mode: a revert of a test or an invariant
   | OnAssertionOrRevert
     -- ^ An invariant that a foundry worker asks, with 'foundryInvariantReverts'
+  | OnRevertOrFalse
+    -- ^ An invariant that a medusish worker asks, as a property test of Medusa.
+    -- All that is a failure 'OnAssertion' is one too
   deriving (Eq, Show)
 
 data TestType

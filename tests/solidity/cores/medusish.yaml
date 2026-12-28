@@ -1,0 +1,8 @@
+testMode: assertion
+engine: evm2
+cores: [medusish]
+disableSlither: true
+seed: 1
+seqLen: 100
+testLimit: 200000
+shrinkLimit: 100
