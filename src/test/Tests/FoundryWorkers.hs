@@ -40,7 +40,7 @@ import Echidna.Test (checkETest)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Core (CoreKind(..), HowMany(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
@@ -259,10 +259,11 @@ foundryWorkerTests = testGroup "Foundry workers"
         Shortened { txs = short } -> assertBool (show (length short, used)) $ length short < 300 && used <= 2000
         NotMinimized why -> assertFailure (show (why, used))
   , testCase "the workers that begin at saved states are spread" $
-      [ [ place | place <- [0 .. count - 1], usesSavedStates wanted count place ] | (wanted, count) <- [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4), (maxBound, 3), (3, 8), (1, 1), (0, 1)] ]
-        @?= [[], [0], [0, 2], [0, 2, 3], [0 .. 3], [0 .. 2], [0, 3, 6], [0], []]
+      [ [ place | place <- [0 .. count - 1], usesSavedStates wanted count place ]
+      | (wanted, count) <- [(SoManyWorkers n, 4) | n <- [0 .. 5]] <> [(SoManyWorkers 3, 8), (SoManyWorkers 1, 1), (SoManyWorkers 0, 1)] <> [(ShareOfWorkers 0.5, n) | n <- [1 .. 4]] <> [(ShareOfWorkers 1, 3)] ]
+        @?= [[], [0], [0, 2], [0, 2, 3], [0 .. 3], [0 .. 3], [0, 3, 6], [0], [], [0], [0], [0, 2], [0, 2], [0 .. 2]]
   , withCores "without saved states every run begins after setUp" $ do
-      (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = 0 }
+      (env, state) <- fuzzed "Deep" 1 20000 $ \conf -> conf { foundrySavedStates = SoManyWorkers 0 }
       (.savedStates) <$> state.coreNumbers @?= Just 0
       failures env >>= (@?= [])
   , withCores "the time of a reverted call stays for the next one, if wanted" $

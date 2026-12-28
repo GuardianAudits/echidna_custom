@@ -156,3 +156,9 @@ switchesOff names rules = foldM switchOff rules names
     Just off -> Right (off before)
     Nothing -> Left $ "switchesOff: unknown rule " <> show name <> ", known are "
       <> intercalate ", " (T.unpack . fst <$> switches)
+
+-- | How many of the foundry workers do something, for 'foundrySavedStates'
+data HowMany
+  = SoManyWorkers Int
+  | ShareOfWorkers Rational -- ^ rounded up, 1 for all
+  deriving (Show, Eq)

@@ -39,7 +39,7 @@ import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
+import Echidna.Types.Core (CoreKind(..), HowMany(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail)
@@ -66,9 +66,10 @@ coreTests = testGroup "Kinds of workers"
       wrong "cores: [medusa]" "unknown kind of worker"
       wrong "switchesOff: [arithmetics]" "unknown rule"
   , testCase "how many foundry workers use saved states" $ do
-      forM_ [("", maxBound), ("true", maxBound), ("false", 0), ("3", 3)] $ \(yaml, wanted) ->
+      forM_ [("", ShareOfWorkers 1), ("true", ShareOfWorkers 1), ("false", SoManyWorkers 0), ("3", SoManyWorkers 3), ("0.5", ShareOfWorkers 0.5), ("1", SoManyWorkers 1)] $ \(yaml, wanted) ->
         right ("foundrySavedStates: " <> yaml) >>= \conf -> conf.campaignConf.foundrySavedStates @?= wanted
       wrong "foundrySavedStates: -1" "a number of workers"
+      wrong "foundrySavedStates: 1.5" "foundrySavedStates"
   , testCase "what other kinds of workers cannot have is refused" $ do
       let refused yaml = either id (const "nothing") . checkCores <$> right yaml
       refused "cores: [echidna, medusish]" >>= (@?= "medusish workers are not finished yet")

@@ -21,7 +21,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), coreOf, rulesOf, switchesOff)
+import Echidna.Types.Core (CoreKind(..), HowMany(..), coreOf, rulesOf, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -162,10 +162,12 @@ instance FromJSON EConfigWithUsage where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
         savedStates = v ..:? "foundrySavedStates" >>= \case
-          Nothing -> pure maxBound
-          Just (Bool on) -> pure $ if on then maxBound else 0
-          Just other -> lift (parseJSON other) >>= \n ->
-            if n >= 0 then pure n else fail "foundrySavedStates: true, false, or a number of workers"
+          Nothing -> pure $ ShareOfWorkers 1
+          Just (Bool on) -> pure $ if on then ShareOfWorkers 1 else SoManyWorkers 0
+          Just (Number n) | n > 0 && n < 1 -> pure $ ShareOfWorkers $ toRational n
+          Just other -> lift $ do
+            n <- parseJSON other <|> pure (-1)
+            if n >= 0 then pure $ SoManyWorkers n else fail "foundrySavedStates: true, false, a number of workers, or a share of them like 0.5"
         engine = v ..:? "engine" >>= \case
           Nothing                -> pure $ if Evm2.available then FastEvm else Hevm
           Just ("hevm" :: String) -> pure Hevm

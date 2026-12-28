@@ -79,7 +79,7 @@ import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn)
+import Echidna.Types.Core (CoreKind(..), HowMany(..), coreOf, kindsIn)
 import Echidna.Types.Evm2 (Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
@@ -250,8 +250,12 @@ selectorOf = FunctionSelector . BS.foldl' (\n b -> n * 256 + fromIntegral b) 0 .
 -- many of them shall. They are spread evenly, and the first worker is always among
 -- them. It is the one that looks at compared values. With four workers and two that
 -- use states, the last one is not: it makes more new sequences than the others.
-usesSavedStates :: Int -> Int -> Int -> Bool
-usesSavedStates wanted count place = wanted >= count || place * wanted `mod` count < wanted
+usesSavedStates :: HowMany -> Int -> Int -> Bool
+usesSavedStates howMany count place = wanted >= count || place * wanted `mod` count < wanted
+  where
+  wanted = case howMany of
+    SoManyWorkers n -> n
+    ShareOfWorkers share -> ceiling $ share * fromIntegral count
 
 -- | The number of a foundry worker among those of its kind, and how many there are.
 placeOf :: Env -> Int -> (Int, Int)

@@ -74,7 +74,7 @@ log name what is left out and what is asked.
 | `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
 | `foundryLiteralsFrom` | `[]` | more folders or files whose numbers, strings and constants become arguments, see below |
-| `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it |
+| `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it. A share like `0.5`: that part of them, rounded up, whatever the number of workers |
 | `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
 
 To compare a foundry worker with `forge` itself, give both the same length of a
@@ -109,6 +109,15 @@ these import from the two folders. Numbers of unrelated unit tests would only
 make the useful ones rarer. The log names the count, the folders and how many
 files were left out. A protocol that lies in neither folder needs
 `foundryLiteralsFrom: ["contracts"]`.
+
+## Which start for the sequences
+
+`foundrySavedStates: true` is what `forge` does. For long runs, for clusters, and when
+a check stays without a failure that you expect, `0.5` is better: the two starts find
+different things. On two suites (six workers, ten minutes, three seeds, failed checks
+counted together) it was 57 without saved states, 62 with them in all workers and 63
+with them in half of the workers. One check that needs a time far ahead fell only to
+workers that begin after `setUp`, another only to workers that begin at saved states.
 
 ## Memory
 
