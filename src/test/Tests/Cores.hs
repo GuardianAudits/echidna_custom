@@ -430,6 +430,14 @@ coreTests = testGroup "Kinds of workers"
       -- a learned number keeps its sign
       let learned = learnValues (Map.singleton (AbiIntType 64) $ Set.singleton $ AbiInt 64 (-5)) (dictFor (rulesOf Medusish) emptyDict)
       learned.integers @?= Set.fromList [0, 1, 2, -1, -5]
+  , testCase "values of the sources that Medusa has not leave no empty set behind" $ do
+      -- the strings of the sources as bytes, which a campaign with several kinds puts there
+      let bytes = AbiBytes 4 "abcd"
+          known = Map.singleton (AbiBytesType 4) (Set.singleton bytes)
+          dict = emptyDict { pSynthA = 1, constants = known, sourceConstants = known }
+          values rules = evalRand (replicateM 100 $ genAbiValueM (dictFor rules dict) (AbiBytesType 4)) (mkStdGen 1)
+      assertBool "an echidna worker does not use them" $ bytes `elem` values (rulesOf Echidna)
+      assertBool "a medusish worker uses them" $ bytes `notElem` values (rulesOf Medusish)
   , testCase "waits and ether by the rule of Medusa" $ do
       (env, vm, dict) <- prepare "cores/Pays.sol" "Pays" Hevm id
       let learned = 777

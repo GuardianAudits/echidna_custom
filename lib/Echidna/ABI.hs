@@ -595,7 +595,8 @@ dictFor rules dict = case rules.values of
         <> Set.map toInteger (dict.dictValues `Set.difference` numbers dict.sourceConstants)
     }
   where
-  without values others = Just $ values `Set.difference` others
+  -- a type of which nothing is left has to go: nobody can pick a value from an empty set
+  without values others = let left = values `Set.difference` others in if null left then Nothing else Just left
   start = hashMapBy abiValueType dict.medusaStart.others
 
 -- | The integers that a worker with 'MedusaValues' never forgets: those of the
