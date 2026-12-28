@@ -42,7 +42,7 @@ pub unsafe extern "C" fn evm2_machine_check(
     unsafe { give(out.0, out_len) }
 }
 
-fn check(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
+pub(crate) fn check(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
     let block = read_block(&mut input);
     let (sender, target, gas, gas_price) = (input.address(), input.address(), input.u64(), input.word());
     let mut passed = std::mem::take(&mut machine.passed);

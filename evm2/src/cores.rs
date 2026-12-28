@@ -48,7 +48,7 @@
 //!
 //! A core may be used by one operating-system thread now and by another one later.
 use crate::{
-    Base, Block, Machine,
+    Base, Block, Done, Machine, Tx, Unsupported,
     cheats::{CHEATCODE, CONSOLE},
     exchange::Mail,
     ffi::{Reader, Writer, give, not_done, read_call, reader, replace, write_coverage, write_end, write_result},
@@ -57,7 +57,7 @@ use crate::{
 };
 use alloy_dyn_abi::{DynSolType, DynSolValue, Specifier};
 use alloy_json_abi::{AbiItem, JsonAbi, StateMutability};
-use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256, map::HashMap};
+use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256, map::{HashMap, HashSet}};
 use foundry_core::{
     Account, Build, Call, CallRecord, Compared, Core, Fixture, Literals, Rerun, RunStart, Settings, Start, State, Target, Told, Wants,
 };
@@ -105,11 +105,26 @@ struct Working {
     given: u64,
     /// What it shares with the other workers.
     mail: Mail,
+    /// How many runs began at a saved state, and at which ones.
+    from_saved: u64,
+    began_at: HashSet<u32>,
+    /// For whole runs without Haskell. Not here while such runs are made.
+    runs: Option<Runs>,
 }
+
+mod runs;
+use runs::Runs;
 
 /// How many runs long a sequence can be: before a saved state are at most the calls of four runs
 /// (foundry-core/core/src/snapshot.rs, `MAX_PREFIX_DEPTHS`), and then comes a run.
 const LONGEST: usize = 5;
+
+/// Why evm2 did not run a call.
+enum NotRun {
+    /// The machine is a new one.
+    BrokeOff,
+    Unsupported(Unsupported),
+}
 
 enum Next {
     Call(Call),
@@ -269,6 +284,7 @@ pub unsafe extern "C" fn evm2_core_import(core: *mut Hosted, input: *const u64, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
     let begin = |core: &mut Working| {
+        core.no_run_is_open()?;
         let start = core.begin();
         Ok(ok(|out| {
             maybe(out, start.saved_state.map(u64::from));
@@ -296,12 +312,13 @@ pub unsafe extern "C" fn evm2_core_begin(core: *mut Hosted, out_len: *mut usize)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
     let next = |core: &mut Working| {
+        core.no_run_is_open()?;
         let mut out = Writer::default();
         match core.next()? {
             Next::Call(call) => {
                 out.u64(0);
                 write_core_call(&mut out, &call);
-                out.u64(core.is_encoding(&call) as u64);
+                out.u64(core.arguments_of(&call).is_some() as u64);
             }
             Next::Finished => out.u64(1),
             Next::GivenUp => out.u64(2),
@@ -381,12 +398,18 @@ pub unsafe extern "C" fn evm2_core_tell_plain(core: *mut Hosted, input: *const u
 ///
 /// `completed`: 1 when the run is to be kept if it brought something new. That is so for each run
 /// whose calls were all made, also if a test failed in it, and for a run that Echidna ended before.
-/// 0 when the worker was stopped in the middle of a call: nothing of the run is kept.
+/// 0 when the worker was stopped in the middle of a call: nothing of the run is kept. That also ends
+/// a run of `evm2_core_runs`, but only for a worker that is done: its machine still takes for known
+/// what that run reached.
 ///
 /// Answer: 0, then how many sequences the core added to its corpus (word).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_end(core: *mut Hosted, completed: u64, out_len: *mut usize) -> *mut u64 {
     let end = |core: &mut Working| {
+        match &mut core.runs {
+            Some(runs) if completed == 0 => runs.forget_open_run(),
+            _ => core.no_run_is_open()?,
+        }
         let kept = core.end(completed != 0)?;
         Ok(ok(|out| out.u64(kept as u64)))
     };
@@ -396,11 +419,12 @@ pub unsafe extern "C" fn evm2_core_end(core: *mut Hosted, completed: u64, out_le
 /// Numbers for the status and the end report. Not while another function runs with this core, so
 /// the worker itself has to ask.
 ///
-/// Answer: 0, then thirteen words: runs, calls (both without the replays of given sequences),
+/// Answer: 0, then fifteen words: runs, calls (both without the replays of given sequences),
 /// sequences in the corpus, how many of these are favored, edges reached, values in the dictionary,
 /// addresses in it, saved states; finds that this worker passed on to the others, that it received,
 /// and that it never saw because too many waited for it; sequences of the start corpus that it does
-/// not know yet, and how many there are.
+/// not know yet, and how many there are; runs that began at a saved state, and at how many
+/// different ones.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_stats(core: *mut Hosted, out_len: *mut usize) -> *mut u64 {
     let stats = |core: &mut Working| {
@@ -412,6 +436,7 @@ pub unsafe extern "C" fn evm2_core_stats(core: *mut Hosted, out_len: *mut usize)
             out.0.extend(sizes.map(|size| size as u64));
             out.0.extend([mail.sent, mail.received, mail.dropped()]);
             out.0.extend(mail.files_left());
+            out.0.extend([core.from_saved, core.began_at.len() as u64]);
         }))
     };
     unsafe { answer(core, out_len, stats) }
@@ -558,7 +583,18 @@ impl Working {
             started: false,
             given: 0,
             mail: Mail::new(base.exchange.clone(), worker, workers, finds),
+            from_saved: 0,
+            began_at: HashSet::default(),
+            runs: None,
         })
+    }
+
+    /// A run of `evm2_core_runs` has to be finished there.
+    fn no_run_is_open(&self) -> Result<(), String> {
+        match &self.runs {
+            Some(runs) if runs.is_open() => Err("a run of evm2_core_runs is open".into()),
+            _ => Ok(()),
+        }
     }
 
     fn import(&mut self, sequence: Vec<Call>) -> bool {
@@ -599,7 +635,10 @@ impl Working {
             self.left = self.left.max(calls.len() as u32);
             self.core.import(calls);
         }
-        self.core.begin_run()
+        let start = self.core.begin_run();
+        self.from_saved += start.saved_state.is_some() as u64;
+        self.began_at.extend(start.saved_state);
+        start
     }
 
     fn next(&mut self) -> Result<Next, String> {
@@ -621,12 +660,12 @@ impl Working {
         Ok(Next::Call(call))
     }
 
-    /// Whether the calldata comes out the same when its arguments are read and written again.
-    fn is_encoding(&self, call: &Call) -> bool {
-        let Some((selector, encoded)) = call.calldata.split_first_chunk::<4>() else { return false };
-        let types = self.arguments.get(&(call.target, *selector));
-        let arguments = types.and_then(|types| types.abi_decode_params(encoded).ok());
-        arguments.is_some_and(|arguments| fits(&arguments) && arguments.abi_encode_params() == encoded)
+    /// The arguments of a call, if its calldata comes out the same when they are written again.
+    fn arguments_of(&self, call: &Call) -> Option<DynSolValue> {
+        let (selector, encoded) = call.calldata.split_first_chunk::<4>()?;
+        let types = self.arguments.get(&(call.target, *selector))?;
+        let arguments = types.abi_decode_params(encoded).ok()?;
+        (fits(&arguments) && arguments.abi_encode_params() == encoded).then_some(arguments)
     }
 
     fn call(&mut self, machine: &mut Machine, input: Reader<'_>) -> Result<Writer, String> {
@@ -639,26 +678,17 @@ impl Working {
         if mode == 1 {
             machine.seen().forget(); // so that this call reports all it reaches
         }
-        let (gas, paid) = (tx.gas, tx.value);
-        let collector = if self.mail.file().is_some() { &self.file_collector } else { &self.collector };
-        let Ok((result, seen)) =
-            catch_unwind(AssertUnwindSafe(|| machine.call_probed(block, tx, false, collector)))
-        else {
-            replace(machine);
-            let mut out = Writer::default();
-            out.u64(4);
-            return Ok(out);
-        };
-        let mut done = match result {
-            Ok(done) => done,
-            Err(why) => return Ok(not_done(why)),
-        };
-        // The core may run this call again with other arguments, and each of these runs takes the
-        // coverage of the one before out of `Seen`. So Echidna's part is read now.
         let mut coverage = Writer::default();
-        write_coverage(&mut coverage, machine);
-        let record = observed::record(&mut done, seen, paid);
-        let told = self.tell(&record, &mut Again { machine, block, gas, max_value: self.max_value });
+        let result = self.run(machine, block, tx, |machine, done| {
+            if done.is_some() {
+                write_coverage(&mut coverage, machine);
+            }
+        });
+        let (done, told) = match result {
+            Ok(done) => done,
+            Err(NotRun::BrokeOff) => return Ok(Writer(vec![4])),
+            Err(NotRun::Unsupported(why)) => return Ok(not_done(why)),
+        };
         machine.keep();
 
         let mut out = Writer::default();
@@ -667,6 +697,33 @@ impl Working {
         write_end(&mut out, machine, &done);
         write_told(&mut out, &told);
         Ok(out)
+    }
+
+    /// Runs the call that was given and tells the core. The changes wait for `Machine::keep`.
+    ///
+    /// `read` is called when the call was made, also if evm2 could not finish it. The core may run it
+    /// again with other arguments, and each of these runs takes the coverage of the one before out of
+    /// `Seen`. So Echidna's part has to be read then.
+    fn run(
+        &mut self,
+        machine: &mut Machine,
+        block: Block,
+        tx: Tx,
+        read: impl FnOnce(&mut Machine, Option<&Done>),
+    ) -> Result<(Done, Told), NotRun> {
+        let (gas, paid) = (tx.gas, tx.value);
+        let collector = if self.mail.file().is_some() { &self.file_collector } else { &self.collector };
+        let Ok((result, seen)) =
+            catch_unwind(AssertUnwindSafe(|| machine.call_probed(block, tx, false, collector)))
+        else {
+            replace(machine);
+            return Err(NotRun::BrokeOff);
+        };
+        read(machine, result.as_ref().ok());
+        let mut done = result.map_err(NotRun::Unsupported)?;
+        let record = observed::record(&mut done, seen, paid);
+        let told = self.tell(&record, &mut Again { machine, block, gas, max_value: self.max_value });
+        Ok((done, told))
     }
 
     fn tell_plain(&mut self, outcome: u64, output: Bytes) -> Result<Told, String> {
@@ -691,6 +748,9 @@ impl Working {
         self.left -= !record.rejected as u32;
         let told = self.core.tell(record, again);
         self.found |= told.new_coverage && self.made > self.replayed;
+        if let Some(runs) = &mut self.runs {
+            runs.drop_states(&told.drop_states);
+        }
         told
     }
 
@@ -737,7 +797,7 @@ struct Again<'a> {
 
 impl Rerun for Again<'_> {
     fn run_not_kept(&mut self, call: &Call) -> Option<Vec<Compared>> {
-        let tx = crate::Tx {
+        let tx = Tx {
             sender: call.sender,
             target: call.target,
             input: call.calldata.clone(),

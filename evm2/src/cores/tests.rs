@@ -6,6 +6,8 @@ use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::hex;
 use evm2::{bytecode::Bytecode, evm::AccountInfo};
 
+mod whole_runs;
+
 const TARGET: Address = Address::with_last_byte(0xC0);
 const SENDERS: [Address; 2] = [Address::repeat_byte(1), Address::repeat_byte(2)];
 const SET: &str = "function set(uint256,address)";
@@ -187,7 +189,7 @@ impl Worker {
 
     /// Sequences of the start corpus that this worker does not know yet, and all of them.
     fn files_left(&mut self) -> [u64; 2] {
-        self.stats()[12..].try_into().unwrap()
+        self.stats()[12..14].try_into().unwrap()
     }
 
     fn corpus(&mut self) -> u64 {
@@ -941,6 +943,7 @@ impl Keeper {
         let machine = unsafe { &mut *worker.machine };
         (worker.block, worker.time) = (U256::ZERO, U256::ZERO);
         machine.reset(crate::Patch::default());
+        machine.track();
         let answer = take(|len| unsafe { evm2_core_begin(worker.core, len) });
         let input = &mut reader_of(&answer[1..]);
         let from = (input.u64() != 0).then(|| input.u64());
@@ -1313,7 +1316,7 @@ fn it_says_whether_the_calldata_is_an_encoding() {
     let selector = |text: &str| keccak256(text)[..4].to_vec();
     let is_encoding = |target, calldata: Vec<u8>| {
         let call = Call { sender: SENDERS[0], target, calldata: calldata.into(), value: None, wait_seconds: None, wait_blocks: None, gas_price: None };
-        core.is_encoding(&call)
+        core.arguments_of(&call).is_some()
     };
     let word = |number: u64| U256::from(number).to_be_bytes::<32>().to_vec();
     let mut text = b"abc".to_vec();

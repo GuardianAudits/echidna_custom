@@ -1,8 +1,8 @@
 //! Coverage by pieces of straight code: Echidna marks every instruction and
 //! every jump, here each piece and jump is reported once per worker and depth.
-use alloy_primitives::{B256, hex, keccak256, map::HashMap};
+use alloy_primitives::{B256, hex, keccak256, map::{HashMap, HashSet}};
 use evm2::interpreter::op;
-use std::{borrow::Cow, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
+use std::{borrow::Cow, collections::BTreeMap, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
 
 /// Straight code from `start`: it can only be entered there, and `last` is its last instruction.
 #[derive(Clone, Copy)]
@@ -140,7 +140,41 @@ pub struct Seen {
     waiting: u32,
     /// Too many codes: forget everything before the next call.
     full: bool,
+    /// The last instructions of calls, and how these calls ended.
+    endings: HashSet<(u32, u32, Ending)>,
+    /// What a run did here that may be taken back, only while one of its calls is made.
+    run: Option<OfRun>,
+    /// Another number as soon as what was known here, or the numbers of the codes, are gone.
+    pub generation: u64,
 }
+
+/// How a call ended, as far as Echidna's coverage tells it apart: `getResult` in Tx.hs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ending {
+    True,
+    False,
+    Other,
+    Reverted,
+}
+
+/// What the calls of one run did here so far. Their entries are not in the totals yet, but what
+/// they reached is known. In the end the run stays (`Seen::keep_run`) or not (`Seen::undo_run`).
+#[derive(Default)]
+pub struct OfRun {
+    blocks: Vec<(u32, u32, u16)>,
+    edges: Vec<(u32, u32, u32)>,
+    parts: Vec<(u32, u32, u16, u32, Option<u32>)>,
+    endings: Vec<(u32, u32, Ending)>,
+    /// Unit, block, entries, whether the call reverted.
+    entered: Vec<(u32, u32, u64, bool)>,
+    /// As in `Seen`, and whether the call reverted.
+    stopped: Vec<((u32, u32, u32), bool)>,
+    twice: u64,
+    calls: u32,
+}
+
+/// Blocks and beginnings of blocks by unit: entries, and those in calls that reverted.
+type Pieces = BTreeMap<u32, Vec<(Block, u64, u64)>>;
 
 /// Echidna takes the counts after this many calls.
 const TAKE_EVERY: u32 = 4096;
@@ -310,10 +344,19 @@ impl Seen {
         for (unit, block) in self.entered.drain(..) {
             let mark = &mut self.units[unit as usize].marks[block as usize];
             let entries = std::mem::take(&mut mark.in_call);
+            if let Some(run) = &mut self.run {
+                run.entered.push((unit, block, entries, reverted));
+                continue;
+            }
             mark.done += entries;
             if reverted {
                 mark.reverted += entries;
             }
+        }
+        if let Some(run) = &mut self.run {
+            run.stopped.extend(self.stopped.drain(..).map(|stop| (stop, reverted)));
+            run.calls += 1;
+            return;
         }
         for stop in self.stopped.drain(..) {
             let (frames, reverts) = self.stops.entry(stop).or_default();
@@ -321,6 +364,91 @@ impl Seen {
             *reverts += reverted as u64;
         }
         self.waiting += 1;
+    }
+
+    /// A call is made a second time, see `Machine::call`.
+    pub fn runs_twice(&mut self) {
+        match &mut self.run {
+            Some(run) => run.twice += 1,
+            None => self.twice += 1,
+        }
+    }
+
+    /// Notes the last instruction of a call and how it ended. Whether that is new.
+    pub fn ended(&mut self, last: (u32, u32), ending: Ending) -> bool {
+        self.endings.insert((last.0, last.1, ending))
+    }
+
+    /// From now to `end_call_of_run` a call belongs to a run that may be taken back.
+    pub fn begin_call_of_run(&mut self, run: OfRun) {
+        self.run = Some(run);
+    }
+
+    /// `ended`: the last instruction of the call and how it ended, or nothing if the call was not
+    /// finished. Also says whether the call reached something new, which is not reported then.
+    pub fn end_call_of_run(&mut self, ended: Option<((u32, u32), Ending)>) -> (OfRun, bool) {
+        let mut run = self.run.take().expect("the call of a run was begun");
+        let mut new = !(self.blocks.is_empty() && self.edges.is_empty() && self.parts.is_empty());
+        run.blocks.append(&mut self.blocks);
+        run.edges.append(&mut self.edges);
+        run.parts.append(&mut self.parts);
+        if let Some((last, ending)) = ended
+            && self.ended(last, ending)
+        {
+            run.endings.push((last.0, last.1, ending));
+            new = true;
+        }
+        (run, new)
+    }
+
+    /// The run stays: its entries go to the totals.
+    pub fn keep_run(&mut self, run: OfRun) {
+        for (unit, block, entries, reverted) in run.entered {
+            let mark = &mut self.units[unit as usize].marks[block as usize];
+            mark.done += entries;
+            mark.reverted += if reverted { entries } else { 0 };
+        }
+        for (stop, reverted) in run.stopped {
+            let (frames, reverts) = self.stops.entry(stop).or_default();
+            *frames += 1;
+            *reverts += reverted as u64;
+        }
+        self.twice += run.twice;
+        self.waiting += run.calls;
+    }
+
+    /// The run is made again elsewhere: what it reached is new once more.
+    pub fn undo_run(&mut self, run: OfRun) {
+        for ending in &run.endings {
+            self.endings.remove(ending);
+        }
+        (self.blocks, self.edges, self.parts) = (run.blocks, run.edges, run.parts);
+        self.undo();
+    }
+
+    /// The counts of one run, written as `take_counts` does.
+    pub fn counts_of_run(&self, run: &OfRun, out: &mut Vec<u64>) {
+        let mut entered: BTreeMap<(u32, u32), (u64, u64)> = BTreeMap::new();
+        for &(unit, block, entries, reverted) in &run.entered {
+            let (all, reverts) = entered.entry((unit, block)).or_default();
+            *all += entries;
+            *reverts += if reverted { entries } else { 0 };
+        }
+        let mut stopped: BTreeMap<(u32, u32, u32), (u64, u64)> = BTreeMap::new();
+        for &(stop, reverted) in &run.stopped {
+            let (frames, reverts) = stopped.entry(stop).or_default();
+            *frames += 1;
+            *reverts += reverted as u64;
+        }
+        let mut pieces = Pieces::new();
+        let block = |unit: u32, block: u32| self.units[unit as usize].code.blocks[block as usize];
+        for ((unit, at), (entries, reverted)) in entered {
+            pieces.entry(unit).or_default().push((block(unit, at), entries, reverted));
+        }
+        for ((unit, at, last), (frames, reverts)) in stopped {
+            pieces.entry(unit).or_default().push((Block { last, ..block(unit, at) }, frames, reverts));
+        }
+        self.write_counts(run.twice, &pieces, out);
     }
 
     /// The call is given back to hevm, which reports its coverage itself, or
@@ -352,6 +480,8 @@ impl Seen {
             unit.edges.fill(0);
         }
         self.reached.clear();
+        self.endings.clear();
+        self.generation += 1;
     }
 
     /// The counts since the last time, by instruction, only between calls:
@@ -360,35 +490,37 @@ impl Seen {
     /// reverted calls, the number of instructions and their pcs. A piece is a
     /// block, or a block up to the instruction where frames stopped in it.
     pub fn take_counts(&mut self, out: &mut Vec<u64>) {
-        out.push(std::mem::take(&mut self.twice));
+        let twice = std::mem::take(&mut self.twice);
         self.waiting = 0;
         // A code that Echidna has not been sent keeps its counts until it has.
+        let mut pieces = Pieces::new();
+        for (number, Unit { code, marks, .. }) in self.units.iter_mut().enumerate().filter(|(_, unit)| unit.sent) {
+            let whole = marks.iter_mut().zip(&code.blocks).filter(|(mark, _)| mark.done != 0);
+            let whole = whole.map(|(mark, block)| (*block, std::mem::take(&mut mark.done), std::mem::take(&mut mark.reverted)));
+            let whole: Vec<_> = whole.collect();
+            if !whole.is_empty() {
+                pieces.insert(number as u32, whole);
+            }
+        }
         let units = &self.units;
-        let mut parts: HashMap<u32, Vec<(Block, u64, u64)>> = HashMap::default();
         self.stops.retain(|&(number, block, at), &mut (frames, reverts)| {
             let unit = &units[number as usize];
             if unit.sent {
                 let part = Block { last: at, ..unit.code.blocks[block as usize] };
-                parts.entry(number).or_default().push((part, frames, reverts));
+                pieces.entry(number).or_default().push((part, frames, reverts));
             }
             !unit.sent
         });
-        let counted: Vec<usize> = (0..self.units.len())
-            .filter(|at| self.units[*at].sent)
-            .filter(|at| parts.contains_key(&(*at as u32)) || self.units[*at].marks.iter().any(|mark| mark.done != 0))
-            .collect();
-        out.push(counted.len() as u64);
-        for number in counted {
-            let Unit { code, marks, .. } = &mut self.units[number];
-            let parts = parts.remove(&(number as u32)).unwrap_or_default();
-            out.push(number as u64);
-            out.push((marks.iter().filter(|mark| mark.done != 0).count() + parts.len()) as u64);
-            let whole = marks.iter_mut().zip(&code.blocks).filter(|(mark, _)| mark.done != 0);
-            let whole = whole.map(|(mark, block)| (*block, std::mem::take(&mut mark.done), std::mem::take(&mut mark.reverted)));
-            for (piece, entries, reverted) in whole.chain(parts) {
-                out.push(entries);
-                out.push(reverted);
-                out.push(code.pcs(piece).count() as u64);
+        self.write_counts(twice, &pieces, out);
+    }
+
+    fn write_counts(&self, twice: u64, pieces: &Pieces, out: &mut Vec<u64>) {
+        out.extend([twice, pieces.len() as u64]);
+        for (&number, pieces) in pieces {
+            let code = &self.units[number as usize].code;
+            out.extend([number as u64, pieces.len() as u64]);
+            for &(piece, entries, reverted) in pieces {
+                out.extend([entries, reverted, code.pcs(piece).count() as u64]);
                 out.extend(code.pcs(piece).map(u64::from));
             }
         }
@@ -405,8 +537,8 @@ impl Seen {
     /// Before a call: forget everything once there were too many codes. Echidna
     /// then hears about old blocks again, which changes nothing.
     pub fn before_call(&mut self) {
-        if self.full {
-            *self = Self { counting: self.counting, ..Self::default() };
+        if self.full && self.run.is_none() {
+            *self = Self { counting: self.counting, generation: self.generation + 1, ..Self::default() };
         }
     }
 }

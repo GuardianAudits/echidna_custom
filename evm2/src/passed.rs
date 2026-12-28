@@ -206,6 +206,7 @@ mod tests {
     #[test]
     fn a_check_is_skipped_until_something_that_it_loads_changes() {
         let machine = &mut machine();
+        machine.track();
         assert_eq!(check(machine, READ, 5), (0, U256::ZERO, false));
         assert_eq!(check(machine, READ, 5), (0, U256::ZERO, true));
         // It reads this slot only through another contract, in a frame that reverts.

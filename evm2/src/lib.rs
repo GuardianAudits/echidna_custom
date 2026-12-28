@@ -602,6 +602,9 @@ pub struct Tx {
     pub gas_price: U256,
 }
 
+/// The slots of each account.
+type Written = HashMap<Address, HashSet<U256>>;
+
 /// How an account differs after a call.
 pub struct Change {
     pub address: Address,
@@ -700,6 +703,10 @@ pub struct Machine {
     passed: passed::PassedChecks,
     /// What `evm` reads from.
     db: Db,
+    /// The accounts and slots written since the starting state, see `Machine::track`.
+    written: Option<Written>,
+    /// Another number after everything that may have changed the state.
+    pub(crate) uses: u64,
     /// A call is running.
     busy: Arc<AtomicBool>,
     /// Where the contracts run.
@@ -752,6 +759,8 @@ impl Machine {
             isolated: Default::default(),
             passed: Default::default(),
             db,
+            written: None,
+            uses: 0,
             busy: Default::default(),
             stack: stack::Stack::new(),
         }
@@ -760,6 +769,8 @@ impl Machine {
     /// Back to the starting state, except for what `patch` says.
     pub fn reset(&mut self, patch: Patch) {
         self.discard();
+        self.uses += 1;
+        self.written = None;
         self.db.patch = Arc::new(patch);
         self.evm.set_database(evm2::evm::Db::new(self.db.clone()));
     }
@@ -797,6 +808,19 @@ impl Machine {
         result
     }
 
+    /// Runs a call once more that ran before, only for the state after it: nothing is covered, counted
+    /// or reported.
+    pub fn repeat(&mut self, block: Block, tx: &Tx) -> Result<Done, Unsupported> {
+        assert!(!self.waiting, "keep or discard the last call first");
+        self.uses += 1;
+        let result = self.attempt(block, tx, true, &|| None);
+        if result.as_ref().is_ok_and(|done| done.stop.is_success()) {
+            self.commit_unread();
+        }
+        self.evm.state_mut().clear_transaction_state();
+        result
+    }
+
     /// Runs one call and leaves its changes uncommitted. `probe` makes a new one for each run.
     fn attempt(
         &mut self,
@@ -811,6 +835,7 @@ impl Machine {
         if ask {
             return self.run(block, tx);
         }
+        self.uses += 1;
         self.seen().before_call();
         let mut result = self.run(block, tx);
         // Inner frames stopped with an error where nobody watched. The call
@@ -822,7 +847,7 @@ impl Machine {
             lost.sort_unstable();
             self.watcher().find = lost;
             self.seen().undo();
-            self.seen().twice += 1;
+            self.seen().runs_twice();
             self.evm.state_mut().clear_transaction_state();
             self.probe = probe();
             result = self.run(block, tx);
@@ -846,7 +871,23 @@ impl Machine {
     /// Adds the changes of the call that just ran to the state.
     fn commit(&mut self) {
         self.changes = changes(self.evm.state_mut());
-        self.evm.state_mut().commit_transaction();
+        self.commit_unread();
+    }
+
+    fn commit_unread(&mut self) {
+        let state = self.evm.state_mut();
+        if let Some(written) = &mut self.written {
+            for entry in state.journal() {
+                match entry {
+                    JournalEntry::AccountChange { address, .. } => drop(written.entry(*address).or_default()),
+                    JournalEntry::StorageChange { address, key, .. } => {
+                        written.entry(*address).or_default().insert(*key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state.commit_transaction();
     }
 
     fn run(&mut self, block: Block, tx: &Tx) -> Result<Done, Unsupported> {

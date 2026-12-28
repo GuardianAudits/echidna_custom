@@ -79,6 +79,7 @@ impl Session {
             return start;
         }
         self.machine.reset(Patch::default());
+        self.machine.track();
         self.block = self.first_block;
         for call in &start.prefix {
             let block = after_wait(self.block, call);

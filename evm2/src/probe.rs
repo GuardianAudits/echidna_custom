@@ -144,10 +144,10 @@ pub struct Loaded {
     pub slots: Vec<(U256, U256, U256)>,
 }
 
-/// A state of a machine that it can go back to.
+/// A state of a machine that it can go back to: where it differs from the starting state.
 pub struct Saved {
-    state: evm2::evm::State<'static>,
-    db: Db,
+    patch: Arc<Patch>,
+    written: Written,
 }
 
 impl Machine {
@@ -197,24 +197,69 @@ impl Machine {
         }
     }
 
+    /// The same for a caller who does not ask what changed.
+    pub fn keep_unread(&mut self) {
+        if std::mem::take(&mut self.waiting) {
+            self.changes.clear();
+            self.commit_unread();
+            self.evm.state_mut().clear_transaction_state();
+        }
+    }
+
     /// Drops them.
     pub fn discard(&mut self) {
         self.waiting = false;
         self.evm.state_mut().clear_transaction_state();
     }
 
-    /// A copy of the state between two calls.
+    /// From now on it notes what is written, so that `save` can be used. Only right after `reset`
+    /// to the starting state itself.
+    pub fn track(&mut self) {
+        assert!(self.db.patch.0.is_empty(), "the state is not the starting state");
+        self.written = Some(Written::default());
+    }
+
+    /// The state between two calls.
     pub fn save(&mut self) -> Saved {
+        const READ: &str = "it was written";
         assert!(!self.waiting, "keep or discard the last call first");
-        let state = self.evm.state_mut().committed_copy(evm2::evm::Db::new(self.db.clone()));
-        Saved { state, db: self.db.clone() }
+        let written = self.written.clone().expect("track comes first");
+        let known_empty = |address: &Address| {
+            let empty = |account: &Account| account.info.as_ref().is_none_or(|info| info.is_empty());
+            let known = self.base.accounts.get(address).map(empty);
+            known.or_else(|| self.base.learned.read().unwrap().accounts.get(address).map(empty)).unwrap_or(true)
+        };
+        let state = self.evm.state_mut();
+        let patch = written.iter().map(|(address, keys)| {
+            let mut info = state.account_info_untracked(address).expect(READ);
+            // The state keeps the codes elsewhere, and `Db` has to have them with the account.
+            if let Some(info) = &mut info {
+                info.code = Some(state.account(address).expect(READ).load_code().expect(READ));
+            }
+            let storage = keys.iter().map(|key| (*key, state.read_committed_storage(address, key).expect(READ))).collect();
+            // The other slots of an account that was nothing before are zero.
+            (*address, Account { info, storage, complete: known_empty(address) })
+        });
+        let patch = Arc::new(Patch(patch.collect()));
+        state.clear_transaction_state();
+        Saved { patch, written }
     }
 
     /// Goes back to a state that this machine saved.
     pub fn restore(&mut self, saved: &Saved) {
         self.discard();
-        self.db = saved.db.clone();
-        *self.evm.state_mut() = saved.state.committed_copy(evm2::evm::Db::new(self.db.clone()));
+        self.uses += 1;
+        self.db.patch = saved.patch.clone();
+        self.evm.set_database(evm2::evm::Db::new(self.db.clone()));
+        self.written = Some(saved.written.clone());
+    }
+
+    /// Whether there is an account between two calls.
+    pub fn has(&mut self, address: &Address) -> Result<bool, Unsupported> {
+        let info = self.evm.state_mut().account_info_untracked(address);
+        let info = info.map_err(|_| Unsupported::Account(*address))?;
+        // Without a live chain an address that nobody knows has an empty account.
+        Ok(info.is_some_and(|info| !info.is_empty()) || self.base.accounts.contains_key(address))
     }
 
     /// The balance of an account between two calls.
@@ -312,6 +357,7 @@ mod tests {
         // PUSH1 1, PUSH0, SLOAD, ADD, DUP1, PUSH0, SSTORE, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
         let code = [0x60, 1, 0x5f, 0x54, 0x01, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3];
         let mut machine = counter(&code);
+        machine.track();
 
         assert_eq!(next(&mut machine), (U256::from(1), 1));
         let (done, writes) = machine.call_probed(block(), tx(), false, &Writes::default());
@@ -381,5 +427,32 @@ mod tests {
         assert_eq!(known(&call(op::STATICCALL, 0xa1, 0)), [(reader, 1)]);
         assert_eq!(known(&call(op::DELEGATECALL, 0xa1, 0)), [(COUNTER, 1)]);
         assert_eq!(known(&[call(op::STATICCALL, 0xa1, 0), call(op::CALL, 0xa1, 0)].concat()), [(reader, 1)]);
+    }
+
+    /// The first call creates a contract that has 7 in its slot 0, later ones return what that says.
+    #[test]
+    fn a_saved_state_has_the_contracts_that_were_created() {
+        // PUSH0, SLOAD, DUP1, PUSH1 38, JUMPI,
+        // PUSH20 (PUSH1 7, PUSH0, SSTORE, PUSH8 (return slot 0), PUSH0, MSTORE, PUSH1 8, PUSH1 24, RETURN),
+        // PUSH0, MSTORE, PUSH1 20, PUSH1 12, PUSH0, CREATE, PUSH0, SSTORE, STOP,
+        // JUMPDEST, PUSH1 32, PUSH0, PUSH0, PUSH0, DUP5, GAS, STATICCALL, POP, PUSH1 32, PUSH0, RETURN
+        let code = alloy_primitives::hex!(
+            "5f548060265773" "60075f55675f545f5260205ff35f5260086018f3" "5f526014600c5ff05f5500"
+            "5b60205f5f5f845afa5060205ff3"
+        );
+        let mut machine = counter(&code);
+        machine.track();
+        machine.call(block(), tx(), false).unwrap();
+        let saved = machine.save();
+        machine.reset(Patch::default());
+        assert!(machine.call(block(), tx(), true).unwrap().output.is_empty());
+        for _ in 0..2 {
+            machine.restore(&saved);
+            assert_eq!(U256::from_be_slice(&machine.call(block(), tx(), false).unwrap().output), U256::from(7));
+            // and from a state that was restored
+            let again = machine.save();
+            machine.restore(&again);
+            assert_eq!(U256::from_be_slice(&machine.call(block(), tx(), false).unwrap().output), U256::from(7));
+        }
     }
 }

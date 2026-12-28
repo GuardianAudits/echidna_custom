@@ -1,6 +1,6 @@
 //! The C interface for Echidna. Everything is a list of 64-bit words: numbers
 //! and addresses take four (lowest first), bytes a length and then their words.
-use crate::{Account, Base, Block, Done, Machine, Patch, Tx, Unsupported};
+use crate::{Account, Base, Block, Change, Done, Machine, Patch, Tx, Unsupported, coverage::Ending};
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
 use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::{Arc, atomic::Ordering}};
@@ -155,8 +155,10 @@ pub unsafe extern "C" fn evm2_machine_call(
 
 /// Nothing of a machine that broke off in the middle can be trusted. It starts again from nothing.
 pub(crate) fn replace(machine: &mut Machine) {
-    let counting = machine.counting;
+    let (counting, uses, generation) = (machine.counting, machine.uses, machine.seen().generation);
     *machine = Machine::new(machine.base.clone());
+    machine.uses = uses + 1;
+    machine.seen().generation = generation + 1;
     if counting {
         machine.count();
     }
@@ -278,9 +280,13 @@ pub(crate) fn write_result(out: &mut Writer, machine: &Machine, done: &Done) {
 
     write_logs(out, &done.logs);
 
+    write_changes(out, &machine.changes);
+}
+
+pub(crate) fn write_changes(out: &mut Writer, changes: &[Change]) {
     // flags: 1 code follows, 2 a new account, whose slots start from nothing
-    out.u64(machine.changes.len() as u64);
-    for change in &machine.changes {
+    out.u64(changes.len() as u64);
+    for change in changes {
         out.address(&change.address);
         out.u64(change.new_code as u64 | (change.created as u64) << 1);
         out.word(&change.info.balance);
@@ -330,8 +336,19 @@ pub(crate) fn write_coverage(out: &mut Writer, machine: &mut Machine) {
     }
 }
 
+pub(crate) fn ending(done: &Done) -> Ending {
+    let is = |number: u64| done.output.len() == 32 && U256::from_be_slice(&done.output) == U256::from(number);
+    match done.stop {
+        InstrStop::Revert => Ending::Reverted,
+        _ if is(1) => Ending::True,
+        _ if is(0) => Ending::False,
+        _ => Ending::Other,
+    }
+}
+
 /// The last part. The next run of a call may begin the numbers of the codes again.
 pub(crate) fn write_end(out: &mut Writer, machine: &mut Machine, done: &Done) {
+    machine.seen().ended(done.last, ending(done));
     out.u64(done.last.0 as u64);
     out.u64(done.last.1 as u64);
     // 1: the numbers of the codes start again with the next call, 2: take the counts first
