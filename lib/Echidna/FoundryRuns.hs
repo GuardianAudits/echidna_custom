@@ -14,7 +14,7 @@ module Echidna.FoundryRuns
   ) where
 
 import Control.Concurrent.STM (atomically, modifyTVar')
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM_, void, unless, when)
 import Control.Monad.Catch (MonadThrow)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Random.Strict (MonadRandom)
@@ -22,8 +22,10 @@ import Control.Monad.Reader (MonadReader, ask)
 import Control.Monad.State.Strict (MonadState, get, gets, modify')
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub, (!?))
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Word (Word64)
+import GHC.Clock (getMonotonicTime)
 
 import EVM.Types hiding (Env)
 
@@ -56,12 +58,18 @@ foundryTurn callback vm core testLimit = do
   worker <- get
   quick <- liftIO $ playsInRust env core worker
   open <- liftIO $ readIORef core.runIsOpen
-  case env.evm2 of
+  begun <- liftIO getMonotonicTime
+  goesOn <- case env.evm2 of
     Just evm2 | quick || open -> batch callback vm core evm2 =<< limits env worker quick
     _ -> foundryRun callback vm Generated core []
+  ended <- liftIO getMonotonicTime
+  worker' <- get
+  let spent = Cost { seconds = ended - begun, calls = fromIntegral $ worker'.ncalls - worker.ncalls }
+  -- the end of a run that began in Rust says nothing about either way
+  goesOn <$ unless (open && not quick) (liftIO $ modifyIORef' core.pace $ paceAfter quick spent)
   where
   limits env worker quick = pure Limits
-    { milliseconds = if quick then Just env.cfg.campaignConf.foundryBatch else Nothing
+    { milliseconds = if quick then Just $ fromMaybe 100 env.cfg.campaignConf.foundryBatch else Nothing
     , atMost = Just $ if quick then testLimit - worker.ncalls else 0
     , untilHevm = nextTurn env.cfg.campaignConf worker
     , everyRun = env.cfg.campaignConf.foundryRuns == BothWays
@@ -81,7 +89,6 @@ foundryRun
 foundryRun callback vm origin core files = liftIO (beginRun core) >>= \case
   Nothing -> pure False
   Just start -> do
-    liftIO $ modifyIORef' core.pace $ \pace -> pace { stepByStep = max 0 $ pace.stepByStep - 1 }
     modify' $ \worker -> worker { startFile = (files !?) =<< start.file }
     void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core)) origin callback vm $ repeat $ liftIO $ nextCall core
     liftIO $ endRun core
@@ -106,7 +113,7 @@ playsInRust env core worker = do
   pure $ conf.foundryRuns /= StepByStep && conf.engine == FastEvm && conf.coverageEnabled
     && not env.cfg.allEvents && not conf.foundryKeepsTimeOfReverts && all canSee tests
     && null worker.sampledFunctions && worker.ncallseqs > 0
-    && (pace.stepByStep == 0 || conf.foundryRuns == BothWays)
+    && (cheaperInRust pace || conf.foundryRuns == BothWays || isJust conf.foundryBatch)
   where conf = env.cfg.campaignConf
 
 -- | Let Rust play until a limit, count what it did, and look at the run that comes
@@ -133,10 +140,8 @@ batch callback vm core evm2 limits = do
         ComesBack run -> do
           forM_ (nub $ map fst run.why) $ \why -> liftIO $
             noteMany evm2 ("evm2: runs of foundry workers played again, " <> inWords why) 1
-          notePace sums $ any ((`elem` [SomethingNew, Sign, Question]) . fst) run.why
           comparing evm2 core vm run $ playAgain callback vm core evm2 run []
         Refused why run -> do
-          notePace sums True
           liftIO $ noteRefused evm2 $ T.unpack why
           void $ playAgain callback vm core evm2 run $ goOn run
           liftIO $ endRun core
@@ -149,18 +154,32 @@ batch callback vm core evm2 limits = do
     TurnOfHevm -> "for hevm to check"
     EveryRun -> "to compare"
     Forgotten -> "Rust had forgotten coverage"
-  notePace sums = liftIO . modifyIORef' core.pace . paceAfter sums.runs
   -- the call that the core waits for, then those that it chooses after it
   goOn run = [ liftIO $ Just tx <$ writeIORef core.worker.asked (Just (core.core, calldata)) | Just (tx, calldata) <- [run.waiting] ]
     <> repeat (liftIO $ nextCall core)
 
--- | A run that comes back costs more than one that is played here at once. When most
--- of the last twenty came back, the next two hundred are played here.
-paceAfter :: Int -> Bool -> Pace -> Pace
-paceAfter stayed cameBack pace
-  | length recent == 20 && length (filter id recent) > 10 = Pace { recent = [], stepByStep = 200 }
-  | otherwise = pace { recent }
-  where recent = take 20 $ cameBack : replicate (min 20 stayed) False <> pace.recent
+-- | Which way the next turn goes: the one that costs less for each call, and now and
+-- then the other one, because what a worker finds changes.
+cheaperInRust :: Pace -> Bool
+cheaperInRust pace = if pace.left == 0 then not better else better
+  where better = perCall pace.inRust <= perCall pace.here
+
+-- | A turn is over. A way that was tried and is still the dearer one has to wait twice
+-- as long for its next try.
+paceAfter :: Bool -> Cost -> Pace -> Pace
+paceAfter wasInRust spent pace = case (pace.left, cheaper after == wasInRust) of
+  (0, False) -> after { left = longer, patience = longer }
+  (0, True)  -> after { left = shortest, patience = shortest }
+  _          -> after { left = pace.left - 1 }
+  where
+  after = if wasInRust then pace { inRust = add pace.inRust } else pace { here = add pace.here }
+  cheaper p = perCall p.inRust <= perCall p.here
+  longer = min 320 $ 2 * pace.patience
+  add old = Cost { seconds = 0.8 * old.seconds + spent.seconds, calls = 0.8 * old.calls + spent.calls }
+
+-- | 0 when nothing is known, so that both ways are tried in the beginning.
+perCall :: Cost -> Double
+perCall cost = if cost.calls <= 0 then 0 else cost.seconds / cost.calls
 
 -- | Add what the runs did that stayed in Rust.
 count :: Fuzzing m => VM Concrete -> FoundryCore -> Evm2 -> Sums -> m ()

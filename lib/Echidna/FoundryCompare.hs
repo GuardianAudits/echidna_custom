@@ -9,10 +9,14 @@ import Control.Monad (forM, unless, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Reader (MonadReader, ask)
 import Control.Monad.State.Strict (MonadState, evalStateT, get)
+import Data.Bifunctor (first)
 import Data.IORef (readIORef)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
 import Data.List (foldl')
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Foreign (castPtr, withArray)
 
@@ -26,7 +30,9 @@ import Echidna.HevmQueue (unsureTests)
 import Echidna.LogicalCoverage (addFunctionSums)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Evm2 (Evm2, Shared(..))
+import Echidna.Types.Coverage (CovEntry)
+import Echidna.Types.Coverage.Atomic (ptrEq)
+import Echidna.Types.Evm2 (Evm2, Shared(..), Worker(..))
 import Echidna.Types.Test (isOpen)
 
 -- | How often each instruction ran and how often in a frame that reverted, by the
@@ -49,7 +55,9 @@ comparing evm2 core vm run again = case run.compared of
     worker' <- get
     hits <- liftIO $ takeCountsAnd evm2 core.worker getHits
     failed' <- liftIO $ failedTests env
+    units <- liftIO $ readIORef core.worker.units
     inRust <- liftIO $ withArray alone.hits $ evalStateT getHits . castPtr
+    let byContract = oneNumber units
     logic <- addFunctionSums env.cfg.campaignConf.logicalCoverageMaxReasons vm alone.sums.functions worker.logicalCoverage
     begin <- liftIO $ maybe (pure vm) (fmap (.state) . core.playAhead) $ if null run.before then Nothing else Just run.before
     learned <- liftIO $ readIORef core.shared.learned
@@ -61,7 +69,8 @@ comparing evm2 core vm run again = case run.compared of
           [ [ "state: " <> what | what <- sameOutcome (VMSuccess mempty, after { env = after.env { contracts } }) (VMSuccess mempty, after) ]
           , differs "calls" (show $ alone.sums.calls + alone.sums.runs) (show $ worker'.ncalls - worker.ncalls)
           , differs "gas" (show alone.sums.gas) (show $ worker'.totalGas - worker.totalGas)
-          , [ "line hits: " <> show (take 3 $ Map.toList $ apart inRust seen) | Just seen <- [hits], inRust /= seen ]
+          , [ "line hits, the first place of each code (code, place, in Rust, here): " <> show (take 8 $ onePerCode $ apart (byContract inRust) (byContract seen))
+            | Just seen <- [hits], byContract inRust /= byContract seen ]
           , [ "logical coverage" | null alone.sums.others, logic /= worker'.logicalCoverage ]
           , [ "new coverage here, nothing new in Rust" | new, SomethingNew `notElem` kinds, Forgotten `notElem` kinds ]
           , [ "a test failed without a sign" | oneWorker, not (failed' `Set.isSubsetOf` failed), Sign `notElem` kinds, Question `notElem` kinds ]
@@ -73,8 +82,20 @@ comparing evm2 core vm run again = case run.compared of
       countNote evm2 "evm2: runs with something new for Rust and nothing new here"
     unless (null differences) $ liftIO $ noteDifferent evm2 "a run in Rust" differences
   where
+  onePerCode places = [ (code, place, one, two) | (code, (place, (one, two))) <- Map.toList $ Map.fromListWith (\_ lowest -> lowest) [ (code, (place, both)) | ((code, place), both) <- Map.toList places ] ]
   apart a b = Map.filter (uncurry (/=)) $ Map.unionWith (\(x, _) (_, y) -> (x, y))
     ((, (0, 0)) <$> a) (((0, 0),) <$> b)
+
+-- | A contract can have several numbers, and in the middle of the second run Rust may
+-- hear that two of them are one contract. So count under the least number that has the
+-- same coverage here.
+oneNumber :: IntMap (Maybe (CovEntry, Maybe CovEntry)) -> Hits -> Hits
+oneNumber units = Map.mapKeysWith (\(a, b) (c, d) -> (a + c, b + d)) $ first number
+  where
+  number unit = fromMaybe unit $ Map.lookup unit least
+  least = Map.fromList
+    [ (unit, one) | (unit, Just (entry, _)) <- known, one <- take 1 [ other | (other, Just (same, _)) <- known, ptrEq entry same ] ]
+  known = IntMap.toAscList units
 
 -- | The numbers of the tests that failed, also of those that hevm has not confirmed.
 failedTests :: Env -> IO (Set.Set Int)

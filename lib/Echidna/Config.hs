@@ -158,14 +158,13 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "callTestFunctions" ..!= False
         <*> v ..:? "foundryLiteralsFrom" ..!= []
         <*> savedStates
-        <*> v ..:? "foundryKeepsTimeOfReverts" ..!= False
         <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
-        <*> pure 100
+        <*> v ..:? "foundryKeepsTimeOfReverts" ..!= False
+        <*> pure Nothing
         <*> foundryRuns
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
-        savedStates = v ..:? "foundrySavedStates" >>= \case
         -- forge calls them max_fuzz_dictionary_values and so on, and knows "max" too
         limitOf what = v ..:? key >>= \case
           Nothing -> pure Nothing
@@ -174,6 +173,7 @@ instance FromJSON EConfigWithUsage where
             n <- parseJSON other <|> pure 0
             if n >= 1 then pure $ Just n else fail $ Key.toString key <> ": a number from 1, or max"
           where key = "foundryMaxFuzzDictionary" <> what
+        savedStates = v ..:? "foundrySavedStates" >>= \case
           Nothing -> pure $ ShareOfWorkers 1
           Just (Bool on) -> pure $ if on then ShareOfWorkers 1 else SoManyWorkers 0
           Just (Number n) | n > 0 && n < 1 -> pure $ ShareOfWorkers $ toRational n

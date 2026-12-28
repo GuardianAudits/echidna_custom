@@ -103,8 +103,9 @@ of `foundryRuns: step`, which plays all of them call by call.
 Everything is played call by call while there is a test that Rust cannot judge
 (properties, optimization, integer overflow, selfdestruct, the tests of Foundry
 mode), with `foundryKeepsTimeOfReverts` or `allEvents`, without coverage, and with
-another engine than evm2. So are the start corpus and, for a while, sequences of
-which most would come back.
+another engine than evm2. So is the start corpus. Otherwise each worker measures what
+a call costs it on both ways and takes the cheaper one: when most sequences would come
+back, or when the calls themselves take long, that can be the one without Rust.
 
 If you doubt a result, run once with `foundryRuns: step`. `foundryRuns: both` plays
 every sequence both ways and compares calls, gas, state, line hits and logical

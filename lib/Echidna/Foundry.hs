@@ -9,6 +9,8 @@
 module Echidna.Foundry
   ( FoundryCore(..)
   , Pace(..)
+  , Cost(..)
+  , shortest
   , withCore
   , beginRun
   , nextCall
@@ -34,6 +36,7 @@ module Echidna.Foundry
   , usesSavedStates
   ) where
 
+import Control.Concurrent.MVar (newMVar)
 import Control.Exception (bracket, throwIO)
 import Control.Monad (foldM, forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
@@ -134,11 +137,23 @@ data SavedState = SavedState
     -- without those that reverted. States of the same run share them.
   }
 
--- | Whether playing whole runs in Rust pays now.
+-- | What a call costs a worker when Rust plays the whole runs, those that are played
+-- again included, and when each call is made here. The worker takes the cheaper way,
+-- see 'cheaperInRust': where most runs find something, or where a call takes long
+-- anyway, that is not always Rust.
 data Pace = Pace
-  { recent     :: [Bool] -- ^ For the last runs there, the newest first: did it come back with something?
-  , stepByStep :: Int    -- ^ So many runs are not played there
+  { inRust   :: Cost
+  , here     :: Cost
+  , left     :: Int -- ^ So many turns until the other way is tried
+  , patience :: Int -- ^ and so many the next time
   }
+
+-- | The later calls count more.
+data Cost = Cost { seconds :: Double, calls :: Double }
+
+-- | The least number of turns between two tries of the other way.
+shortest :: Int
+shortest = 10
 
 -- | In Foundry the time and block that a call sets outlive its revert. Here nothing
 -- does, so they become part of the wait before the next call. So they are in the
@@ -182,7 +197,7 @@ newCore env number vm seed = do
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
   runIsOpen <- newIORef False
-  pace <- newIORef Pace { recent = [], stepByStep = 0 }
+  pace <- newIORef Pace { inRust = Cost 0 0, here = Cost 0 0, left = shortest, patience = shortest }
   works <- newIORef True
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
@@ -202,10 +217,13 @@ newCore env number vm seed = do
     report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
     unless (null targets.writes) $ report $ "What these write is thrown away by foundry workers, as in forge. "
       <> "A check that remembers a value there needs an echidna worker: " <> names targets.writes
+  -- a machine of its own: with one for all workers each would wait for the others, and
+  -- send it the whole state again for every call
+  machine <- newMVar =<< newIORef Nothing
   let playAhead txs = do
         private <- privateEnv env
         queries <- newQueriesWithFFI
-        let play (state, led) tx = (\(result, after) -> (after, withCall tx result led)) <$> execFast env.evm2 private queries state tx
+        let play (state, led) tx = (\(result, after) -> (after, withCall tx result led)) <$> execFast ((\evm2 -> (evm2 :: Evm2) { replayer = machine }) <$> env.evm2) private queries state tx
         (end, (calls, _)) <- foldM play (vm, ([], (0, 0))) txs
         let !state = compactVM end
         pure SavedState { state, calls }
@@ -242,6 +260,7 @@ settings env number seed =
   where
     txConf = env.cfg.txConf
     conf = env.cfg.campaignConf
+    dictionary = conf.foundryDictionary
     (place, count) = placeOf env number
     nothing = word 0
     no = word 0
@@ -260,7 +279,6 @@ functionsWithoutFallback env vm addr = do
       calldata = BS.pack [ fromIntegral (missing `shiftR` bits) | bits <- [24, 16, 8, 0] ]
       probe = (basicTx "" [] (head' $ toList env.world.senders) addr env.cfg.txConf.txGas (0, 0)) { call = SolCalldata calldata }
   (result, _) <- runReaderT (execTxOrThrow vm probe) env
-    dictionary = conf.foundryDictionary
   pure $ case (source, result) of
     (Just _, VMFailure (Revert (ConcreteBuf ""))) -> Just (addr, own)
     _ -> Nothing
@@ -397,7 +415,11 @@ beginRun foundry = do
     (number, before,) . listToMaybe <$> times int
   states <- readIORef foundry.saved
   forM begun $ \(number, before, file) -> do
-    from <- forM number $ \n -> maybe (foundry.playAhead before) pure $ IntMap.lookup n states
+    from <- forM number $ \n -> case IntMap.lookup n states of
+      Just state -> pure state
+      Nothing -> do
+        state <- foundry.playAhead before
+        state <$ modifyIORef' foundry.saved (IntMap.insert n state)
     writeIORef foundry.sofar (foldMap (.calls) from, (0, 0))
     forM_ foundry.clock $ \clock -> do
       writeIORef clock.passed (0, 0)

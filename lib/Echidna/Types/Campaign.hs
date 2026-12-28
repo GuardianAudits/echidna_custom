@@ -208,9 +208,9 @@ data CampaignConf = CampaignConf
     -- ^ How much a 'Foundry' worker remembers
   , foundryKeepsTimeOfReverts :: Bool
     -- ^ Whether the time that a reverted call set stays for the next call of a 'Foundry' worker
-  , foundryBatch :: Int
-    -- ^ So many milliseconds a 'Foundry' worker plays in Rust before it looks here
-    -- again. No key in the config: only tests change it
+  , foundryBatch :: Maybe Int
+    -- ^ No key in the config: only for tests, in which all runs begin in Rust then. So
+    -- many milliseconds a 'Foundry' worker plays there before it looks here again
   , foundryRuns :: FoundryRuns
     -- ^ Where the runs of 'Foundry' workers are played
   }
