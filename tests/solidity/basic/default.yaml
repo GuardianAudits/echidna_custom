@@ -207,7 +207,7 @@ foundryMaxFuzzDictionaryAddresses: null
 foundryMaxFuzzDictionaryLiterals: null
 #whether a foundry worker gets the sequences that the others keep. In Foundry the workers
 #of an invariant test pass on nothing. All workers get the whole start corpus either way
-foundrySharesFinds: true
+foundrySharesFinds: false
 #whether the time and block that a call set with vm.warp or vm.roll stay when it
 #reverts, as in Foundry, for the next call of a foundry worker. They become part of its
 #waits, which can then exceed maxTimeDelay and maxBlockDelay by what the handler set. No

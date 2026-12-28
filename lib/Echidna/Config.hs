@@ -159,7 +159,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "foundryLiteralsFrom" ..!= []
         <*> savedStates
         <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
-        <*> v ..:? "foundrySharesFinds" ..!= True
+        <*> v ..:? "foundrySharesFinds" ..!= False
         <*> v ..:? "foundryKeepsTimeOfReverts" ..!= True
         <*> pure Nothing
         <*> foundryRuns

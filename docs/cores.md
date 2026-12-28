@@ -34,7 +34,8 @@ What they share:
 - Tests. A failure belongs to the first worker that finds it. The log names the
   kind: `(foundry worker, new sequence)`.
 
-Foundry workers also give each other what gets into their own corpus.
+Foundry workers give each other what gets into their own corpus only with
+`foundrySharesFinds: true`.
 
 ### Failures
 
@@ -83,13 +84,13 @@ value has to be written by a handler. The log names the functions that can write
 | `foundryMaxFuzzDictionaryValues` | `null` | how many values each foundry worker remembers. `null`: the 9,830,400 of `forge`, which it calls `max_fuzz_dictionary_values`. `max`: no limit |
 | `foundryMaxFuzzDictionaryAddresses` | `null` | how many addresses, in `forge` 15,728,640 |
 | `foundryMaxFuzzDictionaryLiterals` | `null` | how many literals of the source, in `forge` 6,553,600 |
-| `foundrySharesFinds` | `true` | a foundry worker gets the sequences that the others keep. `false`: they work apart, as the workers of an invariant test in `forge`. All of them get the whole start corpus either way |
+| `foundrySharesFinds` | `false` | the foundry workers work apart, as the workers of an invariant test in `forge`. `true`: each gets the sequences that the others keep. All of them get the whole start corpus either way |
 | `foundryKeepsTimeOfReverts` | `true` | the time that a call sets with `vm.warp` or `vm.roll` stays when it reverts, as in `forge`. The next call waits so much longer, which hevm can confirm. The invariants are asked at the new time already, and a sequence that fails there ends with a wait. `false`: time goes back with the call |
 | `foundryRuns` | `fast` | where the calls run, see below. `step`: one by one. `both`: both ways, compared |
 
 To compare a foundry worker with `forge` itself, give both the same length of a
 sequence and the same limits for waits, and use `cores: [foundry]`,
-`foundryCallsViews: false`, `foundrySharesFinds: false`, `foundryInvariantReverts: true` and
+`foundryCallsViews: false`, `foundryInvariantReverts: true` and
 `callTestFunctions: true`.
 
 ## Whole runs in Rust
