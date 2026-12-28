@@ -7,7 +7,8 @@
 -- coverage, tests, corpus files and shrinking. What a call did is told to the
 -- core in Rust, where the call runs, see 'Echidna.Evm2.callEvm2'.
 module Echidna.Foundry
-  ( FoundryCore
+  ( FoundryCore(..)
+  , Pace(..)
   , withCore
   , beginRun
   , nextCall
@@ -19,6 +20,8 @@ module Echidna.Foundry
   , importSequence
   , shareOf
   , numbersOf
+  , fromCore
+  , getCallAs
   -- * For the tests
   , functionsOf
   , Targets(..)
@@ -32,7 +35,7 @@ module Echidna.Foundry
   ) where
 
 import Control.Exception (bracket, throwIO)
-import Control.Monad (forM, forM_, join, unless, void, when)
+import Control.Monad (foldM, forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
 import Control.Monad.State.Strict (evalStateT)
 import Data.Binary.Get (runGet, runGetOrFail)
@@ -54,7 +57,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
+import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Vector qualified as V
 import Data.Word (Word32, Word64)
 import Foreign (Ptr, alloca, intPtrToPtr, peek)
@@ -71,7 +74,7 @@ import Echidna.Evm2 (startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Exec (execTxOrThrow)
-import Echidna.Minimize.Replay (compactVM)
+import Echidna.Minimize.Replay (compactVM, execFast, newQueriesWithFFI, privateEnv)
 import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), describeCode)
 import Echidna.Solidity (isFoundryTest)
 import Echidna.SourceMapping (lookupUsingCodehash)
@@ -106,9 +109,13 @@ data FoundryCore = FoundryCore
   , gasOfCall :: Word64
   , works     :: IORef Bool
     -- ^ Until it fails
+  , shared    :: Shared
+  , runIsOpen :: IORef Bool
+    -- ^ In Rust a run waits for the next batch, see "Echidna.FoundryRuns"
+  , pace      :: IORef Pace
+  , playAhead :: [Tx] -> IO SavedState
+    -- ^ Make these calls after setUp, for a run that begins at a state that is not here
   , saved     :: IORef (IntMap SavedState)
-  , begunAt   :: IORef (IntMap Int)
-    -- ^ How many runs began at each saved state, also at the forgotten ones
     -- ^ The states that the core may begin a run at, by its numbers
   , sofar     :: IORef ([Tx], (W256, W256))
     -- ^ The calls that led to where the run is now, as in 'SavedState', and
@@ -125,6 +132,12 @@ data SavedState = SavedState
   , calls :: [Tx]
     -- ^ The calls that lead there from the state after setUp, the last one first,
     -- without those that reverted. States of the same run share them.
+  }
+
+-- | Whether playing whole runs in Rust pays now.
+data Pace = Pace
+  { recent     :: [Bool] -- ^ For the last runs there, the newest first: did it come back with something?
+  , stepByStep :: Int    -- ^ So many runs are not played there
   }
 
 -- | In Foundry the time and block that a call sets outlive its revert. Here nothing
@@ -168,7 +181,8 @@ newCore env number vm seed = do
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
-  begunAt <- newIORef mempty
+  runIsOpen <- newIORef False
+  pace <- newIORef Pace { recent = [], stepByStep = 0 }
   works <- newIORef True
   saved <- newIORef mempty
   sofar <- newIORef ([], (0, 0))
@@ -188,8 +202,15 @@ newCore env number vm seed = do
     report $ "Foundry workers ask after " <> often <> ": " <> if null invariants then "nothing" else names invariants
     unless (null targets.writes) $ report $ "What these write is thrown away by foundry workers, as in forge. "
       <> "A check that remembers a value there needs an echidna worker: " <> names targets.writes
+  let playAhead txs = do
+        private <- privateEnv env
+        queries <- newQueriesWithFFI
+        let play (state, led) tx = (\(result, after) -> (after, withCall tx result led)) <$> execFast env.evm2 private queries state tx
+        (end, (calls, _)) <- foldM play (vm, ([], (0, 0))) txs
+        let !state = compactVM end
+        pure SavedState { state, calls }
   pure FoundryCore
-    { core, worker, works, saved, begunAt, sofar, clock
+    { core, worker, shared, works, runIsOpen, pace, playAhead, saved, sofar, clock
     , functions = functionsOf targets.callable
     , targets = functionsOf [contract | (contract, _) <- targets.chosen]
     , place
@@ -221,7 +242,6 @@ settings env number seed =
   where
     txConf = env.cfg.txConf
     conf = env.cfg.campaignConf
-    flag on = word $ if on then 1 else 0
     (place, count) = placeOf env number
     nothing = word 0
     no = word 0
@@ -372,12 +392,11 @@ beginRun :: FoundryCore -> IO (Maybe Start)
 beginRun foundry = do
   begun <- fromCore foundry (c_coreBegin foundry.core) $ const $ do
     number <- listToMaybe <$> times int
-    _ <- times $ getCall foundry -- the calls that lead there: 'SavedState' has them
-    (number,) . listToMaybe <$> times int
+    before <- times $ getCall foundry
+    (number, before,) . listToMaybe <$> times int
   states <- readIORef foundry.saved
-  forM begun $ \(number, file) -> do
-    let from = (states IntMap.!) <$> number
-    forM_ number $ \n -> modifyIORef' foundry.begunAt $ IntMap.insertWith (+) n 1
+  forM begun $ \(number, before, file) -> do
+    from <- forM number $ \n -> maybe (foundry.playAhead before) pure $ IntMap.lookup n states
     writeIORef foundry.sofar (foldMap (.calls) from, (0, 0))
     forM_ foundry.clock $ \clock -> do
       writeIORef clock.passed (0, 0)
@@ -439,29 +458,31 @@ keepTime foundry (result, vm) = forM_ foundry.clock $ \clock -> do
 afterCall :: FoundryCore -> Tx -> (VMResult Concrete, VM Concrete) -> IO ()
 afterCall foundry tx (result, vm) = do
   keepTime foundry (result, vm)
-  (calls, (time, blocks)) <- readIORef foundry.sofar
-  let delay = (time + fst tx.delay, blocks + snd tx.delay)
-      calls' = tx { delay } : calls
-  writeIORef foundry.sofar $ case result of
-    VMFailure _ -> (calls, delay)
-    _ -> (calls', (0, 0))
+  modifyIORef' foundry.sofar $ withCall tx result
+  (calls, _) <- readIORef foundry.sofar
   Advice { keepAs, forget } <- readIORef foundry.worker.advice
   writeIORef foundry.worker.advice noAdvice
   forM_ keepAs $ \number -> do
     let !state = compactVM vm
-    modifyIORef' foundry.saved $ IntMap.insert number SavedState { state, calls = calls' }
+    modifyIORef' foundry.saved $ IntMap.insert number SavedState { state, calls }
   unless (null forget) $ modifyIORef' foundry.saved $ \states -> foldr IntMap.delete states forget
+
+-- | The calls that lead to a state, the last one first, and how long it is since
+-- then, after one more call. One that reverted is left out.
+withCall :: Tx -> VMResult Concrete -> ([Tx], (W256, W256)) -> ([Tx], (W256, W256))
+withCall tx result (calls, (time, blocks)) = case result of
+  VMFailure _ -> (calls, delay)
+  _ -> (tx { delay } : calls, (0, 0))
+  where delay = (time + fst tx.delay, blocks + snd tx.delay)
 
 -- | The core now decides whether to keep the run.
 endRun :: FoundryCore -> IO ()
 endRun foundry = void $ fromCore foundry (c_coreEnd foundry.core 1) (const $ pure ())
 
 numbersOf :: FoundryCore -> IO (Maybe CoreNumbers)
-numbersOf foundry = do
-  begun <- readIORef foundry.begunAt
+numbersOf foundry =
   fromCore foundry (c_coreStats foundry.core) $ const $
-    CoreNumbers <$> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int
-      <*> pure (sum begun) <*> pure (IntMap.size begun)
+    CoreNumbers <$> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int <*> int
 
 -- | Give the core a sequence of the corpus folder. The workers replay them all
 -- together, before their own runs. The text says why the core cannot take it.
@@ -578,17 +599,6 @@ decodeExact types encoded = zipWith argument types (scanl (+) 0 $ headSize <$> t
     AbiArrayType n type' -> n * staticSize type'
     AbiTupleType fields -> sum (staticSize <$> fields)
     _ -> 32
-
--- * Lists of words, see "Echidna.Evm2.Words"
-
-word :: Int -> Words
-word n = (fromIntegral n :)
-
-text :: Text -> Words
-text = bytes . encodeUtf8
-
-list :: (a -> Words) -> [a] -> Words
-list one things = word (length things) . foldr ((.) . one) id things
 
 -- | Read what a function of the core answers. Its first word says how it went,
 -- with a 5 the core failed and a text says why.

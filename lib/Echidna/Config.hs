@@ -9,7 +9,7 @@ import Data.Bool (bool)
 import Data.ByteString qualified as BS
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
-import Data.Text (isPrefixOf)
+import Data.Text (Text, isPrefixOf)
 import Data.Yaml qualified as Y
 
 import EVM.Solvers (Solver(..))
@@ -21,7 +21,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), HowMany(..), coreOf, rulesOf, switchesOff)
+import Echidna.Types.Core (CoreKind(..), FoundryRuns(..), HowMany(..), coreOf, rulesOf, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -158,6 +158,8 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "foundryLiteralsFrom" ..!= []
         <*> savedStates
         <*> v ..:? "foundryKeepsTimeOfReverts" ..!= False
+        <*> pure 100
+        <*> foundryRuns
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
@@ -168,6 +170,12 @@ instance FromJSON EConfigWithUsage where
           Just other -> lift $ do
             n <- parseJSON other <|> pure (-1)
             if n >= 0 then pure $ SoManyWorkers n else fail "foundrySavedStates: true, false, a number of workers, or a share of them like 0.5"
+        foundryRuns = v ..:? "foundryRuns" >>= \case
+          Nothing                -> pure WholeRuns
+          Just ("fast" :: Text)  -> pure WholeRuns
+          Just "step"            -> pure StepByStep
+          Just "both"            -> pure BothWays
+          Just other             -> fail $ "foundryRuns: fast, step or both, not " <> show other
         engine = v ..:? "engine" >>= \case
           Nothing                -> pure $ if Evm2.available then FastEvm else Hevm
           Just ("hevm" :: String) -> pure Hevm

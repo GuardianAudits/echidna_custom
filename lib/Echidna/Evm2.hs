@@ -9,6 +9,19 @@ module Echidna.Evm2
   , newEvm2
   , startWorker
   , callEvm2
+  -- * For the runs that a foundry worker plays in Rust
+  , blockWords
+  , forgetState
+  , settle
+  , takeCounts
+  , takeCountsAnd
+  , getMissing
+  , Change
+  , getChange
+  , applyChange
+  , noteMany
+  , noteDifferent
+  -- * More engines and questions
   , withReplayer
   , workerOf
   , replayEvm2
@@ -30,6 +43,7 @@ module Echidna.Evm2
   , callName
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
 import Control.Exception (mask_)
 import Control.Monad (forM, forM_, replicateM_, unless, void, when)
@@ -69,7 +83,7 @@ import Echidna.Transaction (hasSelfdestructed, setupTxAs)
 import Echidna.Types (emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..), getNFuzzWorkers, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..))
-import Echidna.Types.Core (CoreKind, NewRule(..), Rules(..), coreOf, kindsIn)
+import Echidna.Types.Core (CoreKind(..), NewRule(..), Rules(..), coreOf, kindsIn)
 import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry(..), copyCovEntry, newCovEntryLike, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
@@ -191,6 +205,10 @@ workerFor shared ref counts kind = readIORef ref >>= \case
 -- so it has to be the map itself, not a computation that gives it.
 hold :: Worker -> Contracts -> IO ()
 hold worker !contracts = writeIORef worker.holds contracts
+
+-- | The machine now has a state that nobody here knows.
+forgetState :: Worker -> IO ()
+forgetState worker = hold worker Map.empty
 
 -- | Bring the machine to these contracts. Usually it has them already, from
 -- the call before, or they are those of the starting state.
@@ -385,8 +403,8 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     output <- ConcreteBuf <$> getBytes
     logs <- getLogs
     learned <- lift $ readIORef shared.learned
-    changes <- times $ getChange learned
-    let !contracts = foldl' (\m (a, c) -> Map.insert (LitAddr a) c m) vm.env.contracts changes
+    changes <- times getChange
+    let !contracts = foldl' (applyChange learned) vm.env.contracts changes
         result = if reverted then VMFailure (Revert output) else VMSuccess output
         end = ready & #result ?~ result
                     & #logs .~ reverse logs ++ ready.logs
@@ -403,19 +421,8 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
-  1 -> do
-    a <- getAddress
-    pure $ Left $ Missing $ do
-      c <- fetchAccount env a
-      -- the machines first: a state sent to one leaves out what they know
-      withWords (address a . account Nothing c) $ c_learnAccount shared.base
-      atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
-  2 -> do
-    a <- getAddress
-    slot <- getNum
-    pure $ Left $ Missing $ do
-      value <- fetchSlot env a slot
-      withWords (address a . num slot . num value) $ \p _ -> c_learnSlot shared.base p
+  1 -> Left . Missing <$> getMissing env shared 1
+  2 -> Left . Missing <$> getMissing env shared 2
   3 -> do
     why <- getBytes
     lift $ hold worker vm.env.contracts
@@ -427,25 +434,52 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     -- the machine broke and is a new one
     lift $ hold worker shared.start
     pure $ Left $ Refused "evm2 panicked"
+
+-- | What the machine lacks: 1 an account, 2 a slot of the live chain. The action
+-- gets it, for all machines.
+getMissing :: Env -> Shared -> Word64 -> Reader (IO ())
+getMissing env shared kind = getAddress >>= \a -> case kind of
+  1 -> pure $ do
+    c <- fetchAccount env a
+    -- the machines first: a state sent to one leaves out what they know
+    withWords (address a . account Nothing c) $ c_learnAccount shared.base
+    atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
+  _ -> getNum <&> \slot -> do
+    value <- fetchSlot env a slot
+    withWords (address a . num slot . num value) $ \p _ -> c_learnSlot shared.base p
+
+-- | An account that a call changed: what is new of it.
+data Change = Change
+  { changedAt :: Addr
+  , flags :: Word64
+  , balance :: W256
+  , nonce :: Word64
+  , code :: ByteString
+  , slots :: [(W256, W256)]
+  }
+
+getChange :: Reader Change
+getChange = do
+  changedAt <- getAddress
+  flags <- word64
+  balance <- getNum
+  nonce <- word64
+  code <- if testBit flags 0 then getBytes else pure ""
+  slots <- times $ (,) <$> getNum <*> getNum
+  pure Change { changedAt, flags, balance, nonce, code, slots }
+
+-- | The contracts after a change. The first argument is what was learned from the live chain.
+applyChange :: Map Addr Contract -> Contracts -> Change -> Contracts
+applyChange learned contracts change = Map.insert (LitAddr change.changedAt) new contracts
   where
-    getChange learned = do
-      a <- getAddress
-      flags <- word64
-      balance <- Lit <$> getNum
-      nonce <- word64
-      code <- if testBit flags 0 then getBytes else pure ""
-      slots <- times $ (,) <$> getNum <*> getNum
-      let fresh = initialContract (RuntimeCode (ConcreteRuntimeCode code))
-          old | testBit flags 1 = fresh
-              | testBit flags 0 = fresh { storage = known.storage } :: Contract
-              | otherwise = known
-          known = fromMaybe emptyAccount $
-                  case Map.lookup (LitAddr a) vm.env.contracts of
-                    Nothing -> Map.lookup a learned
-                    have -> have
-          !storage = if null slots then old.storage else ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) (stored old) slots
-          !new = old { balance, nonce = Just (fromIntegral nonce), storage } :: Contract
-      pure (a, new)
+  fresh = initialContract (RuntimeCode (ConcreteRuntimeCode change.code))
+  known = fromMaybe emptyAccount $ Map.lookup (LitAddr change.changedAt) contracts <|> Map.lookup change.changedAt learned
+  old | testBit change.flags 1 = fresh
+      | testBit change.flags 0 = fresh { storage = known.storage } :: Contract
+      | otherwise = known
+  !storage = if null change.slots then old.storage
+    else ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) (stored old) change.slots
+  !new = old { balance = Lit change.balance, nonce = Just (fromIntegral change.nonce), storage } :: Contract
 
 -- | hevm had to run a call. If the core of a foundry worker chose it, tell it how
 -- the call ended. Of the rest that hevm saw it learns nothing.
@@ -485,7 +519,10 @@ getCoverage env evm2 worker entryOf result = do
     lift $ do
       let contract = initialContract $ if creation then InitCode code mempty else RuntimeCode (ConcreteRuntimeCode code)
       if evm2.reports == NewCoverage
-        then entriesOf contract >>= modifyIORef' worker.units . IntMap.insert unit
+        then do
+          entry <- entriesOf contract
+          when (Foundry `elem` env.cfg.campaignConf.cores) $ sameAsBefore unit entry
+          modifyIORef' worker.units $ IntMap.insert unit entry
         else modifyIORef' worker.codes $ IntMap.insert unit contract
   let entryAt unit = IntMap.lookup unit <$> readIORef worker.units >>= \case
         Just entry -> pure entry
@@ -509,14 +546,19 @@ getCoverage env evm2 worker entryOf result = do
   grew <- lift $ inEach lastEntry $ \_ entry -> if lastPc >= entry.len then pure False else do
     old <- fetchOrPrimArray entry.bits (2 * lastPc + 1) (bit result)
     pure $ not (old `testBit` result)
-  todo <- word64
-  lift $ do
-    when (testBit todo 1) $ takeCounts evm2 worker
-    when (testBit todo 0) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
+  lift . settle evm2 worker =<< word64
   pure $ or blocks || or edges || grew
   where
     kindCoverage = (\(ByCoverage own) -> own) <$> worker.judge
     entriesOf contract = entryOf contract >>= traverse (\entry -> (entry,) <$> traverse (`entryLike` entry) kindCoverage)
+    -- A contract that was deployed before with other immutables is another code for
+    -- the machine, but has one entry here. Without this every new one would look new
+    -- there, and a whole run of a foundry worker would come back for it.
+    sameAsBefore unit entry = do
+      known <- readIORef worker.units
+      let earlier = [ before | Just (new, _) <- [entry], (before, Just (old, _)) <- IntMap.toList known, ptrEq new old, before /= unit ]
+      forM_ (listToMaybe earlier) $ \before ->
+        c_sameCode worker.machine (fromIntegral unit) (fromIntegral before)
     -- Mark something in the coverage of all workers and, if the kind of this
     -- one has its own, there too. The own one then says whether it was new.
     inEach Nothing _ = pure False
@@ -542,16 +584,28 @@ entryLike coverage entry = Map.lookup place <$> readIORef coverage.covered >>= \
       Nothing -> (Map.insert place new entries, new)
   where place = (entry.kind, entry.key)
 
+-- | Do what the machine asks for after a call: 2 take its counts, 1 the numbers
+-- of the codes start again.
+settle :: Evm2 -> Worker -> Word64 -> IO ()
+settle evm2 worker todo = do
+  when (testBit todo 1) $ takeCounts evm2 worker
+  when (testBit todo 0) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
+
 -- | Add what the machine has counted to the hit counts of its worker. Only the
 -- worker's own thread may do this. A frame that stopped half way in a block
 -- comes as a piece of its own: the block up to the instruction that failed.
 takeCounts :: Evm2 -> Worker -> IO ()
-takeCounts evm2 worker = forM_ worker.counts $ \slot -> do
+takeCounts evm2 worker = void $ takeCountsAnd evm2 worker $ pure ()
+
+-- | And read the same words in another way.
+takeCountsAnd :: Evm2 -> Worker -> Reader a -> IO (Maybe a)
+takeCountsAnd evm2 worker other = forM worker.counts $ \slot -> do
   units <- readIORef worker.units
   -- not to be interrupted: the machine gives each count only once
   mask_ $ alloca $ \len -> do
     out <- c_machineCounts worker.machine len
     size <- peek len
+    seen <- evalStateT other out
     flip evalStateT out $ do
       twice <- int
       when (twice > 0) $ lift $ atomicModifyIORef' evm2.notes $ \m ->
@@ -572,7 +626,7 @@ takeCounts evm2 worker = forM_ worker.counts $ \slot -> do
             lift $ forM_ target $ \se -> when (pc < se.len) $ do
               add se.execCount pc entries
               add se.failedCount pc reverted
-    c_free out size
+    seen <$ c_free out size
   where
     add counters pc n = readPrimArray counters pc >>= writePrimArray counters pc . (+ n)
 
@@ -640,8 +694,15 @@ note evm2 what details = do
 
 -- | Only count it, for the totals at the end.
 countNote :: Evm2 -> String -> IO Int
-countNote evm2 what = atomicModifyIORef' evm2.notes $ \m ->
-  let !n = maybe 1 (+ 1) (Map.lookup what m) in (Map.insert what n m, n)
+countNote evm2 what = noteMany evm2 what 1
+
+noteMany :: Evm2 -> String -> Int -> IO Int
+noteMany evm2 what more = atomicModifyIORef' evm2.notes $ \m ->
+  let !n = maybe more (+ more) (Map.lookup what m) in (Map.insert what n m, n)
+
+-- | Two ways to run the same in evm2 do not agree.
+noteDifferent :: Evm2 -> String -> [String] -> IO ()
+noteDifferent evm2 what differences = note evm2 ("evm2: DIFFERENT: " <> what) $ take 6 $ map (take 300) differences
 
 -- | A sequence of evm2 was run in hevm as well. With the first call that
 -- ended differently, its place in the sequence and what differs; this is

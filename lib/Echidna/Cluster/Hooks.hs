@@ -4,6 +4,7 @@
 -- runs on the worker, in short STM transactions.
 module Echidna.Cluster.Hooks
   ( finishSequence
+  , countRuns
   , mkCandidate
   , queueCandidate
   , queueFinding
@@ -24,7 +25,7 @@ import Data.Set qualified as Set
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Vector qualified as V
 
-import EVM.Types (VM, VMType(Concrete))
+import EVM.Types (Addr, VM, VMType(Concrete))
 
 import Echidna.ABI (encodeSig, hashSig, signatureCall)
 import Echidna.Cluster.Breaks (handlerOf, selectorBytes)
@@ -33,6 +34,7 @@ import Echidna.Cluster.Queue (insertBounded)
 import Echidna.Types.Cluster
 import Echidna.Types.Coverage.PointId (CoveragePointId)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..))
+import Echidna.Types.Signature (SolSignature)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 
 -- | Whether this shard generates calls like this one.
@@ -88,6 +90,16 @@ finishSequence cluster origin foundStates earlier made = getPOSIXTime >>= \now -
   where
     txs = earlier <> made
     isWait tx = case tx.call of NoCall -> True; _ -> False
+
+-- | Count sequences that found nothing: how many calls of which function, and
+-- those that may be calls of none.
+countRuns :: ClusterEnv -> [(Addr, SolSignature, Int)] -> [Tx] -> STM ()
+countRuns cluster calls others = modifyTVar' cluster.counters $ \c -> c
+  { sequenceCalls = c.sequenceCalls + sum [ n | (_, _, n) <- calls ] + length others
+  , foreignCalls = c.foreignCalls + sum [ n | (addr, signature, n) <- calls, signature `Set.notMember` own addr ]
+      + length (filter (not . isOwnCall cluster) others)
+  }
+  where own addr = Map.findWithDefault mempty addr cluster.ownHandlers
 
 -- | The background thread attributes one at a time; when it does not keep up,
 -- the oldest one goes. Only the newest keep their states, which need much

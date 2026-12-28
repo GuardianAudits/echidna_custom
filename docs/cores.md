@@ -81,11 +81,33 @@ value has to be written by a handler. The log names the functions that can write
 | `foundryLiteralsFrom` | `[]` | more folders or files whose numbers, strings and constants become arguments, see below |
 | `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it. A share like `0.5`: that part of them, rounded up, whatever the number of workers |
 | `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
+| `foundryRuns` | `fast` | where the calls run, see below. `step`: one by one. `both`: both ways, compared |
 
 To compare a foundry worker with `forge` itself, give both the same length of a
 sequence and the same limits for waits, and use `cores: [foundry]`,
 `foundryCallsViews: false`, `foundryInvariantReverts: true` and
 `callTestFunctions: true`.
+
+## Whole runs in Rust
+
+Most sequences find nothing: no new coverage and no failure. A foundry worker plays
+these in Rust from the first call to the last and Echidna gets only sums, because to
+hand each call over takes longer than a cheap call runs. A sequence with anything to
+look at is played again call by call, like the sequences of other workers, and only
+that decides about tests, coverage, the corpus and breaks. So the results are those
+of `foundryRuns: step`, which plays all of them call by call.
+
+Everything is played call by call while there is a test that Rust cannot judge
+(properties, optimization, integer overflow, selfdestruct, the tests of Foundry
+mode), with `foundryKeepsTimeOfReverts` or `allEvents`, without coverage, and with
+another engine than evm2. So are the start corpus and, for a while, sequences of
+which most would come back.
+
+If you doubt a result, run once with `foundryRuns: step`. `foundryRuns: both` plays
+every sequence both ways and compares calls, gas, state, line hits and logical
+coverage. A line with `DIFFERENT` in the log is a mistake in Echidna; please report
+it. When a sequence ends differently as it is played again, the log says so with
+every setting, and the sequence is kept in the folder `unconfirmed`.
 
 ## What each kind did
 

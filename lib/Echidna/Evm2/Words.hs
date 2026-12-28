@@ -8,6 +8,8 @@ import Control.Monad.State.Strict (StateT(..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.DoubleWord (Word128(..), Word160(..), Word256(..))
+import Data.Text (Text)
+import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
 import Foreign (Ptr, castPtr, peek, plusPtr, withArrayLen)
 import Foreign.C.Types (CSize)
@@ -30,6 +32,22 @@ bytes bs = (fromIntegral (BS.length bs) :) . go bs
   where
     go rest | BS.null rest = id
             | otherwise = (BS.foldr' (\b w -> w * 256 + fromIntegral b) 0 (BS.take 8 rest) :) . go (BS.drop 8 rest)
+
+word :: Int -> Words
+word n = (fromIntegral n :)
+
+flag :: Bool -> Words
+flag on = word $ if on then 1 else 0
+
+text :: Text -> Words
+text = bytes . encodeUtf8
+
+list :: (a -> Words) -> [a] -> Words
+list one things = word (length things) . foldr ((.) . one) id things
+
+-- | 0, or 1 and what there is
+optional :: (a -> Words) -> Maybe a -> Words
+optional = maybe (0 :) . fmap ((1 :) .)
 
 withWords :: Words -> (Ptr Word64 -> CSize -> IO a) -> IO a
 withWords ws act = withArrayLen (ws []) $ \n p -> act p (fromIntegral n)
@@ -62,6 +80,12 @@ getBytes = do
   StateT $ \p -> do
     bs <- BS.packCStringLen (castPtr p, len)
     pure (bs, p `plusPtr` (8 * ((len + 7) `div` 8)))
+
+getFlag :: Reader Bool
+getFlag = (== 1) <$> word64
+
+getOptional :: Reader a -> Reader (Maybe a)
+getOptional one = getFlag >>= \there -> if there then Just <$> one else pure Nothing
 
 times :: Reader a -> Reader [a]
 times one = int >>= (`replicateM` one)

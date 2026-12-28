@@ -12,6 +12,8 @@ module Echidna.LogicalCoverage
   , logicalCoverageToJSON
   , logicalCoverageByCore
   , updateLogicalCoverage
+  , FunctionSum(..)
+  , addFunctionSums
   , formatLogicalStatus
   , formatLogicalCoverageReport
   ) where
@@ -29,6 +31,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
+import Data.Vector qualified as V
 import Text.Printf (printf)
 
 import EVM.ABI (AbiValue(..))
@@ -44,6 +47,7 @@ import Echidna.LogicalCoverage.Types
   , emptyLogicalCoverage
   , emptyCallStats
   , mergeLogicalCoverage
+  , mergeCallStats
   , logicalCoverageToJSON
   , trimReasons
   , forceCallStats
@@ -52,6 +56,7 @@ import Echidna.LogicalCoverage.Types
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), getNFuzzWorkers)
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Core (coreOf, kindsIn, nameOf)
+import Echidna.Types.Signature (SolSignature)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 
 -- | For each kind of fuzz worker what its workers did together, under the name
@@ -93,6 +98,30 @@ countCall maxReasons names reasons (LogicalCoverage m) (tx, result) =
       -- fully evaluated, so it no longer retains the VM, tx, or result.
       in LogicalCoverage $! Map.insert methodKey updated m
     _ -> LogicalCoverage m
+
+-- | Many calls of one function, counted in Rust.
+data FunctionSum = FunctionSum
+  { target    :: Addr
+  , signature :: SolSignature
+  , stats     :: CallStats        -- ^ Without the reasons
+  , reverts   :: [BS.ByteString]  -- ^ What the calls reverted with, each once
+  , order     :: [Int]            -- ^ For each revert, which of these it was
+  }
+
+-- | Count these calls as if they had come one by one. The order of the reverts is
+-- of use when there are too many reasons, for then some are dropped on the way.
+addFunctionSums :: (MonadReader Env m, MonadIO m) => Int -> VM Concrete -> [FunctionSum] -> LogicalCoverage -> m LogicalCoverage
+addFunctionSums maxReasons vm sums before = do
+  let called = Set.toList $ Set.fromList $ (.target) <$> sums
+  names <- Map.fromList <$> forM called (\addr -> (addr,) <$> contractNameForAddr vm addr)
+  let add (LogicalCoverage m) function = LogicalCoverage $! Map.insert key updated m
+        where
+        key = encodeSigWithName (names Map.! function.target) function.signature
+        known = Map.findWithDefault (emptyCallStats $ length $ snd function.signature) key m
+        texts = V.fromList $ decodeRevertReason <$> function.reverts
+        reasons = foldl' (\so n -> updateReasons maxReasons so $ Just $ texts V.! n) known.revertReasons function.order
+        !updated = forceCallStats (mergeCallStats known function.stats) { revertReasons = reasons }
+  pure $! foldl' add before sums
 
 formatLogicalStatus :: LogicalCoverage -> String
 formatLogicalStatus (LogicalCoverage stats) =

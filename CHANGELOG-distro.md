@@ -23,6 +23,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * The status line tells how many runs of foundry workers began at a saved state: `runs 1133 (900 from 160 saved states)`
 * With several kinds of workers (`cores`), the log lines about a failed test, a better value and new coverage end with the kind of the worker and with what it ran, a new sequence or a file of the start corpus: `(foundry worker, replaying coverage/123.txt)`. `--cluster-status`, `get_break` and the log of the hub say the same about the first report of a break
 * A sequence whose failure hevm does not confirm is no longer thrown away. It is kept in the folder `unconfirmed` of the corpus folder, with a note that names the test, what each engine says and the first call that ends differently. So is every sequence that `engineCheck` finds `DIFFERENT`, and a break that fails for another reason in hevm. The folder is never loaded. See "Failures that only one engine sees" in [docs/cluster.md](docs/cluster.md)
+* Foundry workers play most of their sequences in Rust from the first call to the last. Only one with new coverage or a possible failure, or that evm2 cannot run, is played again call by call, and that one decides. Suites with cheap calls run up to twice as many. The results are those of `foundryRuns: step`, which plays all sequences call by call; `foundryRuns: both` compares the two ways. The totals at the end of the log count which sequences were played again and why
 
 ### Fixed
 

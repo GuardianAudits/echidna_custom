@@ -136,7 +136,7 @@ createTests m td ts seqLen r ss = case m of
     map (\t -> createTest (OptimizationTest t r)) ts
   "assertion" ->
     map (\s -> createTest (AssertionTest OnAssertion s r))
-        (filter (/= fallback) ss) ++ [createTest (CallTest "AssertionFailed(..)" checkAssertionTest)]
+        (filter (/= fallback) ss) ++ [createTest (CallTest anyAssertion checkAssertionTest)]
   "verification" ->
     map (\s -> createTest (AssertionTest OnAssertion s r)) (filter (/= fallback) ss)
   -- In foundry mode, seqLen distinguishes fuzz tests (seqLen == 1) from
@@ -265,9 +265,15 @@ assertionFailed dappInfo vm = eventFailure || isAssertionFailure
   -- Whether the last transaction executed opcode 0xfe, meaning an assertion failure.
   isAssertionFailure = case vm.result of
     Just (VMFailure (UnrecognizedOpcode 0xfe)) -> True
-    Just (VMFailure (Revert (ConcreteBuf msg))) -> "assertion failed" `BS.isPrefixOf` BS.drop txtOffset msg
+    Just (VMFailure (Revert (ConcreteBuf msg))) -> or [ text `BS.isPrefixOf` BS.drop at msg | (at, text) <- failedOutputs ]
     _ -> False
-  txtOffset = 4+32+32 -- selector + offset + length
+
+-- | What a call reverts with when an assertion failed, and so many bytes from the start.
+failedOutputs :: [(Int, BS.ByteString)]
+failedOutputs =
+  [ (0, "\x4e\x48\x7b\x71" <> BS.replicate 31 0 <> "\x01") -- Panic(1)
+  , (4+32+32, "assertion failed") -- selector + offset + length, then the text of Error(string)
+  ]
 
 checkStatefulAssertion
   :: (MonadReader Env m, MonadThrow m)
@@ -331,6 +337,15 @@ checkCall
 checkCall vm f = do
   dappInfo <- asks (.dapp)
   pure (f dappInfo vm, vm)
+
+-- | The name of the one test that looks for the event of a failed assertion in every call.
+anyAssertion :: Text
+anyAssertion = "AssertionFailed(..)"
+
+isAnyAssertion :: EchidnaTest -> Bool
+isAnyAssertion test = case test.testType of
+  CallTest name _ -> name == anyAssertion
+  _ -> False
 
 checkAssertionTest :: DappInfo -> VM Concrete -> TestValue
 checkAssertionTest dappInfo vm =

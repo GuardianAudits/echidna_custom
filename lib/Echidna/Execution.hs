@@ -222,9 +222,8 @@ callseqWith coreRun origin publishState vm choices = do
   nth <- (+ 1) <$> gets (.ncallseqs)
   workerId <- gets (.workerId)
   let checked = case env.evm2 of
-        Just evm2 | conf.engine == FastEvm && conf.engineCheck > 0 && (nth `mod` conf.engineCheck == 0 || early) -> Just evm2
+        Just evm2 | conf.engine == FastEvm && turnOfHevm conf workerId nth -> Just evm2
         _ -> Nothing
-      early = workerId == 0 && nth `elem` [2, 10, 100]
   endsRef <- liftIO $ newIORef []
   let
     run vmi tx = do
@@ -354,6 +353,11 @@ callseqWith coreRun origin publishState vm choices = do
       isTuple _ = False
       getTupleVector (AbiTuple ts) = ts
       getTupleVector _ = error "Not a tuple!"
+
+-- | Whether the sequence with this number of a worker runs in hevm as well.
+turnOfHevm :: CampaignConf -> Int -> Int -> Bool
+turnOfHevm conf workerId nth = conf.engineCheck > 0 && (nth `mod` conf.engineCheck == 0 || early)
+  where early = workerId == 0 && nth `elem` [2, 10, 100]
 
 -- | Add calls to the corpus of this worker's kind. Their weight there is the
 -- number of the sequence that this worker runs.
@@ -507,7 +511,10 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
     forTests $ \testRef test ->
       unless (cannotFail test) $ updateOpenTest vm0 vm (reverse executedSoFar) testRef test
     interval <- gets (.rules.invariants)
-    let due = maybe False (\n -> n > 0 && made `mod` n == 0) interval
+    -- Where a sequence begins they were asked when that state was made. Foundry asks
+    -- there only once for each worker, crates/evm/evm/src/executors/invariant/mod.rs
+    first <- gets ((== 0) . (.ncallseqs))
+    let due = maybe False (\n -> n > 0 && made `mod` n == 0 && (made > 0 || first)) interval
         -- a call that reverted changes only the time. Foundry:
         -- crates/evm/evm/src/executors/invariant/result.rs, can_continue
         asBefore = interval == Just 1 && case (executedSoFar, vm.result) of

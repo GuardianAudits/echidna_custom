@@ -7,6 +7,7 @@ module Echidna.LogicalCoverage.Types
   , emptyLogicalCoverage
   , emptyCallStats
   , mergeLogicalCoverage
+  , mergeCallStats
   , logicalCoverageToJSON
   , trimReasons
   , forceCallStats

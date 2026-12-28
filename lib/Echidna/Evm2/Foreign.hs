@@ -36,6 +36,9 @@ foreign import ccall safe "evm2_core_next" c_coreNext :: Ptr Core -> Ptr CSize -
 foreign import ccall safe "evm2_core_call" c_coreCall :: Ptr Core -> Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_core_tell_plain" c_coreTellPlain :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_core_end" c_coreEnd :: Ptr Core -> Word64 -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_setup" c_coreSetup :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_core_runs" c_coreRuns :: Ptr Core -> Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+foreign import ccall safe "evm2_machine_same_code" c_sameCode :: Ptr Machine -> Word64 -> Word64 -> IO Word64
 foreign import ccall safe "evm2_core_stats" c_coreStats :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_core_free" c_coreFree :: Ptr Core -> IO ()
 #else
@@ -78,6 +81,12 @@ c_coreTellPlain :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word6
 c_coreTellPlain = notBuilt
 c_coreEnd :: Ptr Core -> Word64 -> Ptr CSize -> IO (Ptr Word64)
 c_coreEnd = notBuilt
+c_coreSetup :: Ptr Core -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+c_coreSetup = notBuilt
+c_coreRuns :: Ptr Core -> Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
+c_coreRuns = notBuilt
+c_sameCode :: Ptr Machine -> Word64 -> Word64 -> IO Word64
+c_sameCode = notBuilt
 c_coreStats :: Ptr Core -> Ptr CSize -> IO (Ptr Word64)
 c_coreStats = notBuilt
 c_coreFree :: Ptr Core -> IO ()

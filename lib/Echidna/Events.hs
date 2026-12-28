@@ -91,8 +91,12 @@ mayHaveFailed dappInfo vm = panicked || any named vm.logs
     _ -> False
   named = \case
     LogEntry _ _ (topic : _) | Just (Event name _ _) <- Map.lookup (forceWord topic) dappInfo.eventMap ->
-      name `elem` ["AssertionFailed", "Panic"]
+      name `elem` assertionEvents
     _ -> False
+
+-- | The events that say that an assertion failed: in any call, and in the function that a test is for.
+assertionEvents :: [Text]
+assertionEvents = ["AssertionFailed", "Panic"]
 
 -- | Extract the non-indexed event values emitted between two VM states, of the
 -- types that are asked for.

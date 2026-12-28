@@ -30,6 +30,7 @@ import EVM.Types (Addr, Expr(ConcreteBuf), VM, VMResult(VMSuccess), VMType(Concr
 import Echidna (loadInitialCorpus)
 import Echidna.ABI (GenDict(..))
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
+import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Cluster.Minimizer (MinimizerResult(..), runMinimizer)
 import Echidna.Evm2 (tellResult)
 import Echidna.Evm2.Foreign qualified as Evm2
@@ -40,7 +41,7 @@ import Echidna.Test (checkETest)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), HowMany(..))
+import Echidna.Types.Core (CoreKind(..), FoundryRuns(..), HowMany(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.HevmQueue (newHevmQueue)
 import Echidna.Types.Evm2 (Evm2(..))
@@ -310,6 +311,43 @@ foundryWorkerTests = testGroup "Foundry workers"
         assertBool "the real failure is missing" $ "real" `elem` failed
         notes <- filter ((== ".md") . takeExtension) <$> listDirectory (dir </> "unconfirmed")
         assertBool "it was not kept" $ not (null notes)
+  , withCores "whole runs in Rust do the same as single steps, and count the same" $
+      forM_ (((, id) <$> ["Planted", "ForHevm", "Deep", "Selfdestructs", "Declared", "Reserved", "Divides", "Failures", "Tickets"])
+        <> [("Reserved", \conf -> conf { foundryCheckInterval = n }) | n <- [0, 7]]
+        -- a test that has failed must not keep the others from it
+        <> [(contract, \conf -> conf { foundryInvariantReverts = True }) | contract <- ["Reserved", "Divides"]]) $ \(contract, change) -> do
+        let campaign foundryRuns foundryBatch = do
+              (env, state) <- fuzzed contract 5 8000 $ \conf -> (change conf) { foundryRuns, foundryBatch, engineCheck = 20 }
+              corpus <- readIORef env.foundryCorpusRef
+              (points, edges) <- covered env
+              failed <- failures env
+              hits <- Map.map (\counts -> (counts.execs, counts.failedExecs, counts.incomplete)) <$> snapshotHitCounts env.coverageSlots
+              notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+              let numberOf what = sum [ n | (note, n) <- Map.toList notes, what `isPrefixOf` note ]
+              pure ( ( (state.ncalls, state.ncallseqs, state.totalGas), state.coreNumbers, state.logicalCoverage
+                     , corpus, (points, edges), sort failed, hits )
+                   , numberOf )
+            stayed = "evm2: runs of foundry workers that stayed in Rust"
+            -- evm2 refuses a call in nearly every run of these
+            refusing = contract `elem` ["ForHevm", "Selfdestructs"]
+        ((calls, numbers, logic, corpus, points, failed, hits), _) <- campaign StepByStep 100
+        -- With no time for a batch every run is still open when one ends, and may come
+        -- back in a later one. With both ways also those with a refused call begin in Rust.
+        forM_ [("whole runs", WholeRuns, 100), ("no time", WholeRuns, 0), ("both ways", BothWays, 100)] $ \(way, foundryRuns, foundryBatch) -> do
+          ((calls', numbers', logic', corpus', points', failed', hits'), numberOf) <- campaign foundryRuns foundryBatch
+          let whichRun = T.unpack contract <> ", " <> way <> ": "
+              same what one two = assertBool (whichRun <> "not the same " <> what) $ one == two
+          assertEqual whichRun calls calls'
+          assertEqual whichRun numbers numbers'
+          same "logical coverage" logic logic'
+          same "corpus" corpus corpus'
+          assertEqual whichRun points points'
+          assertEqual whichRun failed failed'
+          same "line hits" hits hits'
+          assertEqual whichRun 0 $ numberOf "evm2: DIFFERENT"
+          assertEqual whichRun 0 $ numberOf "evm2: a run of a foundry worker ends differently"
+          let used = numberOf $ if foundryRuns == BothWays then "evm2: runs compared, in Rust and here" else stayed
+          assertBool (whichRun <> "only " <> show used <> " in Rust") $ refusing || used > 20
   , testCase "shortening tries groups of calls, then single ones" $ do
       let calls = [ (tx NoCall) { call = SolCall (T.pack $ show n, []) } | n <- [1 .. 300 :: Int] ]
           needed = [ (calls !! n).call | n <- [2, 170, 171, 299] ]

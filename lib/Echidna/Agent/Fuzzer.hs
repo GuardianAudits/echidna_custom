@@ -19,7 +19,6 @@ import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
-import Data.List ((!?))
 import Data.Map (Map)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
@@ -40,8 +39,10 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (CoreRun(..), replayCorpus, replayCorpusWith, callseqDeciding, callseqWith, callseqWithStateFlush, updateTests)
-import Echidna.Foundry (FoundryCore, Start(..), afterCall, atEnd, beginRun, endRun, importSequence, nextCall, numbersOf, shareOf, withCore)
+import Echidna.Execution (replayCorpus, replayCorpusWith, callseqDeciding, callseqWithStateFlush, updateTests)
+import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
+import Echidna.FoundryBatch (setUpRuns)
+import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.HevmQueue (isShortenedLater)
@@ -139,7 +140,9 @@ instance Agent FuzzerAgent where
     return ()
     where
     -- a worker that only shrinks needs no core
-    withFoundry Foundry | agent.testLimit > 0 = withCore env agent.fuzzerId agent.initialVm agent.initialDict.defSeed . (. Just)
+    withFoundry Foundry | agent.testLimit > 0 = \act -> withCore env agent.fuzzerId agent.initialVm agent.initialDict.defSeed $ \core -> do
+      setUpRuns env agent.initialVm core
+      act (Just core)
     withFoundry _ = ($ Nothing)
 
 fuzzerLoop
@@ -212,7 +215,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
   fuzz = case foundry of
     Nothing -> fuzzAsEchidna
     Just core -> do
-      ran <- foundryRun callback vm Generated core []
+      ran <- foundryTurn callback vm core testLimit
       unless ran fuzzAsEchidna
 
   fuzzAsEchidna = asks (.cluster) >>= \case
@@ -371,27 +374,6 @@ randseq deployedContracts = do
   case mbSeq of
     Just seqPrototype -> map pure <$> genPrioritizedSeq deployedContracts seqPrototype
     Nothing -> map pure <$> genStandardSeq deployedContracts
-
--- | One run. The core of the foundry worker chooses each call right before it runs. 'False', and no call, when the core failed before.
-foundryRun
-  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
-  => m () -> VM Concrete -> SequenceOrigin -> FoundryCore
-  -> [FilePath] -- ^ the start files, if it can be the replay of one
-  -> m Bool
-foundryRun callback vm origin core files = liftIO (beginRun core) >>= \case
-  Nothing -> pure False
-  Just start -> do
-    modify' $ \worker -> worker { startFile = (files !?) =<< start.file }
-    void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core)) origin callback vm $ repeat $ liftIO $ nextCall core
-    liftIO $ endRun core
-    modify' $ \worker -> worker { startFile = Nothing }
-    True <$ noteNumbers core
-
--- | Let the status and the reports see how the core is doing.
-noteNumbers :: (MonadIO m, MonadState WorkerState m) => FoundryCore -> m ()
-noteNumbers core = do
-  numbers <- liftIO $ numbersOf core
-  modify' $ \worker -> worker { coreNumbers = numbers }
 
 -- | Replay the corpus as the first runs of the cores. Each core gets all files,
 -- then every one of them runs in one of the workers, and all learn from it. What

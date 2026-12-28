@@ -14,7 +14,7 @@ import EVM.ABI (AbiValue(..))
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
-import Echidna.Types.Core (CoreKind(..), HowMany, Rules(..), rulesOf)
+import Echidna.Types.Core (CoreKind(..), FoundryRuns, HowMany, Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
@@ -206,6 +206,11 @@ data CampaignConf = CampaignConf
     -- ^ How many of the 'Foundry' workers begin runs at states that earlier runs left
   , foundryKeepsTimeOfReverts :: Bool
     -- ^ Whether the time that a reverted call set stays for the next call of a 'Foundry' worker
+  , foundryBatch :: Int
+    -- ^ So many milliseconds a 'Foundry' worker plays in Rust before it looks here
+    -- again. No key in the config: only tests change it
+  , foundryRuns :: FoundryRuns
+    -- ^ Where the runs of 'Foundry' workers are played
   }
 
 -- | What the core of a foundry worker says about itself.

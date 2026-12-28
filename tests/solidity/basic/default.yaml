@@ -207,6 +207,9 @@ foundrySavedStates: true
 #outlives a reverted call in Foundry is not copied: pranks, mocked calls, the rest of
 #the block
 foundryKeepsTimeOfReverts: false
+#where foundry workers play their sequences: fast for whole ones in Rust, step for each
+#call by itself, both for both and a comparison. See docs/cores.md
+foundryRuns: fast
 # share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null
 cluster: null
 # cluster:

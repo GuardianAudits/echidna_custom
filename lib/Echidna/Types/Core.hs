@@ -157,6 +157,13 @@ switchesOff names rules = foldM switchOff rules names
     Nothing -> Left $ "switchesOff: unknown rule " <> show name <> ", known are "
       <> intercalate ", " (T.unpack . fst <$> switches)
 
+-- | Where the runs of foundry workers are played, for @foundryRuns@
+data FoundryRuns
+  = WholeRuns  -- ^ many at a time in Rust, see "Echidna.FoundryRuns"
+  | StepByStep -- ^ each call comes to Haskell
+  | BothWays   -- ^ both, and what they say is compared
+  deriving (Show, Eq)
+
 -- | How many of the foundry workers do something, for 'foundrySavedStates'
 data HowMany
   = SoManyWorkers Int

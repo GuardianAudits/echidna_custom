@@ -56,7 +56,7 @@ import Echidna.Cluster.Minimizer
 import Echidna.Events (decodeRevertMsg)
 import Echidna.Exec (execTx)
 import Echidna.SymExec.Symbolic (forceBuf, forceWord)
-import Echidna.Test (checkETest)
+import Echidna.Test (checkETest, isAnyAssertion)
 import Echidna.Types.Cluster
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestType(..), TestValue(..))
@@ -86,12 +86,6 @@ byFunction tests = Map.fromList
 -- | To look at a call by this test, which may say more about what is a failure.
 onlyFor :: EchidnaTest -> BreakCollector -> BreakCollector
 onlyFor test collector = collector { handlerTests = byFunction [test] }
-
--- | The one test that looks for assertions in every other call.
-isAnyAssertion :: EchidnaTest -> Bool
-isAnyAssertion test = case test.testType of
-  CallTest name _ -> name == "AssertionFailed(..)"
-  _ -> False
 
 handlerOf :: Tx -> Text
 handlerOf tx = case tx.call of
