@@ -214,7 +214,7 @@ foundrySharesFinds: true
 #transaction on a real chain does that, though as much time can pass there. What else
 #outlives a reverted call in Foundry is not copied: pranks, mocked calls, the rest of
 #the block
-foundryKeepsTimeOfReverts: false
+foundryKeepsTimeOfReverts: true
 #where foundry workers play their sequences: fast for whole ones in Rust, step for each
 #call by itself, both for both and a comparison. See docs/cores.md
 foundryRuns: fast
