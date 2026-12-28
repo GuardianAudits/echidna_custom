@@ -1,8 +1,9 @@
 //! Checks on small contracts that run in a machine.
 
-use crate::Session;
+use crate::{Session, Step, files};
 use alloy_primitives::{Address, Bytes, U256, hex, keccak256};
 use echidna_evm2::{Base, Machine};
+use sha2::{Digest, Sha256};
 use foundry_core::*;
 use std::sync::Arc;
 
@@ -430,4 +431,42 @@ fn the_c_interface_makes_the_same_calls() {
         drop(Box::from_raw(machine));
         drop(Arc::from_raw(base));
     }
+}
+
+/// Forge's own campaign on examples/recorded/src/Shop.sol, 60 runs of 100 calls with seed 1: with the
+/// same start the core makes the same calls, each with the same waits, sender, arguments and ether.
+/// All but the first run begin at saved states. Some calls move the time and revert.
+///
+/// The file has a hash of each run. How it was made is in examples/recorded/fixture.py.
+#[test]
+fn the_calls_are_those_of_forge() {
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    let settings = Settings {
+        depth: 100,
+        max_time_delay: Some(604_800),
+        max_block_delay: Some(60_480),
+        ..Settings::foundry(0, 1)
+    };
+    let start = Start {
+        state: files::state(&json(include_str!("../examples/recorded/state.json"))),
+        build: files::build(&json(include_str!("../examples/recorded/build.json"))),
+        settings,
+        seed: U256::ONE,
+    };
+    let block = echidna_evm2::Block { number: U256::ONE, timestamp: U256::ONE, gas_limit: U256::MAX, ..Default::default() };
+    let mut session = Session::new(start, 31337, block, 1 << 30).unwrap();
+    let mut from_saved = 0;
+    for (number, forge) in include_str!("../examples/recorded/runs.txt").lines().enumerate() {
+        from_saved += session.begin_run().saved_state.is_some() as u32;
+        let mut calls = String::new();
+        while let Some(Step { call, .. }) = session.step() {
+            let [seconds, blocks, value] = [call.wait_seconds, call.wait_blocks, call.value].map(Option::unwrap_or_default);
+            calls += &format!("{seconds} {blocks} {:?} {} {value}\n", call.sender, call.calldata);
+        }
+        session.end_run(true);
+        assert_eq!(calls.lines().count(), 100);
+        assert_eq!(hex::encode(&Sha256::digest(calls)[..8]), forge, "run {number}, counted from 0");
+    }
+    assert!(from_saved > 50, "{from_saved}");
+    assert!(session.unsupported().is_empty());
 }

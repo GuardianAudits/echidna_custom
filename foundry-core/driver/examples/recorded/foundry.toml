@@ -1,0 +1,15 @@
+[profile.default]
+solc_version = "0.8.28"
+evm_version = "cancun"
+optimizer = true
+bytecode_hash = "none"
+cbor_metadata = false
+
+[invariant]
+runs = 60
+depth = 100
+fail_on_revert = false
+corpus_dir = "corpus"
+corpus_gzip = false
+max_time_delay = 604800
+max_block_delay = 60480

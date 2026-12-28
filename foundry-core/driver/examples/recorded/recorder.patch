@@ -1,0 +1,1455 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 8de85c9a1..b7233d2de 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6831,6 +6831,7 @@ dependencies = [
+  "proptest",
+  "rand 0.9.5",
+  "serde",
++ "serde_json",
+  "solar-compiler",
+  "thiserror 2.0.21",
+  "tracing",
+diff --git a/crates/evm/evm/src/executors/corpus.rs b/crates/evm/evm/src/executors/corpus.rs
+index ed548e3e4..8878f34bb 100644
+--- a/crates/evm/evm/src/executors/corpus.rs
++++ b/crates/evm/evm/src/executors/corpus.rs
+@@ -1152,6 +1152,15 @@ pub fn new_sequence(&mut self, test_runner: &mut TestRunner) -> Result<SequenceP
+         Ok(plan)
+     }
+ 
++    /// Sizes for the recorder.
++    pub(crate) fn sizes(&self) -> serde_json::Value {
++        serde_json::json!({
++            "corpus": self.in_memory_corpus.len(),
++            "favored": self.in_memory_corpus.iter().filter(|entry| entry.is_favored).count(),
++            "edges": self.edge_indices.edge_count(),
++        })
++    }
++
+     /// Produces a sequence of freshly generated calls, without replaying or crediting a corpus
+     /// entry: for runs resumed from a state whose prefix corpus entries would replay again.
+     pub fn fresh_sequence(&self, test_runner: &mut TestRunner) -> Result<SequencePlan> {
+@@ -1361,6 +1370,10 @@ fn process_inputs_inner(
+     }
+ 
+     fn insert_corpus_entry(&mut self, corpus: CorpusEntry, insertion_mode: CorpusInsertionMode) {
++        foundry_evm_fuzz::record::event(|| {
++            serde_json::json!({"e": "kept", "sequence": corpus.tx_seq})
++        });
++        foundry_evm_fuzz::record::count("corpus entries", 1);
+         if matches!(insertion_mode, CorpusInsertionMode::Live)
+             && let Some(worker_dir) = &self.worker_dir
+         {
+@@ -1557,6 +1570,7 @@ pub fn seed_from_test_traces<FEN: FoundryEvmNetwork>(
+                 added += 1;
+             }
+         }
++        foundry_evm_fuzz::record::count("cut: entries from unit tests", added);
+ 
+         Ok(added)
+     }
+@@ -1571,6 +1585,7 @@ fn push_observed_sequence(
+         }
+ 
+         let corpus = CorpusEntry::new(tx_seq);
++        foundry_evm_fuzz::record::count("entries from inner calls", 1);
+ 
+         self.insert_corpus_entry(corpus, insertion_mode)
+     }
+@@ -1589,6 +1604,9 @@ fn evict_oldest_corpus(&mut self) -> Result<()> {
+ 
+             trace!(target: "corpus", corpus=%serde_json::to_string(&corpus).unwrap(), "evict corpus");
+ 
++            foundry_evm_fuzz::record::event(|| serde_json::json!({"e": "evict", "index": index}));
++            foundry_evm_fuzz::record::count("evictions", 1);
++
+             // Remove corpus from memory.
+             self.in_memory_corpus.remove(index);
+ 
+diff --git a/crates/evm/evm/src/executors/fuzz/input_to_state.rs b/crates/evm/evm/src/executors/fuzz/input_to_state.rs
+index 52b0feabe..d913718f1 100644
+--- a/crates/evm/evm/src/executors/fuzz/input_to_state.rs
++++ b/crates/evm/evm/src/executors/fuzz/input_to_state.rs
+@@ -15,7 +15,7 @@
+ use evm2::interpreter::op as opcode;
+ use foundry_evm_core::{edgecov::MAX_CMP_OBSERVATIONS_PER_SITE, evm::FoundryEvmNetwork};
+ use foundry_evm_fuzz::{
+-    BasicTxDetails,
++    BasicTxDetails, record,
+     sequence::{SELECTOR_LEN, WordPatch},
+ };
+ use std::collections::BTreeMap;
+@@ -57,6 +57,8 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
+         let mut shifted_calldata = calldata.to_vec();
+         shifted_calldata[offset..offset + 32]
+             .copy_from_slice(&word.wrapping_add(delta).to_be_bytes::<32>());
++        let mut shifted_tx = BasicTxDetails { warp: None, roll: None, ..tx.clone() };
++        shifted_tx.call_details.calldata = shifted_calldata.clone().into();
+         let result = if invariant {
+             // The base run already applied the call's block delay.
+             let mut shifted = BasicTxDetails { warp: None, roll: None, ..tx.clone() };
+@@ -72,13 +74,22 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
+         };
+         // Take the flag even on error, so it does not drop the next probe.
+         if executor.inspector().take_skipped_host_effects() {
++            record::again(&shifted_tx, None);
+             continue;
+         }
+         if let Ok(result) = result
+             && !result.execution_cancelled
+         {
+             let shifted = result.evm_cmp_values.unwrap_or_default();
++            record::again(
++                &shifted_tx,
++                Some(
++                    shifted.iter().map(|c| (c.op1, c.op2, c.pc, c.address, c.opcode)).collect(),
++                ),
++            );
+             patches.extend(solve(base, &shifted, offset, word, delta));
++        } else {
++            record::again(&shifted_tx, None);
+         }
+     }
+     let mut seen = HashSet::<WordPatch>::default();
+@@ -94,15 +105,15 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
+ 
+ /// A `uint`, `int` or `address` head word of a call's arguments.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-struct ValueWord {
++pub(in crate::executors) struct ValueWord {
+     /// Byte offset of the word in the calldata, counting the selector.
+-    offset: usize,
++    pub(in crate::executors) offset: usize,
+     /// The largest value the word can hold.
+-    max: U256,
++    pub(in crate::executors) max: U256,
+ }
+ 
+ /// Returns the `uint`, `int` and `address` head words of `function`'s arguments.
+-fn value_words(function: &Function) -> Vec<ValueWord> {
++pub(in crate::executors) fn value_words(function: &Function) -> Vec<ValueWord> {
+     let mut words = Vec::new();
+     let mut offset = SELECTOR_LEN;
+     for input in &function.inputs {
+@@ -149,7 +160,7 @@ fn push_value_words(ty: &DynSolType, offset: &mut usize, words: &mut Vec<ValueWo
+ /// `word + delta`. Comparisons are matched by site and occurrence, and a site is used only when it
+ /// occurs the same number of times in both logs and stays below the per-site log cap, since a
+ /// capped count is not the number of times the site ran.
+-fn solve(
++pub(in crate::executors) fn solve(
+     base: &[CmpOperands],
+     shifted: &[CmpOperands],
+     offset: usize,
+diff --git a/crates/evm/evm/src/executors/fuzz/mod.rs b/crates/evm/evm/src/executors/fuzz/mod.rs
+index 08b5763b5..f5d2a277d 100644
+--- a/crates/evm/evm/src/executors/fuzz/mod.rs
++++ b/crates/evm/evm/src/executors/fuzz/mod.rs
+@@ -39,7 +39,7 @@
+ };
+ 
+ mod frontier;
+-mod input_to_state;
++pub(super) mod input_to_state;
+ mod types;
+ use frontier::FuzzBranchFrontierArtifact;
+ pub use frontier::{FuzzBranchFrontier, comparison_result};
+diff --git a/crates/evm/evm/src/executors/invariant/mod.rs b/crates/evm/evm/src/executors/invariant/mod.rs
+index e1d761993..2a1d62f8d 100644
+--- a/crates/evm/evm/src/executors/invariant/mod.rs
++++ b/crates/evm/evm/src/executors/invariant/mod.rs
+@@ -44,13 +44,14 @@
+     evm::FoundryEvmNetwork,
+     precompiles::PRECOMPILES,
+ };
+-use foundry_evm_coverage::HitMaps;
++use foundry_evm_coverage::{EdgeCoverage, HitMaps};
+ use foundry_evm_fuzz::{
+     BasicTxDetails, FuzzCase, FuzzFixtures, ObservedCall,
+     invariant::{
+         ArtifactFilters, FuzzRunIdentifiedContracts, InvariantContract, RandomCallGenerator,
+         SenderFilters, TargetedContract, TargetedContracts,
+     },
++    record,
+     sequence::WordPatch,
+     strategies::{EvmFuzzState, FuzzState, TxGenerator, override_call_strat},
+ };
+@@ -84,6 +85,9 @@
+ mod passed;
+ 
+ mod replay;
++
++mod replay_recording;
++pub use replay_recording::recorded_choices_come_out_again;
+ pub use replay::{ReplayErrorResult, replay_error, replay_run};
+ 
+ mod result;
+@@ -836,6 +840,9 @@ pub fn invariant_fuzz(
+             targets_are_updatable: targeted_contracts.is_updatable,
+             initial_handler_failures,
+         };
++        record::event(|| {
++            json!({"e": "campaign", "seed": self.fuzz_seed, "workers": actual_worker_count})
++        });
+         let replay_targets = FuzzRunIdentifiedContracts::new(
+             campaign_seed.targeted_contracts.clone(),
+             campaign_seed.targets_are_updatable,
+@@ -1087,6 +1094,30 @@ fn run_invariant_worker(
+         // Where the next view harvesting window starts; kept across runs so it keeps rotating.
+         let mut view_cursor = 0;
+         let mut snapshots = StateSnapshots::new(config.depth, &executor, worker_count);
++        if record::on() {
++            record::worker(
++                &invariant_test.test_data.branch_runner,
++                &invariant_test.targeted_contracts.targets(),
++                invariant_test.targeted_contracts.is_updatable,
++                &campaign_seed.sender_filters,
++                fuzz_fixtures,
++                json!({
++                    "worker": plan.worker_id,
++                    "workers": worker_count,
++                    "config": config,
++                    "snapshots": snapshots.at_start(&executor),
++                    "sizes": corpus_manager.sizes(),
++                    "values": invariant_test.fuzz_state.with_dictionary(|d| d.values().len()),
++                    "addresses": invariant_test.fuzz_state.with_dictionary(|d| d.addresses().len()),
++                    "extra_cheatcodes": executor.inspector().extra_cheatcode_addresses(),
++                }),
++            );
++            record::count("cut: call override", config.call_override.into());
++            record::count("cut: optimization", invariant_contract.is_optimization().into());
++            record::count("cut: branch frontiers", (frontier_limit > 0).into());
++            record::count("cut: live solver", live_solver.is_some().into());
++            record::count("cut: view values", config.dictionary.include_view_values.into());
++        }
+         campaign_state.sync_handler_failures(&invariant_test.test_data.failures);
+         // Report invariants that already fail in the initial state. Later runs only report
+         // failures that they add.
+@@ -1152,6 +1183,19 @@ fn run_invariant_worker(
+                 corpus_manager.fresh_sequence(&mut invariant_test.test_data.branch_runner)?
+             };
+             let initial_seq = sequence_plan.initial();
++            record::event(|| {
++                json!({
++                    "e": "run",
++                    "depth": run_depth,
++                    "from": snapshots.started_from(),
++                    "prefix": &start.prefix[..],
++                    "source": sequence_plan.source(),
++                    "length": initial_seq.len(),
++                })
++            });
++            record::count("runs", 1);
++            record::count("runs from a saved state", usize::from(!start.prefix.is_empty()));
++            record::call(&initial_seq[0]);
+             let collect_live = live_solver.is_some_and(|solver| solver.lock().unwrap().is_active());
+             let mut frontier_calldata_bytes = if collect_live {
+                 start.prefix.iter().map(|tx| tx.call_details.calldata.len()).sum::<usize>()
+@@ -1273,6 +1317,34 @@ fn run_invariant_worker(
+                             pre_merge_edges_hash = assertion_failure
+                                 .then(|| error::snapshot_edge_fingerprint(call_result))
+                                 .flatten();
++                            if record::on() {
++                                let edges = match &call_result.edge_coverage {
++                                    Some(EdgeCoverage::CollisionFree(hits)) => hits
++                                        .iter()
++                                        .map(|hit| {
++                                            let edge = hit.edge;
++                                            let place = (edge.code_hash, edge.depth, edge.pc);
++                                            (place.0, place.1, place.2, edge.jump_dest, hit.count)
++                                        })
++                                        .collect(),
++                                    Some(_) => {
++                                        record::count("cut: other edge coverage", 1);
++                                        Vec::new()
++                                    }
++                                    None => Vec::new(),
++                                };
++                                record::count(
++                                    "cut: native coverage",
++                                    (call_result.sancov_coverage.is_some()
++                                        || call_result.sancov_cmp_values.is_some())
++                                    .into(),
++                                );
++                                let compared = call_cmp_values
++                                    .iter()
++                                    .map(|c| (c.op1, c.op2, c.pc, c.address, c.opcode))
++                                    .collect();
++                                record::feedback(edges, compared, &call_result.observed_calls);
++                            }
+                             call_new_coverage = corpus_manager.merge_edge_coverage(call_result);
+                             // The call is not committed yet, so its shifted runs see the same
+                             // pre-state. Calls rejected by `vm.assume` are popped, so they are
+@@ -1315,6 +1387,16 @@ fn run_invariant_worker(
+                         CampaignEvent::Check { result, kind, should_check } => {
+                             let mut result =
+                                 result.take().expect("campaign check result is available");
++                            record::did(
++                                result.reverted,
++                                kind == CampaignCallKind::AssumptionRejected,
++                                call_new_coverage,
++                                current_run.inputs.last().and_then(|tx| tx.call_details.value),
++                                &result.result,
++                                &result.logs,
++                                result.state_changeset.account_changes(),
++                                |code_hash| current_run.executor.backend().code_by_hash(code_hash),
++                            );
+                             if kind == CampaignCallKind::AssumptionRejected {
+                                 current_run.inputs.pop();
+                                 current_run.rejects += 1;
+@@ -1444,6 +1526,10 @@ fn run_invariant_worker(
+                             invariant_test.invalidate_metric_key_cache(
+                                 &current_run.created_contracts[created_before..],
+                             );
++                            record::count(
++                                "cut: targets created in a run",
++                                current_run.created_contracts.len() - created_before,
++                            );
+                             current_run
+                                 .fuzz_runs
+                                 .push(FuzzCase { gas: result.gas_used, stipend: result.stipend });
+@@ -1464,6 +1550,14 @@ fn run_invariant_worker(
+                                 )
+                                 .map_err(|error| eyre!(error.to_string()))?;
+                                 run_cancelled = outcome.cancelled;
++                                if record::on() {
++                                    let failures = &invariant_test.test_data.failures;
++                                    for (invariant, _) in &invariant_contract.invariant_fns {
++                                        if failures.has_failure(invariant) {
++                                            record::failed(&invariant.name);
++                                        }
++                                    }
++                                }
+                                 outcome.continues
+                             } else {
+                                 // Sample handler calls between invariant checks too.
+@@ -1478,6 +1572,9 @@ fn run_invariant_worker(
+                                 current_run.save_last_run_inputs = true;
+                             }
+                             if !continues {
++                                // A failure: this call saves no state and no next call is drawn.
++                                record::event(|| json!({"e": "stopped"}));
++                                record::count("cut: runs stopped by a failure", 1);
+                                 if invariant_contract.invariant_fns.len() == 1
+                                     || config.fail_on_revert
+                                 {
+@@ -1511,6 +1608,13 @@ fn run_invariant_worker(
+                                 discarded,
+                                 depth as usize,
+                             )?);
++                            let next = current_run.inputs.last().expect("just pushed");
++                            if depth < run_depth {
++                                record::call(next);
++                            } else {
++                                // Drawn after the last call of the run, and never run.
++                                record::event(|| json!({"e": "unused", "tx": next}));
++                            }
+                         }
+                         CampaignEvent::PostCheck => {
+                             // A complete run ends with the input generated after its last call,
+@@ -1668,6 +1772,14 @@ fn run_invariant_worker(
+             );
+             current_run.drop_corpus_payloads();
+             invariant_test.end_run(current_run, gas_report_samples);
++            record::event(|| {
++                json!({
++                    "e": "end",
++                    "sizes": corpus_manager.sizes(),
++                    "snapshots": snapshots.len(),
++                    "values": invariant_test.fuzz_state.with_dictionary(|d| d.values().len()),
++                })
++            });
+             runs += 1;
+             let total_runs = campaign_state.increment_runs();
+             debug_assert!(
+@@ -1739,6 +1851,7 @@ fn run_invariant_worker(
+             }
+         }
+ 
++        record::finish();
+         trace!(?fuzz_fixtures);
+         invariant_test.fuzz_state.log_stats();
+ 
+diff --git a/crates/evm/evm/src/executors/invariant/replay_recording.rs b/crates/evm/evm/src/executors/invariant/replay_recording.rs
+new file mode 100644
+index 000000000..a5cf34de9
+--- /dev/null
++++ b/crates/evm/evm/src/executors/invariant/replay_recording.rs
+@@ -0,0 +1,490 @@
++//! Proves that a recording is complete: Foundry's own classes, fed with nothing but the recording,
++//! make every recorded choice again. No contract is executed.
++//!
++//! `FUZZ_REPLAY=<recording> forge` runs it. It is no unit test, so that the classes are the very ones
++//! of the forge that made the recording. The loop follows `run_invariant_worker` step by step.
++
++use super::*;
++use crate::executors::{
++    ExecutorBuilder, RawCallResult, default_env,
++    corpus::{WorkerCorpus, WorkerCorpusSeed},
++    fuzz::input_to_state::{solve, value_words},
++    worker_seed,
++};
++use alloy_dyn_abi::DynSolType;
++use alloy_json_abi::JsonAbi;
++use alloy_primitives::{B256, Log};
++use evm2::{
++    bytecode::Bytecode,
++    evm::{AccountChanges, AccountInfo, InMemoryDB, StorageOverlay},
++};
++use foundry_evm_core::{backend::Backend, evm::EthEvmNetwork};
++use foundry_evm_coverage::{EdgeCovHit, EdgeKey};
++use foundry_evm_fuzz::{
++    CallDetails, LiteralMaps,
++    sequence::SequenceGenerator,
++    strategies::LiteralsDictionary,
++};
++use std::{
++    collections::VecDeque,
++    fs::File,
++    io::{BufRead, BufReader},
++};
++
++type Compared = crate::inspectors::CmpOperands;
++
++/// Reads a value whose type the field of the caller decides.
++fn get<T: serde::de::DeserializeOwned>(value: &Value) -> T {
++    serde_json::from_value(value.clone()).unwrap_or_else(|error| panic!("{error}: {value}"))
++}
++
++struct Recording {
++    lines: std::io::Lines<BufReader<File>>,
++    next: Option<Value>,
++    hashes: Vec<B256>,
++    codes: Map<B256, Bytecode>,
++    last: VecDeque<String>,
++}
++
++impl Recording {
++    fn open(path: &str) -> Self {
++        let lines = BufReader::with_capacity(1 << 20, File::open(path).unwrap()).lines();
++        let (hashes, codes, last) = Default::default();
++        let mut this = Self { lines, next: None, hashes, codes, last };
++        this.advance();
++        this
++    }
++
++    /// Moves to the next event. Tables of hashes and codes are filled on the way.
++    fn advance(&mut self) {
++        loop {
++            let Some(line) = self.lines.next() else {
++                self.next = None;
++                return;
++            };
++            let line = line.unwrap();
++            let event: Value = serde_json::from_str(&line).unwrap();
++            match event["e"].as_str().unwrap() {
++                "hash" => self.hashes.push(get(&event["hash"])),
++                "code" => self.add_code(get(&event["hash"]), get(&event["code"])),
++                _ => {
++                    self.last.push_back(line.chars().take(600).collect());
++                    if self.last.len() > 10 {
++                        self.last.pop_front();
++                    }
++                    self.next = Some(event);
++                    return;
++                }
++            }
++        }
++    }
++
++    fn add_code(&mut self, hash: B256, code: Bytes) {
++        self.codes.insert(hash, Bytecode::new_raw(code));
++    }
++
++    fn is(&self, event: &str) -> bool {
++        self.next.as_ref().is_some_and(|next| next["e"] == event)
++    }
++
++    fn take(&mut self, event: &str) -> Value {
++        assert!(self.is(event), "expected {event:?}, last events:\n{}", self.tail());
++        let taken = self.next.take().unwrap();
++        self.advance();
++        taken
++    }
++
++    fn take_all(&mut self, event: &str) -> Vec<Value> {
++        let mut taken = Vec::new();
++        while self.is(event) {
++            taken.push(self.take(event));
++        }
++        taken
++    }
++
++    fn tail(&self) -> String {
++        self.last.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
++    }
++
++    fn compared(value: &Value) -> Vec<Compared> {
++        get::<Vec<(U256, U256, usize, Address, u8)>>(value)
++            .into_iter()
++            .map(|(op1, op2, pc, address, opcode)| Compared { op1, op2, pc, address, opcode })
++            .collect()
++    }
++}
++
++/// One loaded account with everything that `AccountChanges` points to.
++struct Loaded {
++    address: Address,
++    info: Option<AccountInfo>,
++    new_code: Option<(B256, Bytecode)>,
++    created: bool,
++    storage: StorageOverlay,
++    writes: Vec<(U256, U256, U256)>,
++}
++
++impl Loaded {
++    fn read(rec: &mut Recording, value: &Value) -> Self {
++        type Slots = Vec<(U256, U256, U256)>;
++        let (address, hash, code, created, slots) =
++            get::<(Address, Option<usize>, Option<Bytes>, bool, Slots)>(value);
++        let hash = hash.map(|hash| rec.hashes[hash]);
++        let new_code = code.map(|code| {
++            let hash = hash.expect("an account with new code exists");
++            rec.add_code(hash, code);
++            (hash, rec.codes[&hash].clone())
++        });
++        let mut storage = StorageOverlay::default();
++        for (key, before, after) in &slots {
++            let slot = storage.slots.entry(*key).or_default();
++            slot.value.original = *before;
++            slot.value.current = *after;
++        }
++        let info = hash.map(|code_hash| AccountInfo { code_hash, ..Default::default() });
++        Self { address, info, new_code, created, storage, writes: slots }
++    }
++
++    fn changes(&self) -> AccountChanges<'_> {
++        AccountChanges {
++            address: self.address,
++            original: None,
++            current: self.info.as_ref(),
++            created: self.created,
++            selfdestructed: false,
++            touched: true,
++            code: self.new_code.as_ref().map(|(hash, code)| (*hash, code)),
++            storage: &self.storage,
++        }
++    }
++}
++
++/// Panics at the first choice that differs from the recording.
++pub fn recorded_choices_come_out_again(path: &str) {
++    let rec = &mut Recording::open(path);
++
++    // ---- the start: what `build_fuzz_state`, `invariant_fuzz` and `prepare_worker` do ----
++    let state = rec.take("state");
++    let campaign = rec.take("campaign");
++    let worker = rec.take("worker");
++    let more = &worker["more"];
++    let mut config: InvariantConfig = get(&more["config"]);
++    let corpus_dir = std::env::temp_dir().join(format!("fuzz-replay-{}", std::process::id()));
++    assert!(config.corpus.corpus_dir.is_some(), "recorded without a corpus");
++    config.corpus.corpus_dir = Some(corpus_dir.clone());
++    let (worker_id, workers) = (get::<u32>(&more["worker"]), get::<usize>(&more["workers"]));
++
++    let mut db = InMemoryDB::default();
++    // Never runs anything; it holds the state whose slots are counted for the saved states.
++    let env = default_env::<EthEvmNetwork>();
++    let backend = Backend::spawn(None, env).unwrap();
++    let mut executor = ExecutorBuilder::<EthEvmNetwork>::default().build(
++        env,
++        Default::default(),
++        backend,
++        Default::default(),
++    );
++    for account in state["accounts"].as_array().unwrap() {
++        let address: Address = get(&account["address"]);
++        if account["listed"] == true {
++            let info = (account["exists"] == true).then(|| {
++                let code_hash = get(&account["hash"]);
++                let code = get::<Option<Bytes>>(&account["code"]).map(Bytecode::new_raw);
++                if let Some(code) = &code {
++                    rec.codes.insert(code_hash, code.clone());
++                }
++                AccountInfo {
++                    nonce: get(&account["nonce"]),
++                    balance: get(&account["balance"]),
++                    code_hash,
++                    code,
++                    ..Default::default()
++                }
++            });
++            db.cache.accounts.insert(address, info);
++        }
++        for (key, value) in get::<Vec<(U256, U256)>>(&account["slots"]) {
++            db.insert_account_storage(&address, &key, &value);
++            executor.backend_mut().insert_account_storage(address, key, value);
++        }
++    }
++    let words = get::<Map<String, Vec<B256>>>(&state["words"])
++        .into_iter()
++        .map(|(ty, words)| (ty.parse::<DynSolType>().unwrap(), words.into_iter().collect()))
++        .collect();
++    let literals = LiteralsDictionary::from_maps(LiteralMaps {
++        words,
++        strings: get::<Vec<String>>(&state["strings"]).into_iter().collect(),
++        bytes: get::<Vec<Bytes>>(&state["bytes"]).into_iter().collect(),
++    });
++    let libraries: Vec<Address> = get(&state["libraries"]);
++    let fuzz_state = EvmFuzzState::new(&libraries, &db, config.dictionary, Some(&literals)).into_invariant();
++    let values = || fuzz_state.with_dictionary(|dictionary| dictionary.values().len());
++    assert_eq!(json!(values()), more["values"], "values of the dictionary at the start");
++
++    let mut targets = TargetedContracts::new();
++    for target in worker["targets"].as_array().unwrap() {
++        let abi: JsonAbi = get(&target["abi"]);
++        let mut contract = TargetedContract::new(get(&target["name"]), abi);
++        contract.add_selectors(get::<Vec<Selector>>(&target["only"]), false).unwrap();
++        contract.add_selectors(get::<Vec<Selector>>(&target["never"]), true).unwrap();
++        targets.insert(get(&target["address"]), contract);
++    }
++    let targets = FuzzRunIdentifiedContracts::new(targets, false);
++    let fixtures = worker["fixtures"].as_array().unwrap().iter().map(|fixture| {
++        let (name, ty, value) = get::<(String, String, Bytes)>(fixture);
++        (name, ty.parse::<DynSolType>().unwrap().abi_decode(&value).unwrap())
++    });
++    let fixtures = FuzzFixtures::new(fixtures.collect());
++    let senders = SenderFilters {
++        targeted: get(&worker["senders"]),
++        excluded: get(&worker["excluded_senders"]),
++    };
++    let generator = TxGenerator::invariant(
++        fuzz_state.clone(),
++        senders.clone(),
++        targets.clone(),
++        config.clone(),
++        fixtures.clone(),
++    );
++    let generator = SequenceGenerator::invariant_with_fixtures(
++        generator,
++        fuzz_state.clone(),
++        fixtures.clone(),
++        targets.clone(),
++        &config.corpus,
++    )
++    .unwrap();
++    let mut corpus = WorkerCorpus::from_seed(
++        worker_id as usize,
++        config.corpus.clone(),
++        generator,
++        WorkerCorpusSeed::default(),
++    )
++    .unwrap();
++    assert_eq!(corpus.sizes(), more["sizes"], "the recording starts with an empty corpus");
++    let mut snapshots = StateSnapshots::new(config.depth, &executor, workers);
++    assert_eq!(
++        snapshots.at_start(&executor)["cardinality"], more["snapshots"]["cardinality"],
++        "slots that count as mapping entries"
++    );
++    let seed = worker_seed(get(&campaign["seed"]), worker_id).to_be_bytes::<32>();
++    let mut runner = TestRunner::new_with_rng(
++        proptest::test_runner::Config {
++            cases: config.runs,
++            max_global_rejects: config.max_assume_rejects,
++            max_shrink_iters: 0,
++            ..Default::default()
++        },
++        TestRng::from_seed(RngAlgorithm::ChaCha, &seed),
++    );
++    assert_eq!(record::runner_settings(&runner), worker["runner"].as_str().unwrap());
++    let collect_cmp = invariant_worker_collects_evm_cmp_log(&config, worker_id, workers);
++
++    // ---- the runs ----
++    let (mut runs, mut calls) = (0, 0);
++    while !rec.is("counters") {
++        let run_depth = invariant_run_depth(&config, &mut runner);
++        let start = snapshots.start(&mut runner, &executor);
++        let plan = if start.prefix.is_empty() {
++            corpus.new_sequence(&mut runner).unwrap()
++        } else {
++            corpus.fresh_sequence(&mut runner).unwrap()
++        };
++        rec.take_all("evict");
++        let run = rec.take("run");
++        let place = format!("run {runs}, call {calls}");
++        assert_eq!(json!(run_depth), run["depth"], "{place}: length");
++        assert_eq!(json!(snapshots.started_from()), run["from"], "{place}: start state");
++        assert_eq!(json!(&start.prefix[..]), run["prefix"], "{place}: way to the start state");
++        assert_eq!(json!(plan.source()), run["source"], "{place}: corpus entry");
++        assert_eq!(json!(plan.initial().len()), run["length"], "{place}: length of the plan");
++
++        let mut inputs = start.prefix.to_vec();
++        let mut cmp_seq = vec![Vec::new(); inputs.len()];
++        let mut patch_seq = vec![Vec::new(); inputs.len()];
++        inputs.push(plan.initial()[0].clone());
++        let mut corpus_run = Option::<RecordedCallSequence>::None;
++        let mut observed_entries = Vec::<(Vec<ObservedCall>, BasicTxDetails)>::new();
++        let (mut depth, mut coverage_prefix_len) = (0, 0);
++        let (mut accepted, mut reverts, mut run_new_coverage) = (0, 0, false);
++        while depth < run_depth {
++            let mut tx = inputs.last().unwrap().clone();
++            let recorded: BasicTxDetails = get(&rec.take("call")["tx"]);
++            assert_eq!(
++                tx, recorded,
++                "run {runs}, depth {depth}, call {calls}: another call; last events:\n{}",
++                rec.tail()
++            );
++            calls += 1;
++            let reruns = rec.take_all("again");
++            let did = rec.take("did");
++            let (reverted, rejected) = (did["reverted"] == true, did["rejected"] == true);
++
++            // The sequence keeps the amount really paid, campaign.rs:229-236.
++            tx.call_details.value = get(&did["sent"]);
++            inputs.last_mut().unwrap().call_details.value = tx.call_details.value;
++
++            // Coverage and compared values, mod.rs:1267-1312.
++            let hits = get::<Vec<(usize, Option<usize>, usize, U256, u8)>>(&did["edges"])
++                .into_iter()
++                .map(|(hash, depth, pc, jump_dest, count)| EdgeCovHit {
++                    edge: EdgeKey { code_hash: rec.hashes[hash], depth, pc, jump_dest },
++                    count,
++                })
++                .collect();
++            let mut raw = RawCallResult::<EthEvmNetwork> {
++                edge_coverage: Some(EdgeCoverage::CollisionFree(hits)),
++                ..Default::default()
++            };
++            let new_coverage = corpus.merge_edge_coverage(&mut raw);
++            assert_eq!(json!(new_coverage), did["new"], "call {calls}: new coverage");
++            run_new_coverage |= new_coverage;
++            let compared = Recording::compared(&did["compared"]);
++            let function = targets.targets().fuzzed_artifacts(&tx).1.cloned();
++            let mut patches = Vec::new();
++            if new_coverage
++                && !rejected
++                && collect_cmp
++                && !compared.is_empty()
++                && let Some(function) = function
++            {
++                // `input_to_state_patches`, with the recorded shifted runs.
++                let mut reruns = reruns.iter();
++                for word in value_words(&function).iter().take(16) {
++                    let calldata = &tx.call_details.calldata;
++                    let Some(bytes) = calldata.get(word.offset..word.offset + 32) else { break };
++                    let before = U256::from_be_slice(bytes);
++                    let delta = if before == word.max { U256::MAX } else { U256::ONE };
++                    let mut shifted = BasicTxDetails { warp: None, roll: None, ..tx.clone() };
++                    let mut bytes = calldata.to_vec();
++                    bytes[word.offset..word.offset + 32]
++                        .copy_from_slice(&before.wrapping_add(delta).to_be_bytes::<32>());
++                    shifted.call_details = CallDetails { calldata: bytes.into(), ..shifted.call_details };
++                    let rerun = reruns.next().expect("a shifted run is missing");
++                    assert_eq!(json!(shifted), rerun["tx"], "call {calls}: shifted run");
++                    if !rerun["compared"].is_null() {
++                        let moved = Recording::compared(&rerun["compared"]);
++                        patches.extend(solve(&compared, &moved, word.offset, before, delta));
++                    }
++                }
++                assert!(reruns.next().is_none(), "call {calls}: a shifted run too many");
++                let mut seen = HashSet::new();
++                patches.retain(|patch| seen.insert(*patch));
++            } else {
++                assert!(reruns.is_empty(), "call {calls}: shifted runs without a reason");
++            }
++            let observed = get::<Vec<(u32, Address, Address, Bytes, Option<U256>)>>(&did["inner"])
++                .into_iter()
++                .map(|(depth, caller, target, calldata, value)| ObservedCall {
++                    depth,
++                    caller,
++                    target,
++                    calldata,
++                    value,
++                })
++                .collect::<Vec<_>>();
++            if new_coverage && !observed.is_empty() {
++                observed_entries.push((observed, tx.clone()));
++            }
++
++            if rejected {
++                inputs.pop();
++            } else {
++                // What is kept for the corpus, mod.rs:1360-1400.
++                let preserve_revert = config.has_delay();
++                if let Some(corpus_run) = &mut corpus_run {
++                    if !reverted || preserve_revert || new_coverage {
++                        corpus_run.inputs.push(tx.clone());
++                        corpus_run.cmp_seq.push(compared);
++                        corpus_run.patch_seq.push(patches);
++                    }
++                } else if reverted && !preserve_revert && new_coverage {
++                    let mut corpus_history = RecordedCallSequence {
++                        inputs: inputs.clone(),
++                        cmp_seq: std::mem::take(&mut cmp_seq),
++                        patch_seq: std::mem::take(&mut patch_seq),
++                    };
++                    corpus_history.cmp_seq.push(compared);
++                    corpus_history.patch_seq.push(patches);
++                    corpus_run = Some(corpus_history);
++                } else if !reverted || preserve_revert {
++                    cmp_seq.push(compared);
++                    patch_seq.push(patches);
++                }
++                if new_coverage {
++                    coverage_prefix_len =
++                        corpus_run.as_ref().map_or(inputs.len(), |history| history.inputs.len());
++                }
++                accepted += 1;
++                reverts += u64::from(reverted);
++                let loaded = did["loaded"].as_array().unwrap();
++                let loaded = loaded.iter().map(|l| Loaded::read(rec, l)).collect::<Vec<_>>();
++                let mut saved = false;
++                if reverted {
++                    if !preserve_revert {
++                        inputs.pop();
++                    }
++                } else {
++                    // `collect_data`, mod.rs:2373-2398.
++                    let logs = get::<Vec<(Address, Vec<B256>, Bytes)>>(&did["logs"])
++                        .into_iter()
++                        .map(|(address, topics, data)| Log::new(address, topics, data).unwrap())
++                        .collect::<Vec<_>>();
++                    fuzz_state.collect_values_from_call(
++                        &targets,
++                        &tx,
++                        &get(&did["output"]),
++                        &logs,
++                        loaded.iter().map(Loaded::changes).filter(|changes| {
++                            changes.address != tx.sender
++                                || changes.current.is_some_and(|info| !info.is_empty_code_hash())
++                        }),
++                        |hash| Ok(rec.codes.get(&hash).expect("code is recorded").clone()),
++                        run_depth,
++                    );
++                    let novel = snapshots
++                        .observe_writes(loaded.iter().map(|l| (l.address, l.writes.iter().copied())));
++                    saved = !novel.is_empty() && inputs.len() <= config.depth as usize * 4;
++                    snapshots.capture(&executor, &inputs, novel);
++                }
++                assert_eq!(rec.is("saved"), saved, "call {calls}: a state saved or not");
++                rec.take_all("saved");
++                depth += 1;
++            }
++            let next = plan.next(&mut runner, rejected, depth as usize).unwrap();
++            inputs.push(next);
++        }
++        let unused: BasicTxDetails = get(&rec.take("unused")["tx"]);
++        assert_eq!(inputs.pop().unwrap(), unused, "run {runs}: the call that never runs");
++
++        // ---- the end of a run, mod.rs:1590-1664 ----
++        for (observed, parent) in observed_entries {
++            corpus.hoist_observed_calls(&observed, &parent, &targets, &senders, CorpusInsertionMode::Live);
++        }
++        let (mut kept, mut kept_cmp, mut kept_patches) = match &corpus_run {
++            Some(history) => (&history.inputs[..], &history.cmp_seq[..], &history.patch_seq[..]),
++            None => (&inputs[..], &cmp_seq[..], &patch_seq[..]),
++        };
++        if run_new_coverage {
++            kept = &kept[..coverage_prefix_len];
++            kept_cmp = &kept_cmp[..coverage_prefix_len];
++            kept_patches = &kept_patches[..coverage_prefix_len];
++        }
++        corpus.process_inputs(kept, kept_cmp, kept_patches, run_new_coverage, None);
++        let recorded = rec.take_all("kept");
++        if run_new_coverage && !kept.is_empty() {
++            assert_eq!(recorded.last().unwrap()["sequence"], json!(kept), "run {runs}: kept");
++        }
++        snapshots.finish_run(run_new_coverage, accepted, reverts);
++        fuzz_state.revert();
++        let end = rec.take("end");
++        assert_eq!(corpus.sizes(), end["sizes"], "run {runs}: corpus");
++        assert_eq!(json!(snapshots.len()), end["snapshots"], "run {runs}: saved states");
++        assert_eq!(json!(values()), end["values"], "run {runs}: values");
++        runs += 1;
++    }
++    let _ = std::fs::remove_dir_all(corpus_dir);
++    println!("{runs} runs, {calls} calls: every recorded choice came out again");
++    println!("{}", rec.take("counters"));
++}
+diff --git a/crates/evm/evm/src/executors/invariant/snapshot.rs b/crates/evm/evm/src/executors/invariant/snapshot.rs
+index 38bf01c6f..f70565584 100644
+--- a/crates/evm/evm/src/executors/invariant/snapshot.rs
++++ b/crates/evm/evm/src/executors/invariant/snapshot.rs
+@@ -182,6 +182,26 @@ pub(super) fn new(depth: u32, setup: &Executor<FEN>, workers: usize) -> Self {
+         }
+     }
+ 
++    /// Index of the snapshot the current run started from, for the recorder.
++    pub(super) const fn started_from(&self) -> Option<usize> {
++        match self.current {
++            Start::Setup => None,
++            Start::Snapshot(index) => Some(index),
++        }
++    }
++
++    /// What the recorder writes at the start: nonzero computed slots per contract, slots in all.
++    pub(super) fn at_start(&self, setup: &Executor<FEN>) -> serde_json::Value {
++        let mut cardinality = self.setup_cardinality.iter().collect::<Vec<_>>();
++        cardinality.sort_unstable();
++        serde_json::json!({"cardinality": cardinality, "slots": storage_slots(setup)})
++    }
++
++    /// Number of snapshots, for the recorder.
++    pub(super) const fn len(&self) -> usize {
++        self.snapshots.len()
++    }
++
+     fn rarity(&self, snapshot: &Snapshot<FEN>) -> f64 {
+         snapshot
+             .features
+@@ -266,7 +286,7 @@ pub(super) fn observe(&mut self, changeset: &PendingState) -> Vec<u64> {
+     }
+ 
+     /// Compresses each account's `(slot, original, present)` storage writes into features.
+-    fn observe_writes(
++    pub(super) fn observe_writes(
+         &mut self,
+         changeset: impl IntoIterator<Item = (Address, impl IntoIterator<Item = (U256, U256, U256)>)>,
+     ) -> Vec<u64> {
+@@ -344,6 +364,7 @@ pub(super) fn capture(
+             return;
+         }
+         let slots = storage_slots(executor);
++        let mut dropped = Vec::new();
+         let mut total = self.snapshots.iter().map(|snapshot| snapshot.slots).sum::<usize>();
+         // Evict the weakest snapshots, except the one the current run started from, until the new
+         // one fits the pool and its slot budget.
+@@ -365,12 +386,17 @@ pub(super) fn capture(
+                 break;
+             };
+             total -= self.snapshots.remove(weakest).slots;
++            dropped.push(weakest);
+             if let Start::Snapshot(index) = &mut self.current
+                 && *index > weakest
+             {
+                 *index -= 1;
+             }
+         }
++        foundry_evm_fuzz::record::event(
++            || serde_json::json!({"e": "saved", "dropped": dropped, "slots": slots}),
++        );
++        foundry_evm_fuzz::record::count("saved states", 1);
+         self.snapshots.push(Snapshot {
+             executor: executor.clone(),
+             prefix: Arc::from(inputs),
+diff --git a/crates/evm/evm/src/executors/mod.rs b/crates/evm/evm/src/executors/mod.rs
+index a75db2e01..47cc6bf3b 100644
+--- a/crates/evm/evm/src/executors/mod.rs
++++ b/crates/evm/evm/src/executors/mod.rs
+@@ -1304,7 +1304,6 @@ fn execute<FEN: FoundryEvmNetwork>(
+ }
+ 
+ /// Returns the default environment of `FEN`.
+-#[cfg(test)]
+ pub(crate) fn default_env<FEN: FoundryEvmNetwork>() -> EvmEnvFor<FEN> {
+     let spec = SpecFor::<FEN>::default();
+     let chain_id = foundry_common::DEV_CHAIN_ID;
+@@ -1522,7 +1521,6 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
+     pub unrepeatable: bool,
+ }
+ 
+-#[cfg(test)]
+ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
+     fn default() -> Self {
+         Self {
+diff --git a/crates/evm/fuzz/Cargo.toml b/crates/evm/fuzz/Cargo.toml
+index f55871802..2d18adb88 100644
+--- a/crates/evm/fuzz/Cargo.toml
++++ b/crates/evm/fuzz/Cargo.toml
+@@ -40,6 +40,7 @@ parking_lot.workspace = true
+ proptest.workspace = true
+ rand.workspace = true
+ serde.workspace = true
++serde_json.workspace = true
+ thiserror.workspace = true
+ tracing.workspace = true
+ 
+diff --git a/crates/evm/fuzz/src/lib.rs b/crates/evm/fuzz/src/lib.rs
+index a8278de3f..f50f71384 100644
+--- a/crates/evm/fuzz/src/lib.rs
++++ b/crates/evm/fuzz/src/lib.rs
+@@ -28,6 +28,7 @@
+ pub use error::FuzzError;
+ 
+ pub mod invariant;
++pub mod record;
+ pub mod sequence;
+ pub mod strategies;
+ pub use strategies::LiteralMaps;
+diff --git a/crates/evm/fuzz/src/record.rs b/crates/evm/fuzz/src/record.rs
+new file mode 100644
+index 000000000..438bd376f
+--- /dev/null
++++ b/crates/evm/fuzz/src/record.rs
+@@ -0,0 +1,358 @@
++//! Writes down everything that the choice of the next call depends on, and every choice made.
++//!
++//! Switched on by the environment variable `FUZZ_RECORD=<file>`; without it every function here
++//! returns at once. The recorder only writes: it draws no random number and changes no value.
++//! With `FUZZ_RECORD_ONLY=<event>,<event>` other events are left out, to measure long campaigns.
++//! One JSON object per line, `e` names the event. Made for one worker and one invariant campaign.
++
++use crate::{
++    BasicTxDetails, FuzzFixtures, ObservedCall,
++    invariant::{SenderFilters, TargetedContracts},
++    strategies::LiteralsDictionary,
++};
++use alloy_primitives::{Address, B256, Bytes, Log, U256, hex, map::HashSet};
++use evm2::{
++    bytecode::Bytecode,
++    evm::{AccountChanges, CacheDB, DbResult},
++};
++use proptest::test_runner::TestRunner;
++use serde_json::{Value, json};
++use std::{
++    collections::{BTreeMap, BTreeSet},
++    fs::File,
++    io::{BufWriter, Write},
++    sync::{Mutex, MutexGuard, OnceLock},
++};
++
++struct Recorder {
++    file: BufWriter<File>,
++    /// Events to write; empty: all.
++    only: Vec<String>,
++    /// Broken invariants, by name.
++    failed: BTreeSet<String>,
++    /// Hashes whose code was written, or that have no code.
++    known_code: HashSet<B256>,
++    /// Hashes get a number when they are first written.
++    hashes: BTreeMap<B256, usize>,
++    /// The first half of the record of the running call, see [`feedback`].
++    call: Value,
++    in_call: bool,
++    counters: BTreeMap<&'static str, u64>,
++}
++
++static RECORDER: OnceLock<Option<Mutex<Recorder>>> = OnceLock::new();
++
++fn recorder() -> Option<MutexGuard<'static, Recorder>> {
++    RECORDER
++        .get_or_init(|| {
++            let path = std::env::var_os("FUZZ_RECORD")?;
++            let only = std::env::var("FUZZ_RECORD_ONLY").unwrap_or_default();
++            Some(Mutex::new(Recorder {
++                only: only.split(',').filter(|e| !e.is_empty()).map(Into::into).collect(),
++                failed: BTreeSet::new(),
++                file: BufWriter::with_capacity(1 << 20, File::create(path).expect("FUZZ_RECORD")),
++                known_code: HashSet::default(),
++                hashes: BTreeMap::new(),
++                call: Value::Null,
++                in_call: false,
++                counters: BTreeMap::new(),
++            }))
++        })
++        .as_ref()
++        .map(|recorder| recorder.lock().unwrap())
++}
++
++impl Recorder {
++    fn write(&mut self, mut event: Value) {
++        if !self.only.is_empty() && !self.only.iter().any(|only| event["e"] == **only) {
++            return;
++        }
++        // Several workers write to one file; each runs on its own thread.
++        if std::env::var_os("FUZZ_RECORD_THREADS").is_some() {
++            event["t"] = json!(format!("{:?}", std::thread::current().id()));
++        }
++        serde_json::to_writer(&mut self.file, &event).expect("write the recording");
++        self.file.write_all(b"\n").expect("write the recording");
++    }
++
++    /// The number of `hash`. Writes the hash the first time.
++    fn hash(&mut self, hash: B256) -> usize {
++        if let Some(number) = self.hashes.get(&hash) {
++            return *number;
++        }
++        let number = self.hashes.len();
++        self.hashes.insert(hash, number);
++        self.write(json!({"e": "hash", "n": number, "hash": hash}));
++        number
++    }
++
++    fn count(&mut self, what: &'static str, by: u64) {
++        *self.counters.entry(what).or_default() += by;
++    }
++
++    fn compared(values: &[(U256, U256, usize, Address, u8)]) -> Value {
++        json!(values)
++    }
++}
++
++/// Whether anything is written.
++pub fn on() -> bool {
++    recorder().is_some()
++}
++
++/// Adds `by` to a counter that is written at the end.
++pub fn count(what: &'static str, by: usize) {
++    if by > 0
++        && let Some(mut rec) = recorder()
++    {
++        rec.count(what, by as u64);
++    }
++}
++
++/// Writes any event.
++pub fn event(event: impl FnOnce() -> Value) {
++    if let Some(mut rec) = recorder() {
++        rec.write(event());
++    }
++}
++
++/// The state given to `EvmFuzzState::new`.
++pub fn state<DB>(libraries: &[Address], db: &CacheDB<DB>, literals: &LiteralsDictionary) {
++    let Some(mut rec) = recorder() else { return };
++    let cache = &db.cache;
++    let mut addresses =
++        cache.accounts.keys().chain(cache.storage.keys()).copied().collect::<Vec<_>>();
++    addresses.sort_unstable();
++    addresses.dedup();
++    let mut accounts = Vec::new();
++    for address in addresses {
++        let entry = cache.accounts.get(&address);
++        let info = entry.and_then(|info| info.as_ref());
++        let code = info.and_then(|info| {
++            info.code.as_ref().or_else(|| cache.contracts.get(&info.code_hash))
++        });
++        let mut slots = cache
++            .storage
++            .get(&address)
++            .map(|storage| storage.slots.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>())
++            .unwrap_or_default();
++        slots.sort_unstable();
++        if let Some(info) = info
++            && code.is_some()
++        {
++            rec.known_code.insert(info.code_hash);
++        }
++        accounts.push(json!({
++            "address": address,
++            "listed": entry.is_some(),
++            "exists": info.is_some(),
++            "nonce": info.map(|info| info.nonce),
++            "balance": info.map(|info| info.balance),
++            "hash": info.map(|info| info.code_hash),
++            "code": code.map(|code| hex::encode_prefixed(code.original_byte_slice())),
++            "slots": slots,
++        }));
++    }
++    let literals = literals.get();
++    let words = literals
++        .words
++        .iter()
++        .map(|(ty, words)| (ty.to_string(), words.iter().copied().collect::<Vec<_>>()))
++        .collect::<BTreeMap<_, _>>();
++    rec.write(json!({
++        "e": "state",
++        "libraries": libraries,
++        "accounts": accounts,
++        "words": words,
++        "strings": literals.strings.iter().collect::<Vec<_>>(),
++        "bytes": literals.bytes.iter().collect::<Vec<_>>(),
++    }));
++}
++
++/// The settings of the generator as text, without the address of a function in them: it is another
++/// one in each process.
++pub fn runner_settings(runner: &TestRunner) -> String {
++    let all = format!("{:?}", runner.config());
++    let (before, rest) = all.split_once("result_cache: ").expect("a known setting");
++    format!("{before}{}", rest.split_once(", ").expect("a known setting").1)
++}
++
++/// What a worker starts with. `more` holds what only the caller knows.
++pub fn worker(
++    runner: &TestRunner,
++    targets: &TargetedContracts,
++    targets_can_grow: bool,
++    senders: &SenderFilters,
++    fixtures: &FuzzFixtures,
++    more: Value,
++) {
++    let Some(mut rec) = recorder() else { return };
++    let selectors = |functions: &[alloy_json_abi::Function]| {
++        functions.iter().map(|f| hex::encode_prefixed(f.selector())).collect::<Vec<_>>()
++    };
++    let enums = |contract: &crate::invariant::TargetedContract| {
++        contract
++            .abi_fuzzed_functions()
++            .flat_map(|f| &f.inputs)
++            .filter(|input| crate::strategies::has_known_enum(input, fixtures))
++            .count()
++    };
++    let mut enum_inputs = 0;
++    let mut layouts = 0;
++    let targets = targets
++        .iter()
++        .map(|(address, contract)| {
++            enum_inputs += enums(contract);
++            layouts += usize::from(contract.storage_layout.is_some());
++            json!({
++                "address": address,
++                "name": contract.identifier,
++                "abi": contract.abi,
++                "only": selectors(&contract.targeted_functions),
++                "never": selectors(&contract.excluded_functions),
++            })
++        })
++        .collect::<Vec<_>>();
++    let mut fixtures = fixtures
++        .inner
++        .iter()
++        .map(|(name, value)| {
++            let ty = value.as_type().map(|ty| ty.to_string());
++            json!([name, ty, hex::encode_prefixed(value.abi_encode())])
++        })
++        .collect::<Vec<_>>();
++    fixtures.sort_by_key(|fixture| fixture[0].to_string());
++    // Parts that the module does not have; each must be zero in a recording used for it.
++    rec.count("cut: enum inputs with known bounds", enum_inputs as u64);
++    rec.count("cut: targets with a storage layout", layouts as u64);
++    rec.count("cut: targets can grow", targets_can_grow.into());
++    rec.write(json!({
++        "e": "worker",
++        "runner": runner_settings(runner),
++        "targets": targets,
++        "senders": senders.targeted,
++        "excluded_senders": senders.excluded,
++        "fixtures": fixtures,
++        "more": more,
++    }));
++}
++
++/// The call that runs next.
++pub fn call(tx: &BasicTxDetails) {
++    let Some(mut rec) = recorder() else { return };
++    rec.count("cut: calls with gas starvation", tx.call_details.gas_starvation.is_some().into());
++    rec.in_call = true;
++    rec.write(json!({"e": "call", "tx": tx}));
++}
++
++/// The coverage and comparisons of the running call, before Foundry uses them.
++pub fn feedback(
++    edges: Vec<(B256, Option<usize>, usize, U256, u8)>,
++    compared: Vec<(U256, U256, usize, Address, u8)>,
++    observed: &[ObservedCall],
++) {
++    let Some(mut rec) = recorder() else { return };
++    let mut edges = edges;
++    // They come out of a hash map; Foundry does not depend on their order.
++    edges.sort_unstable();
++    let edges = edges
++        .into_iter()
++        .map(|(hash, depth, pc, dest, count)| json!([rec.hash(hash), depth, pc, dest, count]))
++        .collect::<Vec<_>>();
++    let observed = observed
++        .iter()
++        .map(|call| json!([call.depth, call.caller, call.target, call.calldata, call.value]))
++        .collect::<Vec<_>>();
++    let compared = Recorder::compared(&compared);
++    rec.call = json!({"e": "did", "edges": edges, "compared": compared, "inner": observed});
++}
++
++/// The running call was run again with a shifted word. `None`: the run cannot be used.
++pub fn again(tx: &BasicTxDetails, compared: Option<Vec<(U256, U256, usize, Address, u8)>>) {
++    let Some(mut rec) = recorder() else { return };
++    if rec.in_call {
++        rec.count("shifted runs", 1);
++        let compared = compared.map(|compared| Recorder::compared(&compared));
++        rec.write(json!({"e": "again", "tx": tx, "compared": compared}));
++    }
++}
++
++/// The rest of what the running call did, and whether its coverage was new.
++#[allow(clippy::too_many_arguments)]
++pub fn did<'a>(
++    reverted: bool,
++    rejected: bool,
++    new_coverage: bool,
++    sent: Option<U256>,
++    output: &Bytes,
++    logs: &[Log],
++    changes: impl Iterator<Item = AccountChanges<'a>>,
++    load_code: impl Fn(B256) -> DbResult<Bytecode>,
++) {
++    let Some(mut rec) = recorder() else { return };
++    let mut changes = changes.collect::<Vec<_>>();
++    changes.sort_unstable_by_key(|changes| changes.address);
++    let mut loaded = Vec::new();
++    for account in changes {
++        let hash = account.current.map(|info| info.code_hash);
++        let new_code = account.code.map(|(hash, code)| {
++            rec.known_code.insert(hash);
++            hex::encode_prefixed(code.original_byte_slice())
++        });
++        if let Some(info) = account.current
++            && !info.is_empty_code_hash()
++            && rec.known_code.insert(info.code_hash)
++        {
++            // Code that neither the state after setUp nor a call gave.
++            rec.count("codes first seen when loaded", 1);
++            let code = load_code(info.code_hash)
++                .ok()
++                .map(|code| hex::encode_prefixed(code.original_byte_slice()));
++            rec.write(json!({"e": "code", "hash": info.code_hash, "code": code}));
++        }
++        let mut slots = account
++            .storage
++            .slots
++            .iter()
++            .map(|(key, slot)| (*key, slot.value.original, slot.value.current))
++            .collect::<Vec<_>>();
++        slots.sort_unstable();
++        let hash = hash.map(|hash| rec.hash(hash));
++        loaded.push(json!([account.address, hash, new_code, account.created, slots]));
++    }
++    let logs = logs
++        .iter()
++        .map(|log| json!([log.address, log.data.topics(), log.data.data]))
++        .collect::<Vec<_>>();
++    let mut event = std::mem::take(&mut rec.call);
++    event["reverted"] = json!(reverted);
++    event["rejected"] = json!(rejected);
++    event["new"] = json!(new_coverage);
++    // The amount asked for, cut to what the sender has.
++    event["sent"] = json!(sent);
++    event["output"] = json!(output);
++    event["logs"] = json!(logs);
++    event["loaded"] = json!(loaded);
++    rec.in_call = false;
++    rec.count("calls", 1);
++    rec.count("rejected calls", rejected.into());
++    rec.count("reverted calls", (reverted && !rejected).into());
++    rec.write(event);
++}
++
++/// The invariant `name` is broken. Written the first time, with the number of calls so far.
++pub fn failed(name: &str) {
++    let Some(mut rec) = recorder() else { return };
++    if rec.failed.insert(name.to_string()) {
++        let calls = rec.counters.get("calls").copied().unwrap_or_default();
++        rec.write(json!({"e": "failed", "name": name, "calls": calls}));
++    }
++}
++
++/// Writes the counters and closes the file.
++pub fn finish() {
++    let Some(mut rec) = recorder() else { return };
++    let counters = json!({"e": "counters", "counters": rec.counters});
++    rec.write(counters);
++    rec.file.flush().expect("write the recording");
++}
+diff --git a/crates/evm/fuzz/src/sequence.rs b/crates/evm/fuzz/src/sequence.rs
+index 26655bc52..4eff0eada 100644
+--- a/crates/evm/fuzz/src/sequence.rs
++++ b/crates/evm/fuzz/src/sequence.rs
+@@ -339,6 +339,18 @@ fn start_invariant<'a>(
+             5 => MutationType::Abi,
+             _ => MutationType::Cmp,
+         };
++        crate::record::count(
++            match kind {
++                MutationType::Splice => "mutation: splice",
++                MutationType::Repeat => "mutation: repeat",
++                MutationType::Interleave => "mutation: interleave",
++                MutationType::Prefix => "mutation: prefix",
++                MutationType::Suffix => "mutation: suffix",
++                MutationType::Abi => "mutation: abi",
++                MutationType::Cmp => "mutation: cmp",
++            },
++            1,
++        );
+         let a = runner.rng().random_range(0..corpus_len);
+         let b = runner.rng().random_range(0..corpus_len);
+         let primary = entry_at(a)?;
+@@ -684,6 +696,16 @@ fn cmp_mutate(
+                 })
+             {
+                 trace!(target: "corpus", "applied cmp mutation");
++                if crate::record::on() {
++                    let patched = hints
++                        .patches
++                        .iter()
++                        .any(|patch| patch.apply(&original).as_ref() == Some(&calldata));
++                    crate::record::count(
++                        if patched { "applied: solved word" } else { "applied: compared operand" },
++                        1,
++                    );
++                }
+                 tx.call_details.calldata = calldata.into();
+                 return Ok(true);
+             }
+diff --git a/crates/evm/fuzz/src/strategies/calldata.rs b/crates/evm/fuzz/src/strategies/calldata.rs
+index 90ec263ba..a4f5f848e 100644
+--- a/crates/evm/fuzz/src/strategies/calldata.rs
++++ b/crates/evm/fuzz/src/strategies/calldata.rs
+@@ -126,6 +126,11 @@ pub(crate) fn constrain_enum_value(
+     }
+ }
+ 
++/// Whether `input` holds an enum whose variant count is known.
++pub(crate) fn has_known_enum(input: &Param, fuzz_fixtures: &FuzzFixtures) -> bool {
++    EnumClamp::for_param(input, fuzz_fixtures).is_some()
++}
++
+ /// Wraps `strat` to constrain any enum leaves in `input` to their valid range; a no-op otherwise.
+ fn bound_enum(
+     strat: BoxedStrategy<DynSolValue>,
+diff --git a/crates/evm/fuzz/src/strategies/literals.rs b/crates/evm/fuzz/src/strategies/literals.rs
+index bcea18a3d..1dd452b6a 100644
+--- a/crates/evm/fuzz/src/strategies/literals.rs
++++ b/crates/evm/fuzz/src/strategies/literals.rs
+@@ -65,6 +65,11 @@ pub fn new(
+         Self { maps }
+     }
+ 
++    /// A dictionary with these literals, for the replay of a recording.
++    pub fn from_maps(maps: LiteralMaps) -> Self {
++        Self { maps: Arc::new(OnceLock::from(maps)) }
++    }
++
+     /// Returns a reference to the `LiteralMaps`.
+     pub fn get(&self) -> &LiteralMaps {
+         self.maps.wait()
+diff --git a/crates/evm/fuzz/src/strategies/mod.rs b/crates/evm/fuzz/src/strategies/mod.rs
+index ab4f5954f..c2f580fbf 100644
+--- a/crates/evm/fuzz/src/strategies/mod.rs
++++ b/crates/evm/fuzz/src/strategies/mod.rs
+@@ -10,7 +10,7 @@
+ 
+ mod calldata;
+ pub use calldata::fuzz_calldata;
+-pub(crate) use calldata::{constrain_enum_value, fuzz_calldata_from_state};
++pub(crate) use calldata::{constrain_enum_value, fuzz_calldata_from_state, has_known_enum};
+ 
+ mod state;
+ pub(crate) use state::DictionaryRead;
+diff --git a/crates/forge/bin/main.rs b/crates/forge/bin/main.rs
+index 88527bff8..86c870b81 100644
+--- a/crates/forge/bin/main.rs
++++ b/crates/forge/bin/main.rs
+@@ -15,6 +15,9 @@
+ static ALLOC: foundry_cli::utils::Allocator = foundry_cli::utils::new_allocator();
+ 
+ fn main() {
++    if let Ok(recording) = std::env::var("FUZZ_REPLAY") {
++        return foundry_evm::executors::invariant::recorded_choices_come_out_again(&recording);
++    }
+     if let Err(err) = run() {
+         let _ = foundry_common::sh_err!("{err:?}");
+         std::process::exit(1);
+diff --git a/crates/forge/src/runner.rs b/crates/forge/src/runner.rs
+index 8f85904c0..479d0873c 100644
+--- a/crates/forge/src/runner.rs
++++ b/crates/forge/src/runner.rs
+@@ -6080,6 +6080,9 @@ fn build_fuzz_state_uncached(
+                 }
+             }
+         }
++        if invariant {
++            foundry_evm::fuzz::record::state(&self.setup.deployed_libs, &db, literals);
++        }
+         EvmFuzzState::new(&self.setup.deployed_libs, &db, config, Some(literals))
+     }
+ }
