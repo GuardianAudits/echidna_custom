@@ -40,7 +40,9 @@ coverageEdges: true
 #sequences of the corpus as Echidna does. For a foundry worker the invariant
 #fuzzer of Foundry chooses each call, with a corpus and a dictionary of its own.
 #It needs engine: evm2 and coverage: true. A shard of a cluster needs an echidna
-#worker beside it, which replays what other shards found. A medusish worker goes by
+#worker beside it, which replays what other shards found. An echidna-deep worker is an
+#echidna worker whose sequences begin at states that kept sequences left, see
+#docs/cores.md; it needs evm2 and coverage too. A medusish worker goes by
 #the rules of Medusa; it is not finished. mutConsts is for echidna workers only
 cores: []
 #switchesOff names rules of the medusish workers that go back to those of an
@@ -50,6 +52,8 @@ switchesOff: []
 #sourceNumbers puts the numbers and strings of the sources into the dictionary of echidna
 #workers, as Slither does. null: when cores names several kinds and Slither gave none
 sourceNumbers: null
+#startsKept: at how many states echidna-deep workers can begin, the newest ones
+startsKept: 256
 #smallSteps: when an echidna worker changes a number, it moves it by up to the number
 #itself. With true every second time only by a little, 1 to 2^32, mostly far less
 smallSteps: false

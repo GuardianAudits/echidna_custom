@@ -22,7 +22,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, rulesOf, switchesOff)
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, nameOf, rulesOf, startsLater, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -152,6 +152,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "engineCheck" ..!= 1000
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
+        <*> v ..:? "startsKept" ..!= 256
         <*> v ..:? "smallSteps" ..!= False
         <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
@@ -274,12 +275,14 @@ instance FromJSON EConfigWithUsage where
 checkCores :: EConfig -> Either String ()
 checkCores cfg
   | Medusish `elem` conf.cores = Left "medusish workers are not finished yet"
+  -- hevm would take too long for their sequences, and without coverage nothing is kept.
+  -- A core also learns from what evm2 sees
+  | kind : _ <- filter startsLater conf.cores, conf.engine == Hevm = Left $ nameOf kind <> " workers need engine: evm2"
+  | kind : _ <- filter startsLater conf.cores, not conf.coverageEnabled = Left $ nameOf kind <> " workers need coverage: true"
+  | EchidnaDeep `elem` conf.cores, conf.startsKept < 1 = Left "startsKept: a number from 1"
   | Foundry `notElem` conf.cores = Right ()
-  -- the core learns from what evm2 sees, and only calls with coverage are watched
-  | conf.engine == Hevm = Left "foundry workers need engine: evm2"
-  | not conf.coverageEnabled = Left "foundry workers need coverage: true"
   | cfg.allEvents = Left "foundry workers need allEvents: false, with it every call runs in hevm"
-  | isJust cfg.clusterConf && Echidna `notElem` kinds = Left "a shard with foundry workers needs an echidna worker too, to replay what other shards found"
+  | isJust cfg.clusterConf && all (== Foundry) kinds = Left "a shard with foundry workers needs an echidna worker too, to replay what other shards found"
   | otherwise = Right ()
   where
     conf = cfg.campaignConf

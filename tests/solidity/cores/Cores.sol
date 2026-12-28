@@ -12,3 +12,22 @@ contract Steps {
     function third(int64 x, address who) external returns (uint256) { require(step >= 2 && who != address(0)); if (x < 0) step = 3; return total; }
     function fourth(uint16[] calldata xs) external { require(step >= 3); for (uint256 i; i < xs.length; i++) total += xs[i]; assert(total < 1000); }
 }
+
+// A failure after 150 steps. Every 20 steps there is something new, so that the
+// sequences that got there are kept.
+contract Far {
+    uint256 steps;
+    uint256 reached;
+
+    function step() external {
+        steps++;
+        if (steps == 20) reached = 1;
+        if (steps == 40) reached = 2;
+        if (steps == 60) reached = 3;
+        if (steps == 80) reached = 4;
+        if (steps == 100) reached = 5;
+        if (steps == 120) reached = 6;
+        if (steps == 140) reached = 7;
+    }
+    function far() external view { assert(steps < 150); }
+}

@@ -14,6 +14,28 @@ each kind, and `[echidna, echidna, foundry]` makes every third one a foundry
 worker. Without the key all are echidna workers, as before. Every shard of a
 cluster follows its own config.
 
+## Echidna workers that begin deeper
+
+```yaml
+cores: [echidna, echidna-deep, foundry]
+```
+
+A sequence of an echidna worker has at most `seqLen` calls from `setUp`. What needs more
+calls it cannot find. An `echidna-deep` worker is an echidna worker with one difference:
+each of its sequences begins at a state that a kept sequence left. All kinds of workers
+leave such states, whenever one of their sequences goes into the corpus. The worker takes
+any of the newest 256 (`startsKept`) with the same chance, and after `setUp` it begins only
+while there is none.
+
+- All calls it makes are its own choice, by the rules, the corpus and the coverage of its
+  kind. It gets no calls of other workers, and the others get nothing from it.
+- A file in the corpus folder, and the sequence of a failure, has all calls from `setUp`
+  on, up to five times `seqLen`. Like those of foundry workers its failures are run in hevm and
+  shortened beside the workers.
+- It needs `engine: evm2` and `coverage: true`.
+- In a cluster the pieces that it takes from other shards still begin after `setUp`.
+- Without this name in the list no state is kept, and everything runs as before.
+
 ## Foundry workers
 
 The code of Foundry's invariant fuzzer chooses their calls, one by one, with a
@@ -57,7 +79,7 @@ So foundry workers go on, and two threads beside them do this work:
 time is up, the campaign goes on until none waits and all are short. When it is
 stopped by hand, the files in `waiting` stay, and the next start runs them again.
 
-## What they call
+## What foundry workers call
 
 The entry points of the suite, like echidna workers: the public functions of the
 tested contract, or of all contracts with `allContracts`. A list with

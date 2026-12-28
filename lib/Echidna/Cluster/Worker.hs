@@ -43,9 +43,9 @@ clusterStep
   => ClusterEnv
   -> m ()          -- ^ Publish the current worker state
   -> VM Concrete
-  -> m [Tx]        -- ^ The standard generation
+  -> m ()          -- ^ Make and run a sequence as without a cluster
   -> m ()
-clusterStep cluster publishState vm generate =
+clusterStep cluster publishState vm ownSequence =
   liftIO (atomically $ takeImport cluster) >>= \case
     Just imported -> replayImport cluster publishState vm imported
     Nothing -> fuzz
@@ -53,7 +53,7 @@ clusterStep cluster publishState vm generate =
   fuzz = do
     chosen <- chooseImport
     case chosen of
-      Nothing -> generate >>= void . callseqFrom Generated publishState vm
+      Nothing -> ownSequence
       Just (ident, imported) -> do
         env <- ask
         let seqLen = env.cfg.campaignConf.seqLen

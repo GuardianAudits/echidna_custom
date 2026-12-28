@@ -39,10 +39,11 @@ import Echidna.LogicalCoverage (CallStats(..), LogicalCoverage(..), logicalCover
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
-import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.SavedState (SavedState(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.UI.Report (ppCampaign)
@@ -64,6 +65,8 @@ coreTests = testGroup "Kinds of workers"
       less.campaignConf.medusishRules @?= (rulesOf Medusish) { arithmetic = False, freshShare = 0 }
       -- with everything off nothing is left of the other kind
       switchesOff (fst <$> switches) (rulesOf Medusish) @?= Right (rulesOf Echidna)
+      deep <- right "cores: [echidna, echidna-deep, foundry]"
+      deep.campaignConf.cores @?= [Echidna, EchidnaDeep, Foundry]
       wrong "cores: [medusa]" "unknown kind of worker"
       wrong "switchesOff: [arithmetics]" "unknown rule"
   , testCase "how many foundry workers use saved states" $ do
@@ -87,6 +90,7 @@ coreTests = testGroup "Kinds of workers"
       when Evm2.available $ do
         let foundry more = refused $ "cores: [echidna, foundry]\nengine: evm2" <> more
         foundry "" >>= (@?= "nothing")
+        refused "cores: [echidna-deep]\nengine: evm2\ncoverage: false" >>= (@?= "echidna-deep workers need coverage: true")
         foundry "\ncoverage: false" >>= (@?= "foundry workers need coverage: true")
         foundry "\nallEvents: true" >>= (@?= "foundry workers need allEvents: false, with it every call runs in hevm")
         foundry "\nworkers: 2\ncluster:\n  isolated: true" >>= (@?= "nothing")
@@ -114,11 +118,32 @@ coreTests = testGroup "Kinds of workers"
       splitAmong [Echidna, Medusish, Medusish] ['a'] @?= ["a", "a", ""]
       splitAmong [Echidna, Foundry, Echidna, Foundry] ['a' .. 'c'] @?= ["ab", "abc", "c", "abc"]
       splitAmong [] ['a'] @?= []
+  , testCase "an echidna-deep worker begins where kept sequences ended, and changes nothing for the others" $ when Evm2.available $ do
+      let campaign cores numbers = do
+            made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
+              conf { cores, workers = Just 2, seqLen = 100, testLimit = 60000, sourceNumbers = Just False }
+            forM_ numbers (`fuzzAs` made)
+            pure env
+          farTest env = filter ((== "(\"far\",[])") . show . (.testType)) <$> traverse readIORef env.testRefs
+      alone <- campaign [] [0]
+      map didFail <$> farTest alone >>= (@?= [False])
+      -- first the echidna worker, whose last sequences the other one begins at
+      env <- campaign [Echidna, EchidnaDeep] [0, 1]
+      plain <- readIORef alone.corpusRef
+      readIORef env.corpusRef >>= (@?= plain)
+      map (\test -> (didFail test, test.workerId, length test.reproducer > 150)) <$> farTest env >>= (@?= [(True, Just 1, True)])
+      own <- map snd . toList <$> readIORef (corpusFor env EchidnaDeep)
+      assertBool "nothing was kept, or calls before a start" $ not (null own) && all ((<= 100) . length) own
+      -- and the other way round: it does what it does alone
+      other <- campaign [Echidna, EchidnaDeep] [1, 0]
+      readIORef other.corpusRef >>= (@?= plain)
+      kept <- maybe (pure mempty) readIORef other.starts
+      assertBool "no states, or too long a way to one" $ not (null kept) && all ((<= 400) . length . (.calls)) kept
   , testCase "each kind has a corpus of its own" $ do
       -- by the rules of an echidna worker, so that only the corpus differs
       campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->
         conf { cores = [Echidna, Medusish], medusishRules = rulesOf Echidna, workers = Just 2, testLimit = 2000 }
-      let sizes = (,) <$> (length <$> readIORef env.corpusRef) <*> (length <$> readIORef env.medusishCorpusRef)
+      let sizes = (,) <$> (length <$> readIORef env.corpusRef) <*> (length <$> readIORef (corpusFor env Medusish))
       fuzzAs 1 campaign
       (none, some) <- sizes
       none @?= 0
@@ -131,7 +156,7 @@ coreTests = testGroup "Kinds of workers"
       fuzzAs 0 other
       kept <- length <$> readIORef env'.corpusRef
       assertBool "the echidna worker kept nothing" $ kept > 0
-      length <$> readIORef env'.medusishCorpusRef >>= (@?= 0)
+      length <$> readIORef (corpusFor env' Medusish) >>= (@?= 0)
   , testCase "the calls of each function for each kind" $ do
       let calls n = LogicalCoverage $ Map.singleton "f()" CallStats
             { totalCalls = n, successCalls = n, failedCalls = 0, calldataLenMin = Nothing, calldataLenMax = Nothing

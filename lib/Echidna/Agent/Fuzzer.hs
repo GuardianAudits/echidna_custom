@@ -21,6 +21,7 @@ import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
 import Data.Map (Map)
 import qualified Data.Map as Map
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -39,7 +40,7 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, replayCorpusWith, callseqDeciding, callseqWithStateFlush, updateTests)
+import Echidna.Execution (replayCorpus, replayCorpusWith, beginningAt, callseqWith, callseqWithStateFlush, updateTests)
 import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
@@ -56,7 +57,7 @@ import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (CoreKind(..), coreOf, placeOf)
+import Echidna.Types.Core (CoreKind(..), coreOf, placeOf, startsLater)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
@@ -211,7 +212,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
        -- no more work to do, means we reached the test limit, exit
        | otherwise -> do
          core <- gets (.core)
-         when (core == Foundry) $ liftIO $ waitUntilDone env
+         when (startsLater core) $ liftIO $ waitUntilDone env
          callback >> pure TestLimitReached
 
   fuzz = case foundry of
@@ -221,8 +222,19 @@ fuzzerLoop foundry callback vm testLimit bus = do
       unless ran fuzzAsEchidna
 
   fuzzAsEchidna = asks (.cluster) >>= \case
-    Nothing -> void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm . map (fmap Just)
-    Just cluster -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
+    Nothing -> ownSequence
+    Just cluster -> clusterStep cluster callback vm ownSequence
+
+  ownSequence = do
+    start <- chooseStart
+    void $ randseq vm.env.contracts >>= callseqWith (Just $ beginningAt start) Generated callback vm . map (fmap Just)
+
+  -- the others throw no dice for it
+  chooseStart = gets (.core) >>= \case
+    EchidnaDeep -> do
+      starts <- maybe (pure mempty) (liftIO . readIORef) =<< asks (.starts)
+      if null starts then pure Nothing else Just . Seq.index starts <$> getRandomR (0, length starts - 1)
+    _ -> pure Nothing
 
   checkMessages = do
      -- Non-blocking read
@@ -275,7 +287,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
        _ -> pure ()
 
 -- | Is it for this worker to shrink the test further? We shrink only tests
--- which were solved on this worker. Those of a foundry worker another thread shrinks.
+-- which were solved on this worker. Those of a worker with long sequences another thread shrinks.
 toShrink :: Env -> Int -> Int -> EchidnaTest -> Bool
 toShrink env worker shrinkLimit test = case test.state of
   Large n | test.workerId == Just worker && not (isShortenedLater env test) -> n < shrinkLimit

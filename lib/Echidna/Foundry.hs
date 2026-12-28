@@ -92,6 +92,7 @@ import Echidna.Types.Core (DictionaryLimits(..), CoreKind(..), HowMany(..), core
 import Echidna.Types.Evm2 (Evm2(..), Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
+import Echidna.Types.SavedState (SavedState(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
@@ -123,22 +124,14 @@ data FoundryCore = FoundryCore
     -- ^ Make these calls of the core after setUp, for a run that begins at a state that
     -- is not here. The core knows nothing of 'Clock.passed' in them, so that is added
   , saved     :: IORef (IntMap SavedState)
-    -- ^ The states that the core may begin a run at, by its numbers
+    -- ^ The states that the core may begin a run at, by its numbers. Their calls are
+    -- without those that reverted
   , sofar     :: IORef ([Tx], (W256, W256))
     -- ^ The calls that led to where the run is now, as in 'SavedState', and
     -- how long it waited since the last of them
   , clock     :: Maybe Clock
     -- ^ With 'foundryKeepsTimeOfReverts'
   , report    :: String -> IO ()
-  }
-
--- | A state that a run left, for later runs to begin at. It shares with the
--- state after setUp, and with the others, whatever did not change.
-data SavedState = SavedState
-  { state :: VM Concrete
-  , calls :: [Tx]
-    -- ^ The calls that lead there from the state after setUp, the last one first,
-    -- without those that reverted. States of the same run share them.
   }
 
 -- | What a call costs a worker when Rust plays the whole runs, those that are played
@@ -354,7 +347,7 @@ targetsOf env vm = do
     }
   where
   conf = env.cfg.campaignConf
-  withViews = listed || fromMaybe (Echidna `notElem` kindsIn conf.cores) conf.foundryCallsViews
+  withViews = listed || fromMaybe (all (== Foundry) $ kindsIn conf.cores) conf.foundryCallsViews
   -- With a list the suite says itself what to call, and only that is callable.
   listed = case env.cfg.solConf.methodFilter of { Whitelist _ -> True; Blacklist _ -> False }
   mayCall source signature = not (isInvariant (any isFoundryTest source) signature)

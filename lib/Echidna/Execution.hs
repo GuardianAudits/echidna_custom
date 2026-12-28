@@ -20,6 +20,8 @@ import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
 import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
+import Data.Sequence ((<|))
+import Data.Sequence qualified as Seq
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
@@ -41,7 +43,6 @@ import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked)
 import Echidna.Exec
 import Echidna.FoundBy (noteFound, stillLooks)
-import Echidna.Foundry (SavedState(..))
 import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
@@ -54,6 +55,7 @@ import Echidna.Types.Core (CoreKind(..), Rules(invariants), nameOf)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
+import Echidna.Types.SavedState (SavedState(..))
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM)
@@ -146,7 +148,7 @@ callseqDeciding
   -> m (VM Concrete, Bool)
 callseqDeciding origin publishState vm = callseqWith Nothing origin publishState vm
 
--- | What is different in the run of a core.
+-- | What is different in the run of a core, or in one that begins at a saved state.
 data CoreRun = CoreRun
   { from      :: Maybe SavedState
     -- ^ Where it begins, if not at the state after setUp
@@ -157,6 +159,10 @@ data CoreRun = CoreRun
     -- ^ Seconds and blocks that the last call moved on before it reverted. The next call
     -- waits so much longer, and the invariants are asked at that time
   }
+
+-- | For a sequence that only begins somewhere else, if it does
+beginningAt :: Maybe SavedState -> CoreRun
+beginningAt from = CoreRun { from, atEnd = Nothing, afterCall = \_ _ -> pure (), timeLeft = pure (0, 0) }
 
 -- | 'callseqDeciding', also for the runs of a core. They can begin at a state
 -- that an earlier run left. Wherever the sequence is kept, checked or reported,
@@ -282,7 +288,10 @@ callseqWith coreRun origin publishState vm choices = do
       (_, found) <- readIORef foundRef
       finishSequence cluster origin [ (ix, stateBefore) | (ix, Just stateBefore) <- found ] before made
   when intoCorpus $ do
-    keepSequence ran
+    kind <- gets (.core)
+    -- the corpus of a deep worker is for the calls after a start, the file has all
+    keepSequence $ if kind == EchidnaDeep then made else ran
+    liftIO $ leaveStart env ran vm'
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -380,6 +389,16 @@ keepSequence txs = do
     -- What was in it before has been evaluated already.
     let !corp' = Set.insert (ncallseqs + 1, force txs) corp
     in (corp', ())
+
+-- | Let 'EchidnaDeep' workers begin at the state that these calls led to.
+leaveStart :: Env -> [Tx] -> VM Concrete -> IO ()
+leaveStart env txs vm = forM_ env.starts $ \starts ->
+  -- with the calls after it no sequence is longer than those of foundry workers
+  when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
+    let !end = compactVM vm
+        !calls = reverse txs
+    atomicModifyIORef' starts $ \others ->
+      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls } <| others, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
@@ -703,7 +722,7 @@ updateOpenTest vm0 fastVm reproducer testRef test = do
     _ -> True
 
 -- | Let hevm do something of which a worker of this kind needs no answer, beside
--- the worker if it is a foundry worker, see 'later'.
+-- the worker if its sequences can be long, see 'later'.
 beside
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => CoreKind -> Maybe (IORef EchidnaTest, EchidnaTest, [Tx]) -> StateT WorkerState (ReaderT Env IO) () -> m ()
