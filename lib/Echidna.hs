@@ -188,6 +188,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
   hevmStopped <- newIORef 0
+  foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
   medusishCorpusRef <- newIORef mempty
@@ -215,6 +216,7 @@ mkEnv cfg buildOutput tests world slitherInfo = do
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor
              , evm2
+             , foundBy
              , hevmQueue = Nothing
              , hevmStopped
              , cluster = Nothing

@@ -123,6 +123,15 @@ failed first. With `cores` in the config the corpus folder also gets
 `logical_coverage.json` has for all workers together, so calls, successes, reasons
 of reverts and arguments of every function.
 
+Then come the failed tests with the kinds that found each by themselves. A test is over
+when the first worker found its failure, but the other kinds look on until they have met it
+too. That costs no run in hevm, and nobody shortens these failures:
+
+```
+Found by: withdraw(uint256): foundry after 5210 calls of a worker, echidna after 80112 calls of a worker
+Failures found by: only echidna 2, only foundry 1, several 14
+```
+
 The status line has the numbers of the cores while the run goes on:
 
 ```

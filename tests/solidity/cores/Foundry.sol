@@ -93,6 +93,17 @@ contract Failures {
     function echidna_never() external pure returns (bool) { return true; }
 }
 
+// Failures that every kind of worker finds. Only foundry workers ask the invariant,
+// for the others it is a call.
+contract TwoFailures {
+    uint256 sum;
+    uint256 checks;
+
+    function add(uint8 n) external { if (n > 100) sum = 1; }
+    function check(uint8 n) external { checks++; assert(n != 77); }
+    function invariant_small() external view { assert(sum == 0); }
+}
+
 // A value to make as large as possible.
 contract Raise {
     int256 best;

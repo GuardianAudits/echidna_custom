@@ -4,7 +4,8 @@ import Control.Monad (forM)
 import Control.Monad.Reader (MonadReader, MonadIO (liftIO), asks, ask, runReaderT)
 import Data.Foldable (toList)
 import Data.IORef (readIORef, atomicModifyIORef')
-import Data.List (intercalate, nub)
+import Data.Function (on)
+import Data.List (intercalate, nub, nubBy)
 import Data.Map qualified as Map
 import Data.Maybe (catMaybes, fromJust, fromMaybe, isNothing, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
@@ -29,7 +30,7 @@ import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail)
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail, isOptimizationTest)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult)
 import Echidna.Types.Worker
 import Echidna.Utility (applyAnsiColor, timePrefix)
@@ -75,7 +76,7 @@ ppCampaign workerStates = do
   let seedPrinted = "Seed: " <> ppSeed workerStates
   corpusPrinted <- ppCorpus
   let callsPrinted = ppTotalCalls workerStates
-  kindsPrinted <- ppKinds workerStates tests
+  kindsPrinted <- (<>) <$> ppKinds workerStates tests <*> liftIO (ppFoundBy env)
   logicalCoveragePrinted <- ppLogicalCoverage workerStates
   pure $ unlines $
     [ testsPrinted
@@ -105,6 +106,25 @@ ppKinds workerStates tests = do
       , "corpus entries " <> show entries
       , "tests failed first " <> show (length failedFirst)
       ]
+
+-- | With several kinds of workers: which of them found each failure by themselves, and
+-- after how many calls of the worker that was the first of its kind.
+ppFoundBy :: Env -> IO [String]
+ppFoundBy env = forM env.foundBy readIORef >>= \case
+  Nothing -> pure []
+  Just found -> do
+    failed <- filter (didFail . snd) <$> traverse (\ref -> (ref,) <$> readIORef ref) env.testRefs
+    let conf = env.cfg.campaignConf
+        -- a failure that only hevm saw is not in the table
+        first test = [ (coreOf conf.cores worker, Nothing) | Just worker <- [test.workerId], worker < getNFuzzWorkers conf ]
+        kindsOf (ref, test) = nubBy ((==) `on` fst) $ [ (kind, Just calls) | ((kind, ref'), calls) <- reverse found, ref' == ref ] <> first test
+        line (test, kinds) = "Found by: " <> T.unpack (showTest test) <> ": " <> intercalate ", "
+          [ nameOf kind <> maybe " in hevm only" (\calls -> " after " <> show calls <> " calls of a worker") after | (kind, after) <- kinds ]
+        tests = [ (test, kindsOf (ref, test)) | (ref, test) <- failed, not $ isOptimizationTest test ]
+        only kind = length [ () | (_, [(kind', _)]) <- tests, kind' == kind ]
+        several = length [ () | (_, _ : _ : _) <- tests ]
+    pure $ map line tests
+      <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kindsIn conf.cores ] <> ["several " <> show several]) ]
 
 ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
 ppLogicalCoverage workerStates = do

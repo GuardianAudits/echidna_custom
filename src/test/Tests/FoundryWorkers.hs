@@ -50,7 +50,7 @@ import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.World (World(..))
-import Echidna.UI.Report (ppTests, ppTroubles)
+import Echidna.UI.Report (ppCampaign, ppTests, ppTroubles)
 import Echidna.Unconfirmed (askHevm)
 import Echidna.Config (defaultConfig)
 import Tests.Cores (prepare, prepareFor, prepareWith)
@@ -208,6 +208,16 @@ foundryWorkerTests = testGroup "Foundry workers"
       void $ workAs 0 env vm dict [ (show n, pure $ Just [ended n]) | n <- [1, 2] ] 1
       kept <- map snd . toList <$> readIORef env.corpusRef
       [ txs | txs@[_] <- kept ] @?= [[ended 1]]
+  , withCores "the report says for each failure which kinds of workers found it" $
+      forM_ [[0, 1], [1, 0]] $ \order -> forM_ [WholeRuns, StepByStep] $ \foundryRuns -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "TwoFailures" FastEvm $ \conf ->
+          (alone Echidna conf) { cores = [Echidna, Foundry], workers = Just 2, shrinkLimit = 0, foundryRuns }
+        states <- forM order $ \number -> workAs number env vm dict [] 5000
+        report <- lines <$> runReaderT (ppCampaign states) env
+        let found = [ words line | line <- report, "Found by: " `isPrefixOf` line ]
+        sort [ (test, sort $ filter (`elem` ["echidna", "foundry"]) kinds) | _ : _ : test : kinds <- found ]
+          @?= [("check(uint8):", ["echidna", "foundry"]), ("invariant_small():", ["echidna", "foundry"])]
+        [ line | line <- report, "Failures found by: " `isPrefixOf` line ] @?= ["Failures found by: only echidna 0, only foundry 0, several 2"]
   , withCores "the core hears of every call once, also of those that hevm runs" $ do
       (env, state) <- fuzzed "ForHevm" 1 5000 id
       notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2

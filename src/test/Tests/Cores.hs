@@ -151,7 +151,8 @@ coreTests = testGroup "Kinds of workers"
       report [Echidna] >>= (@?= plain)
       several <- report [Echidna, Medusish]
       map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
-        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
+        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"
+        , "Found by: fourth(uint16[]): echidna after 11 calls of a worker", "Failures found by: only echidna 1"]
   , testCase "a failure belongs to the first worker that found it" $ do
       env@(theEnv, vm, dict) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf -> conf { workers = Just 2, shrinkLimit = 200, testLimit = 4000 }
       fuzzAs 0 env

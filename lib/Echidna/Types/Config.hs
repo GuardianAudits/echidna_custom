@@ -198,6 +198,9 @@ data Env = Env
   , invariantRefs :: [(IORef EchidnaTest, ByteString)]
     -- ^ Those of 'testRefs' that foundry workers ask after calls, each with the
     -- calldata of the question. Made once: they ask often
+  , foundBy :: Maybe (IORef [((CoreKind, IORef EchidnaTest), Int)])
+    -- ^ With several kinds of workers: which kind met the failure of which test, and
+    -- after how many calls of the worker, see "Echidna.FoundBy"
   , hevmQueue :: Maybe HevmQueue
     -- ^ What hevm has to run while foundry workers go on, see 'Echidna.Shorten.withThreads'
   , coverageRefInit :: IORef CoverageMap
