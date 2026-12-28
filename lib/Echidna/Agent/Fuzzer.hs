@@ -492,7 +492,7 @@ genStandardSeq deployedContracts = do
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
-       let mut = getCorpusMutation cmut
+       let mut = getCorpusMutation env.cfg.campaignConf.smallSteps cmut
        corpus <- ownCorpus
        if null corpus
          then pure randTxs -- Use the generated random transactions

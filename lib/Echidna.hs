@@ -138,14 +138,15 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
         Payable -> Just (name, map snd inputs)
         NonPayable -> Just (name, map snd inputs))
       . Map.elems . (\ (SolcContract {abiMap}) -> abiMap)) deployedSolcContracts
-    dict = mkGenDict env.cfg.campaignConf.dictFreq
+    dict = (mkGenDict env.cfg.campaignConf.dictFreq
                      -- make sure we don't use cheat codes to form fuzzing call sequences
                      (Set.delete (AbiAddress $ forceAddr cheatCode) constants)
                      Set.empty
                      seed
                      (returnTypes contracts)
                      nonViewPureSigs
-                     (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap)
+                     (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap))
+           { smallSteps = campaignConf.smallSteps } :: GenDict
   pure (vm, env, dict)
 
 -- | The corpus of earlier runs. Its sequences are read one by one, when a

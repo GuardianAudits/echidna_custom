@@ -212,13 +212,13 @@ shrinkTx tx =
       ]
   in join $ usuallyRarely (join (uniform possibilities)) (pure $ removeCallTx tx)
 
-mutateTx :: (MonadRandom m) => Tx -> m Tx
-mutateTx tx@Tx{call = SolCall c} = do
+mutateTx :: (MonadRandom m) => Bool -> Tx -> m Tx
+mutateTx smallSteps tx@Tx{call = SolCall c} = do
   f <- oftenUsually skip mutate
   f c
-  where mutate z = mutateAbiCall z >>= \c' -> pure tx { call = SolCall c' }
+  where mutate z = mutateAbiCall smallSteps z >>= \c' -> pure tx { call = SolCall c' }
         skip _ = pure tx
-mutateTx tx = pure tx
+mutateTx _ tx = pure tx
 
 -- | Given a 'Transaction', set up some 'VM' so it can be executed. Effectively, this just brings
 -- 'Transaction's \"on-chain\".

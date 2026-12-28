@@ -50,6 +50,9 @@ switchesOff: []
 #sourceNumbers puts the numbers and strings of the sources into the dictionary of echidna
 #workers, as Slither does. null: when cores names several kinds and Slither gave none
 sourceNumbers: null
+#smallSteps: when an echidna worker changes a number, it moves it by up to the number
+#itself. With true every second time only by a little, 1 to 2^32, mostly far less
+smallSteps: false
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null

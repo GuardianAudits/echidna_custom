@@ -29,13 +29,14 @@ data CorpusMutation = RandomAppend TxsMutation
                     | RandomInterleave
   deriving (Eq, Ord, Show)
 
-mutator :: MonadRandom m => TxsMutation -> [Tx] -> m [Tx]
-mutator Identity  = return
-mutator Shrinking = mapM shrinkTx
-mutator Mutation = mapM mutateTx
-mutator Expansion = expandRandList
-mutator Swapping = swapRandList
-mutator Deletion = deleteRandList
+-- | The flag is that of 'Echidna.ABI.mutateNum'.
+mutator :: MonadRandom m => Bool -> TxsMutation -> [Tx] -> m [Tx]
+mutator _ Identity  = return
+mutator _ Shrinking = mapM shrinkTx
+mutator smallSteps Mutation = mapM (mutateTx smallSteps)
+mutator _ Expansion = expandRandList
+mutator _ Swapping = swapRandList
+mutator _ Deletion = deleteRandList
 
 selectAndMutate
   :: MonadRandom m
@@ -69,21 +70,22 @@ selectFromCorpus =
 
 getCorpusMutation
   :: MonadRandom m
-  => CorpusMutation
+  => Bool
+  -> CorpusMutation
   -> (Int -> Corpus -> [Tx] -> m [Tx])
-getCorpusMutation (RandomAppend m) = mut (mutator m)
+getCorpusMutation smallSteps (RandomAppend m) = mut (mutator smallSteps m)
   where
     mut f ql ctxs gtxs = do
       rtxs' <- selectAndMutate f ctxs
       pure . take ql $ rtxs' ++ gtxs
-getCorpusMutation (RandomPrepend m) = mut (mutator m)
+getCorpusMutation smallSteps (RandomPrepend m) = mut (mutator smallSteps m)
   where
     mut f ql ctxs gtxs = do
       rtxs' <- selectAndMutate f ctxs
       k <- getRandomR (0, ql - 1)
       pure . take ql $ take k gtxs ++ rtxs'
-getCorpusMutation RandomSplice = selectAndCombine spliceAtRandom
-getCorpusMutation RandomInterleave = selectAndCombine interleaveAtRandom
+getCorpusMutation _ RandomSplice = selectAndCombine spliceAtRandom
+getCorpusMutation _ RandomInterleave = selectAndCombine interleaveAtRandom
 
 seqMutatorsStateful
   :: MonadRandom m

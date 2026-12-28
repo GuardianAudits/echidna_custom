@@ -151,6 +151,14 @@ line, `false` never. Sums and products of numbers are worked out, like `10 ** 18
 `1_000_000e18`, but not names: of `X * 2` only `2` counts, and the value of the
 constant `X` where it is declared.
 
+## Small steps
+
+One number in ten that an echidna worker uses is changed first, by anything from 0 to
+the number itself. A check that fails only just above a balance is hardly ever met that
+way: the worker has the balance in its dictionary, but not the balance plus 9. With
+`smallSteps: true` every second change is a small one, by 1 to 2^k for a random k up to
+32. It is `false` by default, and works without a `cores` line too.
+
 ## Which start for the sequences
 
 `foundrySavedStates: true` is what `forge` does. For long runs, for clusters, and when

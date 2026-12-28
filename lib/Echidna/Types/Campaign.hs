@@ -192,6 +192,8 @@ data CampaignConf = CampaignConf
     -- ^ The kinds of the fuzz workers, see 'coreOf'. Empty: all are 'Echidna'.
   , medusishRules :: Rules
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
+  , smallSteps :: Bool
+    -- ^ Whether workers without a core also change numbers by a little, see 'Echidna.ABI.mutateNum'
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none
