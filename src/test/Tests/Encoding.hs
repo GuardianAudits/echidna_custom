@@ -14,9 +14,9 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit ((@?=), assertBool, testCase)
-import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), property, testProperty, resize)
+import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), chooseInt, chooseInteger, conjoin, oneof, property, testProperty, resize)
 
-import EVM.ABI (abiValueType)
+import EVM.ABI (AbiType(..), AbiValue(..), abiValueType, decodeAbiValue, encodeAbiValue)
 import EVM.Solidity (SourceCache(..))
 import EVM.Types (Addr, W256)
 
@@ -32,6 +32,15 @@ instance Arbitrary Addr where
 
 instance Arbitrary W256 where
   arbitrary = fromInteger <$> arbitrary
+
+-- | A number of 256 bits: a random one, or one with few or nearly all bits set
+newtype Words = Words Integer deriving Show
+
+instance Arbitrary Words where
+  arbitrary = Words <$> oneof [chooseInteger (0, top), (2 ^) <$> bits, (\n -> 2 ^ n - 1) <$> bits, (\n -> top - 2 ^ n) <$> bits]
+    where
+    top = 2 ^ (256 :: Int) - 1
+    bits = chooseInt (0, 255)
 
 instance Arbitrary TxCall where
   arbitrary = do
@@ -53,6 +62,18 @@ encodingJSONTests =
     , testProperty "the length of calldata is right without encoding it" $ property $ do
         args <- resize 12 arbitrary
         pure $ calldataLengthOf args === BS.length (abiCalldata "f()" (V.fromList args))
+    , testProperty "hevm reads and writes numbers as the ABI has them, whatever the word" $ \(Words w) -> do
+        let word = BS.pack [ fromIntegral (w `div` 256 ^ (31 - i)) | i <- [0 .. 31 :: Int] ]
+            signed bits n = let m = n `mod` 2 ^ bits in if m >= 2 ^ (bits - 1) then m - 2 ^ bits else m :: Integer
+            as type' = decodeAbiValue type' (BL.fromStrict word)
+        conjoin $
+          [ as (AbiUIntType n) === AbiUInt n (fromInteger w) | n <- [8, 16 .. 256] ]
+          <> [ as (AbiIntType n) === AbiInt n (fromInteger $ signed n w) | n <- [8, 16 .. 256] ]
+          <> [ as AbiAddressType === AbiAddress (fromInteger $ w `mod` 2 ^ (160 :: Int)), as AbiBoolType === AbiBool (w /= 0)
+             , encodeAbiValue (AbiUInt 256 $ fromInteger w) === word, encodeAbiValue (AbiInt 256 $ fromInteger w) === word
+             , encodeAbiValue (AbiAddress $ fromInteger w) === BS.replicate 12 0 <> BS.drop 12 word
+             , encodeAbiValue (AbiBytes 5 $ BS.take 5 word) === BS.take 5 word <> BS.replicate 27 0
+             , as (AbiBytesType 5) === AbiBytes 5 (BS.take 5 word) ]
     , testProperty "arguments that are decoded one by one are the same" $ property $ do
         args <- resize 12 arbitrary
         pure $ decodeExact (abiValueType <$> args) (BS.drop 4 $ abiCalldata "f()" $ V.fromList args) === args

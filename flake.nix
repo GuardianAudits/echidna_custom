@@ -91,6 +91,7 @@
               ./nix/patches/hevm-more-precompiles.patch
               ./nix/patches/hevm-clock-cheatcodes.patch
               ./nix/patches/hevm-decode-export-once.patch
+              ./nix/patches/hevm-abi-whole-words.patch
             ] ++ extraPatches;
           }) { secp256k1 = pkgs.secp256k1; })
           ([

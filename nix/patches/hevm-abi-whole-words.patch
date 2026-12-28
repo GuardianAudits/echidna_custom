@@ -1,0 +1,124 @@
+--- a/src/EVM/ABI.hs
++++ b/src/EVM/ABI.hs
+@@ -67,19 +67,19 @@
+ 
+ import Control.Applicative ((<|>))
+ import Control.Monad (replicateM, replicateM_, forM_, void)
+-import Data.Binary.Get (Get, runGet, runGetOrFail, label, getWord8, getWord32be, skip)
+-import Data.Binary.Put (Put, runPut, putWord8, putWord32be)
+-import Data.Bits (shiftL, shiftR, (.&.), testBit, bit, complement, (.|.))
++import Data.Binary.Get (Get, runGet, runGetOrFail, label, getByteString, getWord8, getWord32be, getWord64be, skip)
++import Data.Binary.Put (Put, runPut, putByteString, putWord8, putWord32be, putWord64be)
++import Data.Bits ((.&.), testBit, bit, complement, (.|.))
+ import Data.ByteString (ByteString)
+ import Data.ByteString qualified as BS
+-import Data.DoubleWord (Word160(..), Word128(..))
++import Data.DoubleWord (Word160(..), Word128(..), Word256(..))
+ import Data.Serialize qualified as Cereal
+ import Data.ByteString.Base16 qualified as BS16
+ import Data.ByteString.Char8 qualified as Char8
+ import Data.ByteString.Lazy qualified as BSLazy
+ import Data.Char (isHexDigit)
+ import Data.Data (Data)
+-import Data.DoubleWord (Word256, Int256, signedWord)
++import Data.DoubleWord (Int256, signedWord, unsignedWord)
+ import Data.Foldable (Foldable(..))
+ import Data.Functor (($>))
+ import Data.List (intercalate)
+@@ -89,7 +89,6 @@
+ import Data.Text.Encoding (encodeUtf8)
+ import Data.Vector (Vector)
+ import Data.Vector qualified as Vector
+-import Data.Word (Word32)
+ import GHC.Generics (Generic)
+ import Test.QuickCheck hiding ((.&.), label)
+ import Numeric (showHex)
+@@ -224,20 +223,18 @@
+ getAbi :: AbiType -> Get AbiValue
+ getAbi t = label (Text.unpack (abiTypeSolidity t)) $
+   case t of
+-    AbiUIntType n  -> do
+-      let word32Count = 8 * div (n + 255) 256
+-      xs <- replicateM word32Count getWord32be
+-      pure (AbiUInt n (pack32 word32Count xs))
++    AbiUIntType n  -> AbiUInt n <$> getWord256
+ 
+-    AbiIntType 256 -> asUInt 256 (AbiInt 256)
++    AbiIntType 256 -> AbiInt 256 . signedWord <$> getWord256
+     AbiIntType n  -> do
+-      (AbiUInt _ w) <- getAbi (AbiUIntType n)
++      w <- getWord256
+       let truncate' n' w' = w' .&. (bit n' - 1)
+       let signExtend n' w' = if testBit w' (n' - 1) then w' .|. complement (bit n' - 1) else w'
+-      pure (AbiInt n (fromIntegral $ (signExtend n) . (truncate' n) $ w))
++      pure (AbiInt n (signedWord $ (signExtend n) . (truncate' n) $ w))
+ 
+-    AbiAddressType -> asUInt 256 AbiAddress
+-    AbiBoolType    -> asUInt 256 (AbiBool . (> (0 :: Integer)))
++    AbiAddressType ->
++      (\(Word256 (Word128 _ hi) lo) -> AbiAddress (Addr (Word160 (fromIntegral hi) lo))) <$> getWord256
++    AbiBoolType    -> AbiBool . (/= 0) <$> getWord256
+ 
+     AbiBytesType n ->
+       AbiBytes n <$> getBytesWith256BitPadding n
+@@ -274,17 +271,17 @@
+ 
+ putAbi :: AbiValue -> Put
+ putAbi = \case
+-  AbiUInt _ x ->
+-    forM_ (reverse [0 .. 7]) $ \i ->
+-      putWord32be (unsafeInto (shiftR x (i * 32) .&. 0xffffffff))
++  AbiUInt _ (Word256 (Word128 a b) (Word128 c d)) ->
++    putWord64be a >> putWord64be b >> putWord64be c >> putWord64be d
+ 
+-  AbiInt n x   -> putAbi (AbiUInt n (fromIntegral x))
+-  AbiAddress x -> putAbi (AbiUInt 160 (fromIntegral x))
++  AbiInt n x   -> putAbi (AbiUInt n (unsignedWord x))
++  AbiAddress (Addr (Word160 hi lo)) -> putAbi (AbiUInt 160 (Word256 (Word128 0 (fromIntegral hi)) lo))
+   AbiBool x    -> putAbi (AbiUInt 8 (if x then 1 else 0))
+ 
+   AbiBytes n xs -> do
+-    forM_ [0 .. n-1] (putWord8 . BS.index xs)
+-    replicateM_ (roundTo32Bytes n - n) (putWord8 0)
++    let own = BS.take n xs
++    putByteString own
++    putByteString (BS.replicate (roundTo32Bytes n - BS.length own) 0)
+ 
+   AbiBytesDynamic xs -> do
+     let n = BS.length xs
+@@ -440,18 +437,14 @@
+       n <- read <$> P.some P.digitChar
+       if valid n then pure (f n) else P.empty
+ 
+-pack32 :: Int -> [Word32] -> Word256
+-pack32 n xs =
+-  sum [ shiftL x ((n - i) * 32)
+-      | (x, i) <- zip (map into xs) [1..] ]
+-
+-asUInt :: Integral i => Int -> (i -> a) -> Get a
+-asUInt n f = y <$> getAbi (AbiUIntType n)
+-  where y (AbiUInt _ x) = f (fromIntegral x)
+-        y _ = internalError "can't happen"
+-
++-- | Not through 'Integer' or smaller words: fuzzers decode millions of these.
+ getWord256 :: Get Word256
+-getWord256 = pack32 8 <$> replicateM 8 getWord32be
++getWord256 = do
++  a <- getWord64be
++  b <- getWord64be
++  c <- getWord64be
++  d <- getWord64be
++  pure $! Word256 (Word128 a b) (Word128 c d)
+ 
+ roundTo32Bytes :: Integral a => a -> a
+ roundTo32Bytes n = 32 * div (n + 31) 32
+@@ -474,7 +467,8 @@
+ 
+ getBytesWith256BitPadding :: Integral a => a -> Get ByteString
+ getBytesWith256BitPadding i =
+-  (BS.pack <$> replicateM n getWord8)
++  -- a copy, so that a short value does not keep all of what it was read from
++  (BS.copy <$> getByteString n)
+     <* skip ((roundTo32Bytes n) - n)
+   where n = fromIntegral i
+ 
