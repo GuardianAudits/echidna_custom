@@ -5,7 +5,7 @@ module Echidna.Execution where
 
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
-import Control.Monad (when, unless, forM, forM_, foldM, join, void, zipWithM)
+import Control.Monad (when, unless, forM, forM_, join, void, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, liftIO, ask, local, runReaderT)
@@ -59,7 +59,6 @@ import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForRe
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
-import Echidna.Types.World (World(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent, showTest)
 
@@ -264,10 +263,7 @@ callseqWith coreRun origin publishState vm choices = do
   -- clashing with CampaignConf's logicalCoverage field.
   when conf.logicalCoverage $ do
     current <- gets (.logicalCoverage)
-    updated <- foldM
-      (\acc (tx, result) -> updateLogicalCoverage conf.logicalCoverageMaxReasons vm' tx result acc)
-      current
-      results
+    updated <- updateLogicalCoverage conf.logicalCoverageMaxReasons vm' results current
     let setWorkerLogicalCoverage :: WorkerState -> WorkerState
         setWorkerLogicalCoverage workerState =
           workerState { logicalCoverage = updated }
@@ -560,9 +556,9 @@ askInvariants vm0 vm soFar = do
   how <- gets (.nowRunning)
   let failsOn = if env.cfg.campaignConf.foundryInvariantReverts then OnAssertionOrRevert else OnAssertion
   unsure <- liftIO $ unsureTests env
-  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) $ filter (`notElem` unsure) env.testRefs
+  tests <- liftIO $ traverse (\ref -> (ref,) <$> readIORef ref) $ filter (`notElem` unsure) env.invariantRefs
   let asked = Map.fromListWith (flip (<>))
-        [ (addr, [(signature, (ref, test))]) | (ref, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests, signature `Set.member` env.world.invariants ]
+        [ (addr, [(signature, (ref, test))]) | (ref, test@EchidnaTest { testType = AssertionTest OnAssertion signature addr, state = Open }) <- tests ]
   forM_ (Map.toList asked) $ \(addr, invariants) -> do
     returned <- execQuestions (env.coverageSlots V.! slot) vm (env.cfg.testConf.testSender addr) addr (fst <$> invariants)
     -- the others may have failed

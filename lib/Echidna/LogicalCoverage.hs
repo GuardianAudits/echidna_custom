@@ -16,21 +16,23 @@ module Echidna.LogicalCoverage
   , formatLogicalCoverageReport
   ) where
 
+import Control.Monad (forM)
 import Control.Monad.Reader (MonadReader, MonadIO)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as BS16
-import Data.List (sortBy)
+import Data.List (foldl', sortBy)
 import Data.Map (Map)
+import Data.Map.Lazy qualified as LazyMap
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, maybeToList)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8)
-import Data.Vector qualified as V
 import Text.Printf (printf)
 
 import EVM.ABI (AbiValue(..))
-import EVM.Types (VM(..), VMResult(..), VMType(Concrete), EvmError(..), Expr(..))
+import EVM.Types (Addr, VM(..), VMResult(..), VMType(Concrete), EvmError(..), Expr(..))
 
 import Echidna.ABI (calldataLengthOf, encodeSigWithName, signatureCall)
 import Echidna.ContractName (contractNameForAddr)
@@ -50,7 +52,6 @@ import Echidna.LogicalCoverage.Types
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), getNFuzzWorkers)
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Core (coreOf, kindsIn, nameOf)
-import Echidna.Types.Signature (SolCall)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 
 -- | For each kind of fuzz worker what its workers did together, under the name
@@ -61,29 +62,37 @@ logicalCoverageByCore conf states = Map.fromList [ (nameOf kind, together kind) 
   together kind = mergeLogicalCoverage conf.logicalCoverageMaxReasons
     [ state.logicalCoverage | state <- states, state.workerId < getNFuzzWorkers conf, coreOf conf.cores state.workerId == kind ]
 
+-- | Count the calls of a sequence that ended in this state. Contracts and
+-- revert reasons come again and again in a sequence, so their texts are made once.
 updateLogicalCoverage
   :: (MonadReader Env m, MonadIO m)
   => Int
   -> VM Concrete
-  -> Tx
-  -> VMResult Concrete
+  -> [(Tx, VMResult Concrete)]
   -> LogicalCoverage
   -> m LogicalCoverage
-updateLogicalCoverage maxReasons vm tx result (LogicalCoverage m) =
+updateLogicalCoverage maxReasons vm results before = do
+  let called = Set.toList $ Set.fromList [ tx.dst | (tx@Tx { call = SolCall _ }, _) <- results ]
+  names <- Map.fromList <$> forM called (\addr -> (addr,) <$> contractNameForAddr vm addr)
+  let reasons = LazyMap.fromList [ (output, decodeRevertReason output) | (_, VMFailure (Revert (ConcreteBuf output))) <- results ]
+  pure $! foldl' (countCall maxReasons names reasons) before results
+
+countCall :: Int -> Map Addr Text -> LazyMap.Map BS.ByteString Text -> LogicalCoverage -> (Tx, VMResult Concrete) -> LogicalCoverage
+countCall maxReasons names reasons (LogicalCoverage m) (tx, result) =
   case tx.call of
-    SolCall solCall -> do
-      contractName <- contractNameForAddr vm tx.dst
-      let sig = signatureCall solCall
-      let methodKey = encodeSigWithName contractName sig
-      let calldataLen = Just $! calldataLengthOf (snd solCall)
-      let success = isSuccess result
-      let reason = if success then Nothing else failureReason result
-      let existing = Map.findWithDefault (emptyCallStats (length (snd solCall))) methodKey m
-      let !updated = applyCallUpdate maxReasons success calldataLen (snd solCall) reason existing
+    SolCall solCall ->
+      let contractName = names Map.! tx.dst
+          sig = signatureCall solCall
+          methodKey = encodeSigWithName contractName sig
+          calldataLen = Just $! calldataLengthOf (snd solCall)
+          success = isSuccess result
+          reason = if success then Nothing else failureReason reasons result
+          existing = Map.findWithDefault (emptyCallStats (length (snd solCall))) methodKey m
+          !updated = applyCallUpdate maxReasons success calldataLen (snd solCall) reason existing
       -- Data.Map.Strict plus the strict update below keep each stored value
       -- fully evaluated, so it no longer retains the VM, tx, or result.
-      pure $! LogicalCoverage $ Map.insert methodKey updated m
-    _ -> pure $ LogicalCoverage m
+      in LogicalCoverage $! Map.insert methodKey updated m
+    _ -> LogicalCoverage m
 
 formatLogicalStatus :: LogicalCoverage -> String
 formatLogicalStatus (LogicalCoverage stats) =
@@ -247,9 +256,9 @@ isSuccess = \case
   VMSuccess _ -> True
   _ -> False
 
-failureReason :: VMResult Concrete -> Maybe Text
-failureReason = \case
-  VMFailure (Revert (ConcreteBuf bs)) -> Just $ decodeRevertReason bs
+failureReason :: LazyMap.Map BS.ByteString Text -> VMResult Concrete -> Maybe Text
+failureReason reasons = \case
+  VMFailure (Revert (ConcreteBuf bs)) -> LazyMap.lookup bs reasons
   VMFailure err -> Just $ "Error(" <> T.pack (show err) <> ")"
   _ -> Nothing
 

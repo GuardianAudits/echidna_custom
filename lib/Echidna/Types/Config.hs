@@ -194,6 +194,8 @@ data Env = Env
   , bus :: Bus
 
   , testRefs :: [IORef EchidnaTest]
+  , invariantRefs :: [IORef EchidnaTest]
+    -- ^ Those of 'testRefs' that foundry workers ask after calls, found once: they ask often
   , hevmQueue :: Maybe HevmQueue
     -- ^ What hevm has to run while foundry workers go on, see 'Echidna.Shorten.withThreads'
   , coverageRefInit :: IORef CoverageMap

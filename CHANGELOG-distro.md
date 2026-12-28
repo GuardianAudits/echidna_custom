@@ -27,6 +27,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 ### Fixed
 
 * A project whose build has the syntax trees of solc starts faster: the export of crytic-compile is decoded once and not three times
+* Calls cost less outside the EVM, about a tenth on suites with small calls: hevm reads and writes arguments in whole words, and the texts for the logical coverage are made once per sequence
 * hevm runs calls to the precompiled contracts 0x0a to 0x11 (blobs and BLS12-381), with the code that evm2 has for them, also with `engine: hevm`. Before, such a call ended the worker or counted as reverted, and no failure behind one could be confirmed. They cost as much as in evm2 now. A build without evm2 still cannot run them: there the call counts as reverted, as in the next line
 * A call that hevm cannot run no longer ends the worker, of any kind and with both engines. It counts as reverted. The log tells it at the 1st, 10th, 100th... time and the status line has their number: `calls hevm cannot run`. A failure that hevm cannot confirm for that reason is kept in the folder `unconfirmed`. In the constructor and `setUp` it is an error as before
 * A coverage report at the end that does not fit into the memory is left out with a message, and the program goes on. Before, it ended there. The corpus is saved before the reports
