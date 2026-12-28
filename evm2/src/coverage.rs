@@ -2,7 +2,7 @@
 //! every jump, here each piece and jump is reported once per worker and depth.
 use alloy_primitives::{B256, hex, keccak256, map::{HashMap, HashSet}};
 use evm2::interpreter::op;
-use std::{borrow::Cow, collections::BTreeMap, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
 
 /// Straight code from `start`: it can only be entered there, and `last` is its last instruction.
 #[derive(Clone, Copy)]
@@ -46,6 +46,41 @@ impl Code {
             pc += size(opcode);
         }
         Self { creation, bytes: bytes.to_vec(), blocks, index }
+    }
+
+    /// The operands in which another runtime code differs, or nothing if it differs anywhere else.
+    /// Codes that differ in operands only have the same blocks.
+    fn other_operands(&self, other: &Self) -> Option<Vec<Range<usize>>> {
+        if self.creation || other.creation || self.bytes.len() != other.bytes.len() {
+            return None;
+        }
+        let (mut pc, mut found) = (0, Vec::new());
+        while pc < self.bytes.len() {
+            let next = (pc + size(self.bytes[pc])).min(self.bytes.len());
+            if self.bytes[pc] != other.bytes[pc] {
+                return None;
+            }
+            if self.bytes[pc..next] != other.bytes[pc..next] {
+                found.push(pc + 1..next);
+            }
+            pc = next;
+        }
+        Some(found)
+    }
+
+    /// Whether these bytes are this code but for some of its operands.
+    fn is_but_for(&self, operands: &[Range<usize>], bytes: &[u8]) -> bool {
+        if self.bytes.len() != bytes.len() {
+            return false;
+        }
+        let mut from = 0;
+        for operand in operands {
+            if self.bytes[from..operand.start] != bytes[from..operand.start] {
+                return false;
+            }
+            from = operand.end;
+        }
+        self.bytes[from..] == bytes[from..]
     }
 
     /// The instructions of a block.
@@ -107,11 +142,14 @@ pub struct Unit {
     marks: Vec<Mark>,
     /// Same table and hash as Echidna's `recordEdge`.
     edges: Vec<u64>,
+    /// The operands that differ between the codes of this unit, in order, see `Seen::same_code`.
+    immutables: Vec<Range<usize>>,
 }
 
 #[derive(Default)]
 pub struct Seen {
     pub units: Vec<Unit>,
+    /// The unit of a code. Several codes can be one unit.
     numbers: HashMap<(bool, B256), u32>,
     /// The codes that Echidna has not been sent yet. One that only runs
     /// deeper than the depths that are marked is never new, and still counted.
@@ -255,15 +293,60 @@ impl Seen {
         // is one contract with all its constructor arguments.
         let program = code_program(creation, bytes);
         let (hash, bytes) = program.as_ref().map_or((hash, bytes), |program| (keccak256(program), &program[..]));
-        let next = self.units.len() as u32;
-        let number = *self.numbers.entry((creation, hash)).or_insert(next);
-        if number == next {
+        if let Some(&number) = self.numbers.get(&(creation, hash)) {
+            return number;
+        }
+        let known = |unit: &Unit| !creation && !unit.immutables.is_empty() && unit.code.is_but_for(&unit.immutables, bytes);
+        let number = self.units.iter().position(known).unwrap_or(self.units.len()) as u32;
+        self.numbers.insert((creation, hash), number);
+        if number as usize == self.units.len() {
             let code = codes.get(creation, hash, bytes);
             let marks = vec![Mark::default(); code.blocks.len()];
-            self.units.push(Unit { code, sent: false, marks, edges: vec![0; 1024] });
+            self.units.push(Unit { code, sent: false, marks, edges: vec![0; 1024], immutables: Vec::new() });
             self.unsent.push(number);
         }
         number
+    }
+
+    /// Echidna found that two units are one contract, deployed with other immutables. From now on
+    /// the code of `unit` belongs to unit `to`, which then knows what both have reached, and so does
+    /// every later code that differs from it in the same operands only. The number `unit` stays
+    /// valid: its counts so far are still taken under it. Only between calls. Returns whether the
+    /// codes are one, which they are not if they differ in more than operands.
+    pub fn same_code(&mut self, unit: u32, to: u32) -> bool {
+        let now = |seen: &Self, number: u32| {
+            let code = &seen.units.get(number as usize)?.code;
+            seen.numbers.get(&(code.creation, keccak256(&code.bytes))).copied()
+        };
+        let (Some(unit), Some(to)) = (now(self, unit), now(self, to)) else { return false };
+        if unit == to {
+            return true;
+        }
+        let Some(mut immutables) = self.units[to as usize].code.other_operands(&self.units[unit as usize].code) else {
+            return false;
+        };
+        let old = &mut self.units[unit as usize];
+        immutables.append(&mut old.immutables);
+        let depths: Vec<u64> = old.marks.iter().map(|mark| mark.depths).collect();
+        let edges = old.edges.clone();
+
+        let new = &mut self.units[to as usize];
+        immutables.append(&mut new.immutables);
+        immutables.sort_by_key(|operand| operand.start);
+        immutables.dedup();
+        new.immutables = immutables;
+        new.marks.iter_mut().zip(depths).for_each(|(mark, depths)| mark.depths |= depths);
+        new.edges.iter_mut().zip(edges).for_each(|(word, edges)| *word |= edges);
+
+        self.numbers.values_mut().filter(|number| **number == unit).for_each(|number| *number = to);
+        let reached: Vec<_> = self.reached.extract_if(|known, _| known.0 == unit).collect();
+        for ((_, block, depth), at) in reached {
+            let known = self.reached.entry((to, block, depth)).or_default();
+            *known = at.max(*known);
+        }
+        let endings: Vec<_> = self.endings.extract_if(|known| known.0 == unit).collect();
+        self.endings.extend(endings.into_iter().map(|(_, last, ending)| (to, last, ending)));
+        true
     }
 
     /// Enters the block at `pc`, coming from block `from` of the same frame.
@@ -529,7 +612,7 @@ impl Seen {
     /// After a call, what Echidna has to do. 1: forget the numbers of the
     /// codes, they start again with the next call. 2: take the counts, before that.
     pub fn after_call(&mut self) -> u64 {
-        self.full = self.units.len() > 3000;
+        self.full = self.units.len() > 3000 || self.numbers.len() > 100_000;
         let take = self.counting && (self.full || self.waiting >= TAKE_EVERY);
         self.full as u64 | (take as u64) << 1
     }
@@ -548,6 +631,75 @@ pub const START: u32 = NONE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two pushes of 32 bytes in the first block, and a jump to one of two ends.
+    fn with_immutables(first: u8, second: u8) -> Vec<u8> {
+        [&[op::PUSH32][..], &[first; 32], &[op::PUSH32], &[second; 32], &hex!("5f35604857005b00")].concat()
+    }
+
+    #[test]
+    fn a_contract_is_one_unit_with_all_its_immutables() {
+        let (mut seen, codes) = (Seen::default(), Codes::default());
+        seen.counting = true;
+        let unit = |seen: &mut Seen, creation, code: &[u8]| seen.unit(&codes, creation, keccak256(code), code);
+        let first = unit(&mut seen, false, &with_immutables(1, 1));
+        let second = unit(&mut seen, false, &with_immutables(2, 1));
+        assert_ne!(first, second, "nobody said yet that they are one contract");
+        let end = with_immutables(1, 1).len() - 2;
+
+        // each of them reaches something else, and one of them stops inside its first block at depth 1
+        seen.enter(first, 0, START, 0);
+        seen.enter(second, 0, 0, end);
+        seen.ended((second, end as u32 + 1), Ending::Other);
+        let (block, fresh) = seen.enter(second, 1, START, 0);
+        seen.cut(second, block, 1, fresh, 33);
+        seen.keep(false);
+        let new = |seen: &mut Seen| (std::mem::take(&mut seen.blocks), std::mem::take(&mut seen.edges), std::mem::take(&mut seen.parts));
+        let (blocks, edges, parts) = new(&mut seen);
+        assert_eq!((blocks.len(), edges.len(), parts.len()), (2, 1, 1));
+
+        assert!(seen.same_code(second, first));
+        assert!(seen.same_code(second, first), "again, with the old number");
+        assert_eq!(unit(&mut seen, false, &with_immutables(2, 1)), first);
+        // nothing that either of them reached is new
+        seen.enter(first, 0, 0, end);
+        assert!(!seen.ended((first, end as u32 + 1), Ending::Other));
+        let (block, fresh) = seen.enter(first, 1, START, 0);
+        seen.cut(first, block, 1, fresh, 33);
+        assert_eq!(new(&mut seen), Default::default());
+        seen.keep(true);
+        // and no entry is lost, also none of the old number
+        seen.units.iter_mut().for_each(|unit| unit.sent = true);
+        let entries = |seen: &Seen, unit: u32| seen.units[unit as usize].marks.iter().map(|mark| mark.done).sum::<u64>();
+        assert_eq!((entries(&seen, first), entries(&seen, second)), (2, 1));
+        assert_eq!(seen.stops.len(), 2);
+        let mut counts = Vec::new();
+        seen.take_counts(&mut counts);
+        assert_eq!(counts[..2], [0, 2], "both numbers have counts");
+
+        // a third value of the same immutable is known at once, one of another is not
+        let units = seen.units.len();
+        assert_eq!(unit(&mut seen, false, &with_immutables(3, 1)), first);
+        assert_eq!(seen.units.len(), units);
+        let other = unit(&mut seen, false, &with_immutables(3, 2));
+        assert_ne!(other, first);
+        let last = unit(&mut seen, false, &with_immutables(3, 3));
+        assert!(seen.same_code(last, other) && seen.same_code(second, last));
+        for code in [with_immutables(1, 1), with_immutables(3, 2), with_immutables(8, 9)] {
+            assert_eq!(unit(&mut seen, false, &code), other);
+        }
+
+        // other instructions, another length, creation codes, numbers that do not exist
+        let mut changed = with_immutables(1, 1);
+        changed[end + 1] = op::INVALID;
+        let changed = unit(&mut seen, false, &changed);
+        let longer = unit(&mut seen, false, &[&with_immutables(1, 1)[..], &[0]].concat());
+        let creation = [1, 2].map(|value| unit(&mut seen, true, &with_immutables(value, 1)));
+        assert_ne!(creation[0], creation[1]);
+        for (unit, to) in [(changed, first), (longer, first), (creation[0], creation[1]), (creation[0], first), (99, first), (first, 99)] {
+            assert!(!seen.same_code(unit, to));
+        }
+    }
 
     #[test]
     fn clones_of_one_implementation_are_one_unit() {

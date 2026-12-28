@@ -189,6 +189,16 @@ pub unsafe extern "C" fn evm2_machine_counts(machine: *mut Machine, out_len: *mu
     unsafe { give(out, out_len) }
 }
 
+/// Two numbers of codes are one contract, deployed with other immutables: from now on its code has
+/// the number `to`, with the coverage of both. Counts can still come with the number `unit` as well.
+/// Only between calls, and only for runtime codes that differ in nothing but operands. Otherwise
+/// nothing changes, and the answer is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_machine_same_code(machine: *mut Machine, unit: u64, to: u64) -> u64 {
+    let (Ok(unit), Ok(to)) = (unit.try_into(), to.try_into()) else { return 0 };
+    unsafe { &mut *machine }.seen().same_code(unit, to) as u64
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_free(out: *mut u64, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(out, len)) });
