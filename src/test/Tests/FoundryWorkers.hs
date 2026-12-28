@@ -11,7 +11,7 @@ import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, partition, sort)
 import Data.Map qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -342,14 +342,15 @@ foundryWorkerTests = testGroup "Foundry workers"
         let env = env0 { hevmQueue = Just queue }
             files = listDirectory (dir </> waitingFolder)
             wait = testsWithSecond env >>= \found -> when (null found) $ threadDelay 5000 >> wait
-            run = runWaiting env queue >>= \more -> when more run
-        -- nobody runs what waits while these are replayed
-        worker <- forkFinally (void $ work env vm dict [ ("", pure $ Just [basicTx "some" [AbiUInt 256 x] 0x10000 env.cfg.solConf.contractAddr 1000000 (0, 0)]) | x <- [1, 1, 2] ] 1) (const $ pure ())
+        end <- newEmptyMVar
+        -- nobody runs what waits while these are replayed. Then the worker waits until all is run
+        void $ forkFinally (void $ work env vm dict [ ("", pure $ Just [basicTx "some" [AbiUInt 256 x] 0x10000 env.cfg.solConf.contractAddr 1000000 (0, 0)]) | x <- [1, 1, 2] ] 1) (putMVar end)
         timeout 60_000_000 wait >>= (@?= Just ())
-        killThread worker
         failures env >>= (@?= [])
         files >>= assertBool "a sequence that waits has no file" . (>= 2) . length
-        run
+        let run = runWaiting env queue >>= \ran -> tryReadMVar end >>= \ended ->
+              when (ran || isNothing ended) $ threadDelay 1000 >> run
+        timeout 60_000_000 run >>= (@?= Just ())
         tests <- traverse readIORef env.testRefs
         [ ((.call) <$> test.reproducer) | test <- tests, nameOfTest test == "some", didFail test ] @?= [[SolCall ("some", [AbiUInt 256 2])]]
         files >>= (@?= [])
