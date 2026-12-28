@@ -427,6 +427,9 @@ impl Seen {
         for (unit, block) in self.entered.drain(..) {
             let mark = &mut self.units[unit as usize].marks[block as usize];
             let entries = std::mem::take(&mut mark.in_call);
+            if entries == 0 {
+                continue; // every frame stopped inside the block, see `cut`
+            }
             if let Some(run) = &mut self.run {
                 run.entered.push((unit, block, entries, reverted));
                 continue;
@@ -635,6 +638,39 @@ mod tests {
     /// Two pushes of 32 bytes in the first block, and a jump to one of two ends.
     fn with_immutables(first: u8, second: u8) -> Vec<u8> {
         [&[op::PUSH32][..], &[first; 32], &[op::PUSH32], &[second; 32], &hex!("5f35604857005b00")].concat()
+    }
+
+    #[test]
+    fn a_run_has_the_same_counts_as_its_calls() {
+        let code = with_immutables(1, 1);
+        let counts = |of_run: bool, calls: &[(bool, bool)]| {
+            let (mut seen, codes) = (Seen::default(), Codes::default());
+            seen.counting = true;
+            let unit = seen.unit(&codes, false, keccak256(&code), &code);
+            seen.units[unit as usize].sent = true;
+            let (mut run, mut out) = (OfRun::default(), Vec::new());
+            for &(stops, reverted) in calls {
+                if of_run {
+                    seen.begin_call_of_run(std::mem::take(&mut run));
+                }
+                let (block, _) = seen.enter(unit, 0, START, 0);
+                let (block, fresh) = seen.enter(unit, 0, block, code.len() - 2);
+                if stops {
+                    seen.cut(unit, block, 0, fresh, code.len() as u32 - 2);
+                }
+                seen.keep(reverted);
+                if of_run {
+                    run = seen.end_call_of_run(None).0;
+                }
+            }
+            if of_run { seen.counts_of_run(&run, &mut out) } else { seen.take_counts(&mut out) }
+            out
+        };
+        // whether the frame stops inside the second block, and whether the call reverts
+        let all = [(true, false), (true, true), (false, true), (false, false)];
+        for calls in [&all[..], &all[..2], &all[2..]] {
+            assert_eq!(counts(true, calls), counts(false, calls));
+        }
     }
 
     #[test]
