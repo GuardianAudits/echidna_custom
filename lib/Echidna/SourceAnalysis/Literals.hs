@@ -7,9 +7,11 @@ module Echidna.SourceAnalysis.Literals
   , ProjectCode(..), projectCode, isTestFunction, readProjectCode, describeCode
   ) where
 
+import Control.Monad (filterM)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
-import Data.List (foldl', intercalate, isPrefixOf, isSuffixOf, partition, sortOn)
+import Data.List (foldl', intercalate, isPrefixOf, isSuffixOf, nub, partition, sort, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -18,7 +20,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import System.Directory (makeAbsolute)
+import System.Directory (doesDirectoryExist, listDirectory, makeAbsolute, pathIsSymbolicLink)
 import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
 import EVM.ABI (AbiType)
@@ -99,10 +101,42 @@ readProjectCode :: [FilePath] -> FilePath -> FilePath -> [SolcContract] -> Sourc
 readProjectCode more tested root contracts cache = do
   absRoot <- makeAbsolute root
   folders <- projectFolders root
+  notBuilt <- maybe (pure []) (filesNotIn cache absRoot) folders
   let noTests = [ T.unpack $ T.dropEnd 1 file
                 | contract <- contracts, let file = fst $ T.breakOnEnd ":" contract.contractName
                 , not $ any (isTestFunction . (.name)) contract.abiMap ]
-  pure $ projectCode more tested absRoot folders noTests cache
+        <> [ file | (file, source) <- notBuilt, holdsNoTests source ]
+      next = maybe 0 ((+ 1) . fst) $ Map.lookupMax cache.files
+  pure $ projectCode more tested absRoot folders noTests cache { files = cache.files <> Map.fromList (zip [next ..] notBuilt) }
+
+-- | The Solidity files in the folders for sources and tests that the build left out.
+-- A build of the tested contract alone has only what that imports. Forge reads the
+-- others too: a library in the test folder that nobody imports can hold constants.
+filesNotIn :: SourceCache -> FilePath -> ProjectFolders -> IO [(FilePath, ByteString)]
+filesNotIn cache absRoot folders = do
+  paths <- concat <$> mapM solidityIn (nub [ folder | folder <- normalise . (absRoot </>) <$> [folders.src, folders.test], not $ isRoot folder ])
+  mapM (\path -> (path,) <$> BS.readFile path) $ filter ((`Set.notMember` built) . pathUnder absRoot) $ nub paths
+  where
+  built = Set.fromList $ pathUnder absRoot . fst <$> solidityFiles cache
+  -- the libraries and the output lie there as well
+  isRoot folder = pathUnder absRoot folder == pathUnder absRoot "."
+  solidityIn path = do
+    isFolder <- doesDirectoryExist path
+    if not isFolder then pure [ path | ".sol" `isSuffixOf` path ] else do
+      inside <- map (path </>) <$> listDirectory path
+      -- a link can lead back to where it is
+      concat <$> (mapM solidityIn =<< filterM (fmap not . pathIsSymbolicLink) (sort inside))
+
+-- | Whether a contract in this file has no test of its own. What it inherits is not
+-- seen: only the compiler knows that.
+holdsNoTests :: ByteString -> Bool
+holdsNoTests = go . tokens
+  where
+  go code = case break isContract code of
+    (_, _ : rest) -> let (own, others) = break isContract rest in none own || go others
+    _ -> False
+  isContract = (`elem` map Name ["contract", "interface", "library"])
+  none code = and [ not $ isTestFunction $ T.pack $ BS8.unpack name | (Name "function", Name name) <- zip code (drop 1 code) ]
 
 -- | Functions that make a contract a test, by TestFunctionKind::classify in
 -- crates/common/src/traits.rs.
@@ -162,10 +196,13 @@ projectCode more tested absRoot known noTests cache = ProjectCode
   libraries = ["lib", "node_modules", "script"]
   isIn path = any $ \folder -> parts folder `isPrefixOf` parts path
   root = parts "."
-  parts = up . splitDirectories . normalise . (absRoot </>) . foundryPath absRoot
-  -- a/../b is b
-  up = reverse . foldl' (\done part -> if part == ".." then drop 1 done else part : done) []
+  parts = pathUnder absRoot
   relative path = if root `isPrefixOf` parts path then joinPath $ drop (length root) (parts path) else path
+
+-- | The folders that lead to a file, and its name. That a/../b is b counts.
+pathUnder :: FilePath -> FilePath -> [FilePath]
+pathUnder absRoot = up . splitDirectories . normalise . (absRoot </>) . foundryPath absRoot
+  where up = reverse . foldl' (\done part -> if part == ".." then drop 1 done else part : done) []
 
 -- | For the log: whoever reads it sees whether the protocol is missing.
 describeCode :: ProjectCode -> String

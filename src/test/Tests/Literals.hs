@@ -3,6 +3,7 @@ module Tests.Literals (literalTests) where
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
+import Control.Monad (forM_)
 import Data.Aeson (Value(..))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString (ByteString)
@@ -13,6 +14,7 @@ import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.Text.Encoding (encodeUtf8)
+import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 
@@ -22,7 +24,7 @@ import EVM.Types (keccak')
 import Common (overrideQuiet)
 import Echidna.Config (defaultConfig)
 import Echidna.Solidity.Foundry (ProjectFolders(..), projectFolders)
-import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), literalsIn, literalsOf, enumsOf, projectCode)
+import Echidna.SourceAnalysis.Literals (Literals(..), ProjectCode(..), literalsIn, literalsOf, enumsOf, projectCode, readProjectCode)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Config (EConfig(..))
 
@@ -160,6 +162,18 @@ literalTests = testGroup "Literals of the source"
           code = projectCode [] "test/Fuzz.sol" "/home/p" (Just folders) noTests SourceCache { files = Map.fromList (zip [0 ..] files), asts = mempty }
       Set.toList code.literals.numbers @?= [1, 2, 3, 4, 5, 6, 10]
       code.leftOut @?= ["test/Unit.t.sol", "test/OnlyHere.t.sol", "test/Other.sol", "test/Mock.t.sol", "lib/t/base/Base.sol"]
+  , testCase "files that a build of the tested contract alone left out" $
+      withSystemTempDirectory "files" $ \dir -> do
+        writeFile (dir </> "foundry.toml") "[profile.default]"
+        writeFile (dir </> ".foundry-folders.json") "{\"profile\":\"default\",\"out\":\"out\",\"src\":\"src\",\"test\":\"test\"}"
+        forM_ [ ("src", "Unused.sol", "contract Unused { uint a = 1; }")
+              , ("test/mocks", "Schemas.sol", "library Schemas { string constant s = 'Pay(uint256 amount)'; uint constant a = 2; }")
+              , ("test", "Unit.sol", "import './Helper.t.sol'; contract Unit { function testIt() public { f(3); } }")
+              , ("test", "Unit.t.sol", "contract Helper { uint a = 4; }"), ("lib/mocks", "Mock.sol", "contract Mock { uint a = 5; }") ] $ \(folder, file, source) -> do
+          createDirectoryIfMissing True (dir </> folder)
+          writeFile (dir </> folder </> file) source
+        code <- readProjectCode [] "test/Fuzz.sol" dir [] SourceCache { files = Map.fromList [(0, ("test/Fuzz.sol", "6"))], asts = mempty }
+        (Set.toList code.literals.numbers, Set.toList code.literals.strings, code.files) @?= ([1, 2, 6], ["Pay(uint256 amount)"], 3)
   , testCase "a copy of a project brings the folders that forge named" $
       withSystemTempDirectory "folders" $ \dir -> do
         writeFile (dir </> ".foundry-folders.json") "{\"profile\":\"ci\",\"out\":\"build\",\"src\":\"contracts\",\"test\":\"fuzzing\"}"
