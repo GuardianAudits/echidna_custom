@@ -34,6 +34,8 @@ module Echidna.Evm2
   , newJudging
   , judgeAfresh
   , isNewTo
+  , judgedBy
+  , entryLike
   , handInCounts
   , sameOutcome
   , tellResult
@@ -59,12 +61,12 @@ import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Foldable (foldl', toList)
-import Data.List.NonEmpty (NonEmpty(..))
+import Data.List.NonEmpty (nonEmpty)
 import Data.Map.Merge.Strict qualified as Merge
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Either (isRight)
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Primitive.PrimArray (readPrimArray, writePrimArray)
 import Data.Primitive.PrimVar (newPrimVar, fetchAddInt)
 import Data.Text qualified as T
@@ -182,8 +184,9 @@ coverageByKind env = Map.fromList <$> forM kinds (\kind -> do
 hasOwnCoverage :: CampaignConf -> CoreKind -> Bool
 hasOwnCoverage conf kind = case (rulesFor conf kind).newRule of
   EchidnaNew -> length kinds > 1
+  -- only for the calls that hevm runs, the machine says the others
+  MedusaNew -> length kinds > 1
   NewToAll -> any ((== MedusaNew) . (.newRule) . rulesFor conf) kinds
-  MedusaNew -> False
   where kinds = kindsIn conf.cores
 
 -- | The machine of the fuzz worker with this slot, before its first call. The
@@ -210,13 +213,18 @@ workerFor shared ref counts rule = readIORef ref >>= \case
     advice <- newIORef noAdvice
     forM_ counts $ const $ c_machineCount machine
     judge <- case rule of
-      Just (kind, MedusaNew) -> Just BySteps <$ c_machineJudge machine (fromIntegral (fromEnum kind))
-      Just (kind, _) -> pure $ Just $ ByCoverage $
-        shared.coverageOf Map.! kind :| [ foundrys | kind == Echidna, Just foundrys <- [Map.lookup Foundry shared.coverageOf] ]
+      Just (kind, MedusaNew) -> Just (BySteps $ coveragesOf shared kind) <$ c_machineJudge machine (fromIntegral (fromEnum kind))
+      Just (kind, _) -> pure $ ByCoverage <$> nonEmpty (coveragesOf shared kind)
       Nothing -> pure Nothing
     let worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice }
     writeIORef ref (Just worker)
     pure worker
+
+-- | The coverages beside that of all workers to which calls of this kind are added.
+-- By the first one Echidna's rule says what is new.
+coveragesOf :: Shared -> CoreKind -> [KindCoverage]
+coveragesOf shared kind = mapMaybe (`Map.lookup` shared.coverageOf) $
+  kind : [ Foundry | kind `notElem` [Medusish, Foundry] ]
 
 -- | Note which contracts the machine has now. They are compared by pointer,
 -- so it has to be the map itself, not a computation that gives it.
@@ -341,7 +349,7 @@ judgeAfresh env evm2 vm (Judging ref) = do
   shared <- sharedFor env evm2 vm
   worker <- workerFor shared ref Nothing Nothing
   c_machineJudgeAlone worker.machine
-  writeIORef ref $ Just worker { judge = Just BySteps }
+  writeIORef ref $ Just worker { judge = Just (BySteps []) }
 
 -- | Whether this call is new to the machine, or 'Nothing' when evm2 cannot run it.
 isNewTo :: Env -> Evm2 -> Judging -> VM Concrete -> Tx -> IO (Maybe Bool)
@@ -349,6 +357,13 @@ isNewTo env evm2 (Judging ref) vm tx =
   callEvm2 env evm2 { reports = NoCoverage } (Just ref) Nothing Nothing (const (pure Nothing)) tx vm <&> \case
     Right (_, _, _, new) -> Just new
     Left _ -> Nothing
+
+-- | The coverages of 'coveragesOf' for a call of this worker that hevm runs, when
+-- 'judgeIn' says that calls are judged by one. The 'VM' is that before the call.
+judgedBy :: Env -> Evm2 -> CovSlot -> VM Concrete -> IO [KindCoverage]
+judgedBy env evm2 slot vm = case judgeIn env evm2 slot of
+  Nothing -> pure []
+  Just (kind, _) -> (`coveragesOf` kind) <$> sharedFor env evm2 vm
 
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
@@ -594,10 +609,10 @@ getCoverage env evm2 worker entryOf result = do
   newToKind <- (== 1) <$> word64
   lift . settle evm2 worker =<< word64
   pure $ case worker.judge of
-    Just BySteps -> newToKind
+    Just (BySteps _) -> newToKind
     _ -> or blocks || or edges || grew
   where
-    ofKinds = case worker.judge of { Just (ByCoverage kinds) -> toList kinds; _ -> [] }
+    ofKinds = case worker.judge of { Just (ByCoverage kinds) -> toList kinds; Just (BySteps kinds) -> kinds; Nothing -> [] }
     entriesOf contract = entryOf contract >>= traverse (\entry ->
       (entry,) <$> traverse (\coverage -> (coverage,) <$> entryLike coverage entry) ofKinds)
     -- A contract that was deployed before with other immutables is another code for

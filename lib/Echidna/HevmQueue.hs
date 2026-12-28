@@ -1,5 +1,5 @@
 -- | hevm has the last word about every failure, but it can be fifty times slower
--- than evm2, and a sequence of a foundry worker can have five times 'seqLen'
+-- than evm2, and a sequence that began at a saved state can have five times 'seqLen'
 -- calls. A worker that waits for that stands still when it finds most. So what
 -- hevm has to run for other workers than those of Echidna waits here, and a
 -- thread beside the workers does it, see "Echidna.Shorten".

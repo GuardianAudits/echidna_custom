@@ -257,19 +257,19 @@ shrinkTx tx =
       ]
   in join $ usuallyRarely (join (uniform possibilities)) (pure $ removeCallTx tx)
 
-mutateTx :: (MonadRandom m) => Tx -> m Tx
-mutateTx tx@Tx{call = SolCall c} = do
+mutateTx :: (MonadRandom m) => Bool -> Tx -> m Tx
+mutateTx smallSteps tx@Tx{call = SolCall c} = do
   f <- oftenUsually skip mutate
   f c
-  where mutate z = mutateAbiCall z >>= \c' -> pure tx { call = SolCall c' }
+  where mutate z = mutateAbiCall smallSteps z >>= \c' -> pure tx { call = SolCall c' }
         skip _ = pure tx
-mutateTx tx = pure tx
+mutateTx _ tx = pure tx
 
 -- | Change the values of a call of the corpus a little, by the rule of the
 -- worker. A wait and raw calldata stay as they are, and so does the delay.
 changeTx :: MonadRandom m => GenDict -> Tx -> m Tx
 changeTx dict tx = case (dict.valueRule, tx.call) of
-  (EchidnaValues, _) -> mutateTx tx
+  (EchidnaValues, _) -> mutateTx dict.smallSteps tx
   (MedusaValues, SolCall call) -> (\changed -> tx { call = SolCall changed }) <$> mutateCallMedusa dict call
   (MedusaValues, _) -> pure tx
 

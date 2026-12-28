@@ -12,7 +12,7 @@ import Data.List (find, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -42,14 +42,14 @@ import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
 import Echidna.Solidity.Foundry (artifactFolder, enumFunctions)
-import Echidna.SourceAnalysis.Literals (literalsIn, ProjectCode(..), readProjectCode)
+import Echidna.SourceAnalysis.Literals (ProjectCode(..), dictionaryValues, literalsIn, medusaLiterals, readProjectCode)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Core (CoreKind(..), kindsIn)
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
@@ -110,7 +110,8 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
   isProject <- doesDirectoryExist (NE.head solFiles)
   let root = if isProject then NE.head solFiles else "."
       workersOfFoundry = Foundry `elem` campaignConf.cores
-  code <- if workersOfFoundry
+      withSourceNumbers = fromMaybe (length (kindsIn campaignConf.cores) > 1 && null slitherInfo.constantValues) campaignConf.sourceNumbers
+  code <- if workersOfFoundry || withSourceNumbers
     then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) root contracts buildOutput.sources
     else pure env0.projectCode
 
@@ -129,6 +130,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     env = env0 { cluster, breakCollector, projectCode = code { withEnums } }
     deployedAddresses = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
     constants = enhanceConstants slitherInfo
+                <> (if withSourceNumbers then dictionaryValues code.literals else mempty)
                 <> timeConstants
                 <> extremeConstants
                 <> staticAddresses solConf
@@ -157,7 +159,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
                      (returnTypes contracts)
                      nonViewPureSigs
                      (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap))
-           { medusaStart }
+           { medusaStart, smallSteps = campaignConf.smallSteps } :: GenDict
   pure (vm, env, dict)
 
 -- | What to say when no contract has the hash of its sources in its metadata. A
@@ -209,10 +211,11 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
   hevmStopped <- newIORef 0
+  foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || Medusish `elem` cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef mempty
-  medusishCorpusRef <- newIORef mempty
-  foundryCorpusRef <- newIORef mempty
+  otherCorpora <- Map.fromList <$> sequence [ (kind,) <$> newIORef mempty | kind <- [minBound ..], kind /= Echidna ]
+  starts <- if EchidnaDeep `elem` cfg.campaignConf.cores then Just <$> newIORef mempty else pure Nothing
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   -- One coverage slot per agent (fuzz workers and the optional symbolic
   -- worker) plus a trailing one for deployment-time coverage.
@@ -230,7 +233,6 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   let asked wanted = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest how signature _ }) <- zip testRefs tests, wanted how signature ]
       foundryInvariants = asked $ \how signature -> how /= OnRevertOrFalse && signature `Set.member` world.invariants
       medusishInvariants = asked $ \how _ -> how == OnRevertOrFalse
-  endedBy <- newIORef mempty
   evm2 <- if cfg.campaignConf.engine == Hevm then pure Nothing else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
   forkContracts <- newIORef mempty
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
@@ -242,11 +244,12 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
       projectCode = mempty -- see 'prepareContract'
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, medusishCorpusRef, foundryCorpusRef, initialCorpusReplayRef, testRefs, foundryInvariants, medusishInvariants, endedBy, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, initialCorpusReplayRef, testRefs, foundryInvariants, medusishInvariants, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor
              , evm2
+             , foundBy
              , hevmQueue = Nothing
              , hevmStopped
              , cluster = Nothing

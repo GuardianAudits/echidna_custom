@@ -14,6 +14,28 @@ each kind, and `[echidna, echidna, foundry]` makes every third one a foundry
 worker. Without the key all are echidna workers, as before. Every shard of a
 cluster follows its own config.
 
+## Echidna workers that begin deeper
+
+```yaml
+cores: [echidna, echidna-deep, foundry]
+```
+
+A sequence of an echidna worker has at most `seqLen` calls from `setUp`. What needs more
+calls it cannot find. An `echidna-deep` worker is an echidna worker with one difference:
+each of its sequences begins at a state that a kept sequence left. All kinds of workers
+leave such states, whenever one of their sequences goes into the corpus. The worker takes
+any of the newest 256 (`startsKept`) with the same chance, and after `setUp` it begins only
+while there is none.
+
+- All calls it makes are its own choice, by the rules, the corpus and the coverage of its
+  kind. It gets no calls of other workers, and the others get nothing from it.
+- A file in the corpus folder, and the sequence of a failure, has all calls from `setUp`
+  on, up to five times `seqLen`. Like those of foundry workers its failures are run in hevm and
+  shortened beside the workers.
+- It needs `engine: evm2` and `coverage: true`.
+- In a cluster the pieces that it takes from other shards still begin after `setUp`.
+- Without this name in the list no state is kept, and everything runs as before.
+
 ## Foundry workers
 
 The code of Foundry's invariant fuzzer chooses their calls, one by one, with a
@@ -49,8 +71,9 @@ cores: [echidna, medusish, foundry]
 
 What differs from Medusa on purpose: hevm confirms every failure, shortening runs beside
 the worker, and functions `test*` and `table*` are not called without
-`callTestFunctions`. All workers
-share the start corpus: each replays a part, and what it keeps all can use.
+`callTestFunctions`. All workers share the start corpus: each replays a part, and what it
+keeps all can use. As in Medusa the numbers of the sources are always arguments, whatever
+`sourceNumbers` says.
 `switchesOff` takes single rules away, to measure what they are worth.
 
 ## What they share
@@ -63,8 +86,8 @@ What they share:
 - The corpus on disk. All kinds load it at the start and write to the same folder.
   The foundry workers replay the start corpus together, each file once.
 - New coverage, in the reports. A sequence of a foundry worker is written to a file if
-  it covers what no foundry or echidna worker covered before. The other kinds each go by
-  what is new to them.
+  it covers what no worker but the medusish ones covered before. The other kinds each go
+  by what is new to them.
 - Tests. A failure belongs to the first worker that finds it. The log names the
   kind: `(foundry worker, new sequence)`.
 
@@ -75,7 +98,7 @@ Foundry workers give each other what gets into their own corpus only with
 
 hevm has the last word about every failure, but it can be fifty times slower than
 evm2, and a sequence that began at a saved state can have five times `seqLen` calls.
-So foundry and medusish workers go on, and two threads beside them do this work:
+So all but echidna workers go on, and two threads beside them do this work:
 
 1. evm2 finds a failure. The log says `Test ... fails in evm2, hevm checks the 280 calls`,
    and the sequence lies in the folder `waiting` of the corpus folder.
@@ -91,7 +114,7 @@ So foundry and medusish workers go on, and two threads beside them do this work:
 time is up, the campaign goes on until none waits and all are short. When it is
 stopped by hand, the files in `waiting` stay, and the next start runs them again.
 
-## What they call
+## What foundry workers call
 
 The entry points of the suite, like echidna workers: the public functions of the
 tested contract, or of all contracts with `allContracts`. A list with
@@ -157,6 +180,15 @@ failed first. With `cores` in the config the corpus folder also gets
 `logical_coverage.json` has for all workers together, so calls, successes, reasons
 of reverts and arguments of every function.
 
+Then come the failed tests with the kinds that found each by themselves. A test is over
+when the first worker found its failure, but the other kinds look on until they have met it
+too. That costs no run in hevm, and nobody shortens these failures:
+
+```
+Found by: withdraw(uint256): foundry after 5210 calls of a worker, echidna after 80112 calls of a worker
+Failures found by: only echidna 2, only foundry 1, several 14
+```
+
 The status line has the numbers of the cores while the run goes on:
 
 ```
@@ -176,6 +208,22 @@ these import from the two folders. Numbers of unrelated unit tests would only
 make the useful ones rarer. The log names the count, the folders and how many
 files were left out. A protocol that lies in neither folder needs
 `foundryLiteralsFrom: ["contracts"]`.
+
+Echidna workers get the same numbers and strings, each number with its three
+neighbours on both sides. Slither gives them too, but many campaigns run without it.
+So the key `sourceNumbers` is `null` by default: they are used when `cores` names
+several kinds and Slither gave none. `true` uses them always, also without a `cores`
+line, `false` never. Sums and products of numbers are worked out, like `10 ** 18` or
+`1_000_000e18`, but not names: of `X * 2` only `2` counts, and the value of the
+constant `X` where it is declared.
+
+## Small steps
+
+One number in ten that an echidna worker uses is changed first, by anything from 0 to
+the number itself. A check that fails only just above a balance is hardly ever met that
+way: the worker has the balance in its dictionary, but not the balance plus 9. With
+`smallSteps: true` every second change is a small one, by 1 to 2^k for a random k up to
+32. It is `false` by default, and works without a `cores` line too.
 
 ## Which start for the sequences
 

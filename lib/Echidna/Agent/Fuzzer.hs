@@ -22,6 +22,7 @@ import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
 import Data.Functor ((<&>))
 import Data.Map (Map)
 import qualified Data.Map as Map
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -40,7 +41,7 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, replayCorpusWith, callseqDeciding, callseqWithStateFlush, updateTests)
+import Echidna.Execution (replayCorpus, replayCorpusWith, beginningAt, callseqWith, callseqWithStateFlush, updateTests)
 import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
@@ -236,13 +237,22 @@ fuzzerLoop foundry callback vm testLimit bus = do
       ran <- foundryTurn callback vm core testLimit
       unless ran fuzzAsEchidna
 
-  -- What other shards found is replayed by the echidna worker of a shard, see
+  -- What other shards found is replayed by the echidna workers of a shard, see
   -- 'Echidna.Config.checkCores'. A medusish worker does the same there as elsewhere.
   fuzzAsEchidna = ((,) <$> gets (.core) <*> asks (.cluster)) >>= \case
-    (Medusish, _) -> alone
-    (_, Nothing) -> alone
-    (_, Just cluster) -> clusterStep cluster callback vm (randseq vm.env.contracts >>= sequence)
-    where alone = void $ randseq vm.env.contracts >>= callseqDeciding Generated callback vm . map (fmap Just)
+    (kind, Just cluster) | kind /= Medusish -> clusterStep cluster callback vm ownSequence
+    _ -> ownSequence
+
+  ownSequence = do
+    start <- chooseStart
+    void $ randseq vm.env.contracts >>= callseqWith (Just $ beginningAt start) Generated callback vm . map (fmap Just)
+
+  -- the others throw no dice for it
+  chooseStart = gets (.core) >>= \case
+    EchidnaDeep -> do
+      starts <- maybe (pure mempty) (liftIO . readIORef) =<< asks (.starts)
+      if null starts then pure Nothing else Just . Seq.index starts <$> getRandomR (0, length starts - 1)
+    _ -> pure Nothing
 
   checkMessages = do
      -- Non-blocking read
@@ -519,7 +529,7 @@ genStandardSeq deployedContracts = do
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
-       let mut = getCorpusMutation cmut
+       let mut = getCorpusMutation env.cfg.campaignConf.smallSteps cmut
        corpus <- ownCorpus
        onlyFresh <- if rules.freshShare > 0 then (<= rules.freshShare) <$> getRandom else pure False
        if null corpus || onlyFresh

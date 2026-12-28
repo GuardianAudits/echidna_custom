@@ -90,7 +90,9 @@ noAdvice = Advice Nothing []
 
 -- | When a call is new for a worker that is not compared with all others.
 data Judge
-  = BySteps -- ^ a step is new, by Medusa's rule: the machine says it
+  = BySteps [KindCoverage]
+    -- ^ a step is new, by Medusa's rule: the machine says it. These coverages only get
+    -- the call too. They are for calls that hevm has to run, see 'Echidna.Evm2.judgedBy'
   | ByCoverage (NonEmpty KindCoverage)
     -- ^ something is new to the first of these, by Echidna's rule. The others only get it too
 

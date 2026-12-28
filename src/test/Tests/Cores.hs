@@ -38,7 +38,7 @@ import EVM.Types qualified as EVM (Env(..))
 
 import Common (overrideQuiet, runContract, solcV, solved, testContract', withSolcVersion)
 import Echidna (prepareContract, withoutSourceHash)
-import Echidna.ABI (abiCalldata, GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt, medusaLiterals)
+import Echidna.ABI (abiCalldata, GenDict(..), MedusaStart(..), dictFor, emptyDict, genAbiValueM, learnValues, medusaInt)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..), genMedusishSeq)
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
@@ -51,7 +51,7 @@ import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, 
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
 import Echidna.Prune (pruneCorpus)
 import Echidna.Solidity (compileContracts)
-import Echidna.SourceAnalysis.Literals (Literals(..))
+import Echidna.SourceAnalysis.Literals (Literals(..), medusaLiterals)
 import Echidna.SourceAnalysis.Slither (SlitherInfo(..), emptySlitherInfo, medusaConstants)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Transaction (changeTx, genTx)
@@ -63,6 +63,7 @@ import Echidna.Types.Cluster (ClusterConf(..), SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep(..), NewRule(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
+import Echidna.Types.SavedState (SavedState(..))
 import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestState(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
@@ -86,6 +87,8 @@ coreTests = testGroup "Kinds of workers"
       less.campaignConf.medusishRules @?= (rulesOf Medusish) { arithmetic = False, freshShare = 0 }
       -- with everything off nothing is left of the other kind
       switchesOff (fst <$> switches) (rulesOf Medusish) @?= Right (rulesOf Echidna)
+      deep <- right "cores: [echidna, echidna-deep, foundry]"
+      deep.campaignConf.cores @?= [Echidna, EchidnaDeep, Foundry]
       wrong "cores: [medusa]" "unknown kind of worker"
       wrong "switchesOff: [arithmetics]" "unknown rule"
   , testCase "how many foundry workers use saved states" $ do
@@ -115,22 +118,64 @@ coreTests = testGroup "Kinds of workers"
         refused "cores: [echidna, medusish, foundry]\nengine: evm2\nworkers: 3\ncluster:\n  isolated: true" >>= (@?= "nothing")
         refused "cores: [medusish]\nengine: evm2\nworkers: 2\ncluster:\n  isolated: true"
           >>= (@?= "a shard with medusish workers needs an echidna worker too, to replay what other shards found")
+        refused "cores: [echidna-deep]\nengine: evm2\ncoverage: false" >>= (@?= "echidna-deep workers need coverage: true")
         foundry "\ncoverage: false" >>= (@?= "foundry workers need coverage: true")
         foundry "\nallEvents: true" >>= (@?= "foundry workers need allEvents: false, with it every call runs in hevm")
         foundry "\nworkers: 2\ncluster:\n  isolated: true" >>= (@?= "nothing")
         refused "cores: [foundry, echidna]\nengine: evm2\nworkers: 1\ncluster:\n  isolated: true"
           >>= (@?= "a shard with foundry workers needs an echidna worker too, to replay what other shards found")
+  , testCase "sourceNumbers: the dictionary has the numbers of the sources" $ do
+      let dictionary cores sourceNumbers = do
+            (_, _, dict) <- prepare "cores/Numbers.sol" "Numbers" Hevm $ \conf -> conf { cores, sourceNumbers }
+            pure dict.constants
+          numbers size dict = Set.map (\case { AbiUInt _ n -> toInteger n; _ -> 0 }) $ Map.findWithDefault mempty (AbiUIntType size) dict
+          near = Set.fromList [9997 .. 10003]
+      without <- dictionary [] Nothing
+      near `Set.intersection` numbers 256 without @?= mempty
+      with <- dictionary [Echidna, Medusish] Nothing
+      near Set.\\ (numbers 256 with `Set.intersection` numbers 16 with) @?= mempty
+      -- a sum of two numbers is known, with the name of a constant it is not
+      [ n | n <- [10 ^ (18 :: Int), 10 ^ (24 :: Int), 86407, 2 ^ (64 :: Int) - 1, 20000], n `Set.notMember` numbers 256 with ] @?= [20000]
+      Map.lookup AbiStringType with @?= Just (Set.fromList [AbiString "a word"])
+      dictionary [Echidna, Medusish] (Just False) >>= (@?= without)
+      dictionary [Echidna, Echidna] Nothing >>= (@?= without)
+      dictionary [] (Just True) >>= (@?= with)
   , testCase "every kind replays all sequences" $ do
       splitAmong (replicate 3 Echidna) ['a' .. 'g'] @?= ["abc", "de", "fg"]
       splitAmong [Echidna, Medusish, Echidna, Medusish] ['a' .. 'e'] @?= ["abc", "abc", "de", "de"]
       splitAmong [Echidna, Medusish, Medusish] ['a'] @?= ["a", "a", ""]
       splitAmong [Echidna, Foundry, Echidna, Foundry] ['a' .. 'c'] @?= ["ab", "abc", "c", "abc"]
       splitAmong [] ['a'] @?= []
+  , testCase "an echidna-deep worker begins where kept sequences ended, and changes nothing for the others" $ when Evm2.available $ do
+      let campaign cores numbers = do
+            made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
+              conf { cores, workers = Just 2, seqLen = 100, testLimit = 60000, sourceNumbers = Just False }
+            forM_ numbers (`fuzzAs` made)
+            pure env
+          farTest env = filter ((== "(\"far\",[])") . show . (.testType)) <$> traverse readIORef env.testRefs
+      alone <- campaign [] [0]
+      map didFail <$> farTest alone >>= (@?= [False])
+      -- first the echidna worker, whose last sequences the other one begins at
+      env <- campaign [Echidna, EchidnaDeep] [0, 1]
+      plain <- readIORef alone.corpusRef
+      readIORef env.corpusRef >>= (@?= plain)
+      map (\test -> (didFail test, test.workerId, length test.reproducer > 150)) <$> farTest env >>= (@?= [(True, Just 1, True)])
+      own <- map snd . toList <$> readIORef (corpusFor env EchidnaDeep)
+      assertBool "nothing was kept, or calls before a start" $ not (null own) && all ((<= 100) . length) own
+      -- and the other way round: it does what it does alone
+      other <- campaign [Echidna, EchidnaDeep] [1, 0]
+      readIORef other.corpusRef >>= (@?= plain)
+      kept <- maybe (pure mempty) readIORef other.starts
+      let isPool states = not (null states) && all ((<= 400) . length . (.calls)) states
+      assertBool "no states, or too long a way to one" $ isPool kept
+      -- a medusish worker leaves states as well
+      byMedusish <- campaign [Medusish, EchidnaDeep] [0]
+      maybe (pure mempty) readIORef byMedusish.starts >>= assertBool "no states of a medusish worker" . isPool
   , testCase "each kind has a corpus of its own" $ do
       -- by the rules of an echidna worker, so that only the corpus differs
       campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->
         conf { cores = [Echidna, Medusish], medusishRules = rulesOf Echidna, workers = Just 2, testLimit = 2000 }
-      let sizes = (,) <$> (length <$> readIORef env.corpusRef) <*> (length <$> readIORef env.medusishCorpusRef)
+      let sizes = (,) <$> (length <$> readIORef env.corpusRef) <*> (length <$> readIORef (corpusFor env Medusish))
       fuzzAs 1 campaign
       (none, some) <- sizes
       none @?= 0
@@ -143,7 +188,7 @@ coreTests = testGroup "Kinds of workers"
       fuzzAs 0 other
       kept <- length <$> readIORef env'.corpusRef
       assertBool "the echidna worker kept nothing" $ kept > 0
-      length <$> readIORef env'.medusishCorpusRef >>= (@?= 0)
+      length <$> readIORef (corpusFor env' Medusish) >>= (@?= 0)
   , testCase "the calls of each function for each kind" $ do
       let calls n = LogicalCoverage $ Map.singleton "f()" CallStats
             { totalCalls = n, successCalls = n, failedCalls = 0, calldataLenMin = Nothing, calldataLenMax = Nothing
@@ -156,14 +201,15 @@ coreTests = testGroup "Kinds of workers"
       let report cores = do
             (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)
               { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
-              , campaignConf = defaultConfig.campaignConf { cores, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
+              , campaignConf = defaultConfig.campaignConf { cores, sourceNumbers = Just False, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
               } FuzzWorker
             lines <$> runReaderT (ppCampaign [state]) env
       plain <- report []
       report [Echidna] >>= (@?= plain)
       several <- report [Echidna, Medusish]
       map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
-        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
+        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"
+        , "Found by: fourth(uint16[]): echidna after 11 calls of a worker", "Failures found by: only echidna 1"]
   , testCase "a failure belongs to the first worker that found it" $ do
       env@(theEnv, vm, dict) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf -> conf { workers = Just 2, shrinkLimit = 200, testLimit = 4000 }
       fuzzAs 0 env
@@ -218,7 +264,7 @@ coreTests = testGroup "Kinds of workers"
       judges [Foundry] >>= (@?= [Nothing])
   , testCase "an echidna worker finds the same beside another kind" $ when Evm2.available $ do
       let corpusOf cores workersBefore = do
-            campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
+            campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, sourceNumbers = Just False, workers = Just 2, testLimit = 20000 }
             mapM_ (`fuzzAs` campaign) workersBefore
             fuzzAs 0 campaign
             points <- readPrimVar env.coveragePoints
@@ -240,12 +286,12 @@ coreTests = testGroup "Kinds of workers"
         asWorker (rulesOf Echidna) { keep = UpToFinding } campaign $ do
           -- everything but the two branches is known after this
           run $ [call name x | name <- ["plain", "branch"], x <- [0, 1, 1]] <> [call "plain" 1]
-          liftIO $ writeIORef env.medusishCorpusRef mempty
+          liftIO $ writeIORef (corpusFor env Medusish) mempty
           void $ liftIO $ atomically $ flushTChan events
           run calls
           run calls -- nothing is new any more
         -- it was the second sequence, which is its weight
-        readIORef env.medusishCorpusRef >>= (@?= [(2, take 3 calls)]) . toList
+        readIORef (corpusFor env Medusish) >>= (@?= [(2, take 3 calls)]) . toList
         length <$> readIORef env.corpusRef >>= (@?= 0)
         atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
         map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 3 calls])
@@ -257,10 +303,10 @@ coreTests = testGroup "Kinds of workers"
             run = void . callseqFrom Generated (pure ()) vm
         asWorker (rulesOf Echidna) { keep = UpToFinding } campaign $ do
           run $ [call name x | name <- ["plain", "branch"], x <- [0, 1, 1]] <> [call "plain" 1]
-          liftIO $ writeIORef env.medusishCorpusRef mempty
+          liftIO $ writeIORef (corpusFor env Medusish) mempty
           void $ liftIO $ atomically $ flushTChan events
           run calls
-        readIORef env.medusishCorpusRef >>= (@?= [(2, take 2 calls), (2, take 4 calls)]) . toList
+        readIORef (corpusFor env Medusish) >>= (@?= [(2, take 2 calls), (2, take 4 calls)]) . toList
         atomically (flushTChan events) >>= mapM_ (saveCorpusEvent env)
         map snd <$> loadTxs (dir </> "coverage") >>= (@?= [take 4 calls])
   , testCase "the four ways to use the corpus" $ do
@@ -492,7 +538,7 @@ coreTests = testGroup "Kinds of workers"
             mapM_ (`fuzzAs` campaign) others
             failedBefore <- any didFail <$> traverse readIORef env.testRefs
             worker <- stateAfter 0 campaign
-            corpus <- readIORef env.medusishCorpusRef
+            corpus <- readIORef (corpusFor env Medusish)
             failed <- any didFail <$> traverse readIORef env.testRefs
             pure (failedBefore, failed, (worker.ncallseqs, worker.totalGas, corpus))
       (_, failed, alone) <- does [Medusish] []
@@ -512,7 +558,7 @@ coreTests = testGroup "Kinds of workers"
       bus <- newBroadcastTChanIO
       stateRef <- newIORef initialWorkerState
       void $ runAgent (FuzzerAgent 0 0 vm dict [("start", pure $ Just start)] 20000 stateRef True) bus env
-      corpus <- map snd . toList <$> readIORef env.medusishCorpusRef
+      corpus <- map snd . toList <$> readIORef (corpusFor env Medusish)
       -- without the raw call nothing gets further than the first step
       assertBool "nothing was found behind the start corpus" $ any (\txs -> raw.call `elem` map (.call) txs && "third" `elem` map calledIn txs) corpus
       filter (("first" `elem`) . map calledIn) corpus @?= []
@@ -525,10 +571,10 @@ coreTests = testGroup "Kinds of workers"
           -- evm2 cannot say anything about this one
           elsewhere = [(call "add" 1) { dst = 0xdead }]
           prune sequences seed = do
-            writeIORef env.medusishCorpusRef Set.empty
+            writeIORef (corpusFor env Medusish) Set.empty
             asWorker (rulesOf Medusish) campaign $ mapM_ keepSequence sequences
             removed <- pruneCorpus env evm2 judging Medusish vm seed
-            (removed,) . map snd . toList <$> readIORef env.medusishCorpusRef
+            (removed,) . map snd . toList <$> readIORef (corpusFor env Medusish)
       -- in whatever order they run
       forM_ [1 .. 20] $ \seed -> do
         -- the calls before the last one do not count: the first two stay both
@@ -604,18 +650,6 @@ coreTests = testGroup "Kinds of workers"
       let other = replicate 3 (call "second" 1)
       new 1 other >>= (@?= [True, False, False])
       new 0 other >>= (@?= [True, False, False])
-  , testCase "the end report has a line for each kind when there are several" $ do
-      let report cores = do
-            (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)
-              { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
-              , campaignConf = defaultConfig.campaignConf { cores, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
-              } FuzzWorker
-            lines <$> runReaderT (ppCampaign [state]) env
-      plain <- report []
-      report [Echidna] >>= (@?= plain)
-      several <- report [Echidna, Medusish]
-      map (takeWhile (/= ',')) (filter (`notElem` plain) several) @?=
-        ["Corpus size: " <> drop 13 (concat $ filter ("Corpus size: " `isPrefixOf`) plain) <> " echidna + 0 medusish", "echidna: workers 1", "medusish: workers 0"]
   , testCase "the outcome: three failures, 200,000 calls for each contract" $ when Evm2.available $
       forM_ [ (contract, failures, seed) | (contract, failures) <- [("Outcome", ["guess", "top"]), ("Sum", ["narrow"])], seed <- [1, 2, 3] ] $
        \(contract, failures, seed) -> do

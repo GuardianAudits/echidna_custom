@@ -155,6 +155,10 @@ build is prepared while the old one goes on, and nothing changes if it fails.
 Linux and macOS, each for x86-64 and ARM64. The archives contain `echidna` and
 `echidna-hub`. The launcher and its hosts have to be x86-64 Linux; it has only
 been used there.
+* With several kinds of workers (`cores`) and without Slither, echidna workers have the numbers and strings of the sources in their dictionary. `sourceNumbers: true` or `false` decides it for every campaign, see docs/cores.md
+* `smallSteps: true` lets echidna workers also change numbers by a little, 1 to 2^32, to meet checks that fail just above a known value. See docs/cores.md
+* With several kinds of workers (`cores`), the end of the log says for each failed test which kinds found it by themselves, and how many only one kind found
+* `echidna-deep` in `cores` is a kind of echidna worker whose sequences begin at states that kept sequences of all workers left, so it gets further than `seqLen` calls from `setUp`. See docs/cores.md
 
 ### Known limits
 

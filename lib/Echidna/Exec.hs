@@ -18,7 +18,7 @@ module Echidna.Exec
   , setHevmTracesEnabled
   ) where
 
-import Control.Monad (void, when)
+import Control.Monad (forM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Reader (MonadReader, ReaderT, ask, asks, runReaderT)
 import Control.Monad.ST (ST, stToIO, RealWorld)
@@ -52,7 +52,7 @@ import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
 import Echidna.Events (emptyEvents)
-import Echidna.Evm2 (askAll, askEvm2, callEvm2, callName, countsIn, judgeIn, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
+import Echidna.Evm2 (askAll, askEvm2, callEvm2, callName, countsIn, entryLike, judgeIn, judgedBy, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
 import Echidna.Evm2.Precompiles (hevmSettings)
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom, showError)
 import Echidna.Coverage.HitCounts (beginTx, commitTx, recordPc, slotEntryFor, unitBytes)
@@ -65,6 +65,7 @@ import Echidna.Types.Config (Env(..), EConfig(..), UIConf(..), OperationMode(..)
 import Echidna.Types.Coverage (CovEntry(..), CovSlot(..), SlotEntry, isJumpOp, newCovEntry, recordEdge)
 import Echidna.Types.Coverage.Atomic (fetchOrPrimArray, ptrEq)
 import Echidna.Types.Engine (Engine(..))
+import Echidna.Types.Evm2 (KindCoverage(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (TxConf(..), TxCall(..), Tx(call, dst, delay, gasprice), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
 import Echidna.Utility (firstLine, getTimestamp, timePrefix)
@@ -373,6 +374,8 @@ data CoverageCache = CoverageCache
     -- by storing the current step's code on every hit.
   , covEntry :: Maybe CovEntry
     -- ^ its coverage entry, if it has any code at all
+  , ofKinds  :: [CovEntry]
+    -- ^ the same for each coverage of 'judgedBy'
   , hit      :: Maybe (SlotEntry, Int)
     -- ^ the slot's hit-count state for the unit and its index in the slot,
     -- when the unit is eligible for hit counts
@@ -404,7 +407,7 @@ execTxForWorker
   -> CovSlot
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxForWorker = execTxUsing $ \observe slot tx -> unlessHevmStops False tx $ execTxInHevm observe slot tx
+execTxForWorker = execTxUsing $ \kinds observe slot tx -> unlessHevmStops False tx $ execTxInHevm kinds observe slot tx
 
 -- | Run something in hevm that hevm may not be able to run, because it lacks an
 -- instruction or a precompiled contract, or cannot reach the chain. No fuzz
@@ -441,7 +444,7 @@ asReverted vm tx = do
 -- | Run a call in evm2, or else like this in hevm.
 execTxUsing
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
-  => ((VM Concrete -> IO ()) -> CovSlot -> Tx -> m (VMResult Concrete, Bool))
+  => ([KindCoverage] -> (VM Concrete -> IO ()) -> CovSlot -> Tx -> m (VMResult Concrete, Bool))
   -> (VM Concrete -> IO ())
   -> CovSlot
   -> Tx
@@ -449,7 +452,7 @@ execTxUsing
 execTxUsing inHevm observe slot tx = do
   env <- ask
   case env.evm2 of
-    Nothing -> inHevm observe slot tx
+    Nothing -> inHevm [] observe slot tx
     Just evm2 -> do
       vm <- get
       let judge = judgeIn env evm2 slot
@@ -458,12 +461,13 @@ execTxUsing inHevm observe slot tx = do
       case fast of
         Left why -> do
           when (slot.slotIx < V.length env.coverageSlots - 1) $ liftIO $ noteRefused evm2 why
-          (r, grew) <- inHevm observe slot tx
+          kinds <- liftIO $ judgedBy env evm2 slot vm
+          (r, grew) <- inHevm kinds observe slot tx
           liftIO $ tellResult evm2 slot r
           pure (r, grew)
         Right (end, r, after, grew)
           | env.cfg.campaignConf.engine == CompareEngines -> do
-              (r', grew') <- inHevm observe slot tx
+              (r', grew') <- inHevm [] observe slot tx
               vm' <- get
               liftIO $ noteCompared evm2 tx grew' $ sameOutcome (r, after) (r', vm')
               liftIO $ noteGas evm2 tx (after.burned - vm.burned) (vm'.burned - vm.burned)
@@ -477,14 +481,16 @@ execTxUsing inHevm observe slot tx = do
               put after
               pure (r, grew)
 
--- | Execute a call in hevm, logging coverage at every step.
+-- | Execute a call in hevm, logging coverage at every step. With the coverage of
+-- a kind of worker it is marked there too, and the call is new when it is new to the first.
 execTxInHevm
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m, MonadThrow m)
-  => (VM Concrete -> IO ())
+  => [KindCoverage]
+  -> (VM Concrete -> IO ())
   -> CovSlot
   -> Tx
   -> m (VMResult Concrete, Bool)
-execTxInHevm observe slot tx = do
+execTxInHevm kinds observe slot tx = do
   env <- ask
 
   liftIO $ beginTx slot
@@ -502,8 +508,9 @@ execTxInHevm observe slot tx = do
   grew' <- liftIO $ case lastLoc of
     Just (entry, pc) -> do
       let txResultBit = fromEnum $ getResult r
-      old <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit txResultBit)
-      pure $ not (old `testBit` txResultBit)
+          newIn e = not . (`testBit` txResultBit) <$> fetchOrPrimArray e.bits (2 * pc + 1) (bit txResultBit)
+      new <- newIn entry
+      firstOr new <$> traverse (\own -> newIn =<< entryLike own entry) kinds
     _ -> pure False
 
   -- Only now, with the bits published, fold the transaction's hit counts into
@@ -535,7 +542,7 @@ execTxInHevm observe slot tx = do
         -> IO (VMResult Concrete, VM Concrete, CoverageContext)
       loop cache !ctx !vm = case vm.result of
         Nothing -> do
-          (cache', ctx') <- addCoverage env slot cache ctx vm
+          (cache', ctx') <- addCoverage env kinds slot cache ctx vm
           vm' <- stepVM vm
           loop (Just cache') ctx' vm'
         Just r -> pure (r, vm, ctx)
@@ -547,19 +554,26 @@ execTxInHevm observe slot tx = do
         Just noted -> \vm -> noteSlot noted vm >> step vm
       step = stToIO . execStateT (exec1 hevmSettings)
 
+-- | What is new to the first coverage of the worker's kind, or else to that of all.
+firstOr :: Bool -> [Bool] -> Bool
+firstOr = foldr const
+
 -- | Add current location to the CoverageMap
 addCoverage
-  :: Env -> CovSlot -> Maybe CoverageCache -> CoverageContext -> VM Concrete
+  :: Env -> [KindCoverage] -> CovSlot -> Maybe CoverageCache -> CoverageContext -> VM Concrete
   -> IO (CoverageCache, CoverageContext)
-addCoverage env slot cache ctx@(grew, lastLoc) !vm = do
-  cache'@CoverageCache{covEntry, hit} <- case cache of
+addCoverage env kinds slot cache ctx@(grew, lastLoc) !vm = do
+  cache'@CoverageCache{covEntry, ofKinds, hit} <- case cache of
     -- Hit: keep this step's code object so the next comparison is a
     -- pointer check even if we just switched to a contract whose code is
     -- equal but not the same object (a clone).
     Just c | c.code == vm.state.code ->
       pure $ if ptrEq c.code vm.state.code then c
-             else CoverageCache { code = vm.state.code, covEntry = c.covEntry, hit = c.hit }
-    _ -> lookupCoverage env slot vm
+             else CoverageCache { code = vm.state.code, covEntry = c.covEntry, ofKinds = c.ofKinds, hit = c.hit }
+    _ -> do
+      found <- lookupCoverage env slot vm
+      own <- sequence [ entryLike coverage entry | coverage <- kinds, Just entry <- [found.covEntry] ]
+      pure (found { ofKinds = own } :: CoverageCache)
 
   ctx' <- case covEntry of
     Nothing -> pure ctx
@@ -577,29 +591,38 @@ addCoverage env slot cache ctx@(grew, lastLoc) !vm = do
         -- Edge coverage: landing here right after a JUMP/JUMPI of this same
         -- unit is the edge (previous pc, pc). Frame changes never qualify,
         -- since the previous instruction is then a call or a return.
-        grewEdge <- case (entry.edges, lastLoc) of
-          (Just bm, Just (prevEntry, prevPc))
-            | ptrEq prevEntry entry && isJumpOp (indexPrimArray entry.code prevPc) ->
-                recordEdge env.coverageEdgePoints bm prevPc pc
-          _ -> pure False
+        let edgeIn e counter = case (e.edges, lastLoc) of
+              (Just bm, Just (prevEntry, prevPc))
+                | ptrEq prevEntry entry && isJumpOp (indexPrimArray entry.code prevPc) ->
+                    recordEdge counter bm prevPc pc
+              _ -> pure False
+        grewEdge <- edgeIn entry env.coverageEdgePoints
         -- Forced at every step: left alone, each instruction keeps a thunk
         -- alive until the call ends, and a long setUp fills the memory.
-        let !grewSoFar = grew || grewEdge
-        depths <- readPrimArray entry.bits (2 * pc)
-        if depth < 64 && not (depths `testBit` depth)
-          then do
-            -- Rare path: publish the depth bit, and the Stop bit that marks
-            -- the pc as executed for the report. The old value tells whether
-            -- this worker set the depth bit first.
-            old <- fetchOrPrimArray entry.bits (2 * pc) (bit depth)
-            _ <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit (fromEnum Stop))
-            -- A pc counts as a new unique instruction exactly once.
-            when (old == 0) $ void $ fetchAddInt env.coveragePoints 1
-            let !grewNow = grewSoFar || not (old `testBit` depth)
-            pure (grewNow, Just (entry, pc))
-          else pure (grewSoFar, Just (entry, pc))
+        grewDepth <- newDepth entry pc depth $ void $ fetchAddInt env.coveragePoints 1
+        let !grewCommon = grewEdge || grewDepth
+        grewOwn <- forM (zip kinds ofKinds) $ \(coverage, own) -> do
+          ownEdge <- edgeIn own coverage.edgeCount
+          (ownEdge ||) <$> newDepth own pc depth (pure ())
+        let !grewNow = grew || firstOr grewCommon grewOwn
+        pure (grewNow, Just (entry, pc))
 
   pure (cache', ctx')
+  where
+  -- Whether the instruction is new to this coverage at this call depth
+  newDepth entry pc depth firstTime = do
+    depths <- readPrimArray entry.bits (2 * pc)
+    if depth < 64 && not (depths `testBit` depth)
+      then do
+        -- Rare path: publish the depth bit, and the Stop bit that marks
+        -- the pc as executed for the report. The old value tells whether
+        -- this worker set the depth bit first.
+        old <- fetchOrPrimArray entry.bits (2 * pc) (bit depth)
+        _ <- fetchOrPrimArray entry.bits (2 * pc + 1) (bit (fromEnum Stop))
+        -- A pc counts as a new unique instruction exactly once.
+        when (old == 0) firstTime
+        pure $ not (old `testBit` depth)
+      else pure False
 
 -- | Find (or create) the coverage entry of the contract being executed, and
 -- the slot's hit-count state for it
@@ -651,7 +674,7 @@ lookupContractCoverage env slot contract executing = do
     Just entry | entry.countsEligible -> Just <$> slotEntryFor slot entry
     _ -> pure Nothing
 
-  pure CoverageCache { code = executing, covEntry = maybeEntry, hit }
+  pure CoverageCache { code = executing, covEntry = maybeEntry, ofKinds = [], hit }
 
 -- | Worst-case payload every slot may allocate for a unit of this length.
 hitCountCost :: Env -> Int -> Int

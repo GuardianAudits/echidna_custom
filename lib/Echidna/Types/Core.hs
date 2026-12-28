@@ -1,5 +1,6 @@
 -- | The kinds of fuzz worker, and the rules in which they differ. An 'Echidna'
--- worker is what Echidna always had. A 'Medusish' worker chooses its calls,
+-- worker is what Echidna always had. An 'EchidnaDeep' worker is the same, but begins
+-- its sequences at states that kept sequences of all kinds left. A 'Medusish' worker chooses its calls,
 -- keeps its corpus and says what is new by the rules of Medusa
 -- (github.com/crytic/medusa, at commit 34c4a2d; its files are named in comments).
 -- Medusa is by Trail of Bits and its contributors, under the AGPL-3.0 like Echidna.
@@ -16,15 +17,15 @@ import Data.Map qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 
-data CoreKind = Echidna | Medusish | Foundry
+data CoreKind = Echidna | EchidnaDeep | Medusish | Foundry
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 instance FromJSON CoreKind where
-  parseJSON = withText "kind of worker" $ \case
-    "echidna"  -> pure Echidna
-    "medusish" -> pure Medusish
-    "foundry"  -> pure Foundry
-    other -> fail $ "cores: unknown kind of worker " <> show other <> ", known are echidna, medusish and foundry"
+  parseJSON = withText "kind of worker" $ \name ->
+    case lookup (T.unpack name) [ (nameOf kind, kind) | kind <- [minBound ..] ] of
+      Just kind -> pure kind
+      Nothing -> fail $ "cores: unknown kind of worker " <> show name <> ", known are "
+        <> intercalate ", " (nameOf <$> [minBound ..])
 
 -- | The kind of a fuzz worker: the list of the config file, again and again.
 coreOf :: [CoreKind] -> Int -> CoreKind
@@ -41,7 +42,14 @@ kindsIn [] = [Echidna]
 kindsIn kinds = nub kinds
 
 nameOf :: CoreKind -> String
-nameOf = map toLower . show
+nameOf = \case
+  EchidnaDeep -> "echidna-deep"
+  kind -> toLower <$> show kind
+
+-- | Whether sequences of this kind can begin at a state that another one left. All
+-- calls from setUp on are up to five times 'seqLen' then, which takes hevm long.
+startsLater :: CoreKind -> Bool
+startsLater = (`elem` [EchidnaDeep, Foundry])
 
 -- | What each worker of these kinds replays at the start. The workers of one
 -- kind have all sequences between them, so every kind makes its corpus from
@@ -132,6 +140,7 @@ rulesOf Echidna = Rules
   , endAtFailure = False
   , pruneEvery = Nothing
   }
+rulesOf EchidnaDeep = rulesOf Echidna
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
   , keep = UpToFinding        -- fuzzing/fuzzer_worker.go:382, fuzzing/corpus/corpus.go:372-415

@@ -33,7 +33,6 @@ import EVM.ABI hiding (genAbiValue)
 import EVM.Types (Addr, abiKeccak, W256, FunctionSelector(..))
 
 import Echidna.Mutator.Array (mutateLL, replaceAt)
-import Echidna.SourceAnalysis.Literals (Literals(..))
 import Echidna.Types.Core (ValueRule(..))
 import Echidna.Types.Core qualified as Core
 import Echidna.Types.Random
@@ -142,6 +141,8 @@ data GenDict = GenDict
   , medusaStart :: MedusaStart
     -- ^ What is in the dictionary at the start with 'MedusaValues', in place of
     -- 'sourceConstants'. Only read when a worker needs it: it can take all sources
+  , smallSteps :: !Bool
+    -- ^ Whether half of the changed numbers move by a little only, see 'mutateNum'
   }
 
 data MedusaStart = MedusaStart
@@ -189,6 +190,7 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , arithmetic = False
   , integers = Set.empty
   , medusaStart = MedusaStart Set.empty Set.empty
+  , smallSteps = False
   }
   where known = hashMapBy abiValueType abiValues
 
@@ -313,11 +315,14 @@ genAbiValue = genAbiValueM emptyDict
 
 -- Mutation helper functions
 
--- | Given an 'Integral' number n, get a random number in [0,2n].
-mutateNum :: (Integral a, MonadRandom m) => a -> m a
-mutateNum x =
-  bool (x +) (x -) <$> getRandom
-                   <*> (fromIntegral <$> getRandomR (0, toInteger x))
+-- | Given an 'Integral' number n, get a random number in [0,2n]. With small steps
+-- every second one is instead 1 to 2^k away from n, for a random k up to 32.
+mutateNum :: (Integral a, MonadRandom m) => Bool -> a -> m a
+mutateNum smallSteps x = do
+  small <- if smallSteps then getRandom else pure False
+  bool (x +) (x -) <$> getRandom <*> (fromIntegral <$> if small then littleBit else getRandomR (0, toInteger x))
+  where
+  littleBit = getRandomR (0, 32 :: Int) >>= \k -> getRandomR (1, 2 ^ k)
 
 fixAbiUInt :: Int -> Word256 -> AbiValue
 fixAbiUInt n x = AbiUInt n (x `mod` ((2 ^ n) - 1))
@@ -429,13 +434,14 @@ shrinkAbiCall (name, vals) = do
           (h':) <$> shrinkVals numShrinkable' numToShrink' t
 
 -- | Given an 'AbiValue', generate a random \"similar\" value of the same 'AbiType'.
-mutateAbiValue :: MonadRandom m => AbiValue -> m AbiValue
-mutateAbiValue = \case
+-- The flag is that of 'mutateNum'.
+mutateAbiValue :: MonadRandom m => Bool -> AbiValue -> m AbiValue
+mutateAbiValue smallSteps = \case
   AbiUInt n x -> getRandomR (0, 9 :: Int) >>= -- 10% of chance of mutation
-                 \case 0 -> fixAbiUInt n <$> mutateNum x
+                 \case 0 -> fixAbiUInt n <$> mutateNum smallSteps x
                        _ -> pure $ AbiUInt n x
   AbiInt n x -> getRandomR (0, 9 :: Int) >>= -- 10% of chance of mutation
-                \case 0 -> fixAbiInt n <$> mutateNum x
+                \case 0 -> fixAbiInt n <$> mutateNum smallSteps x
                       _ -> pure $ AbiInt n x
 
   AbiAddress x -> pure $ AbiAddress x -- Address are not mutated at all
@@ -451,16 +457,16 @@ mutateAbiValue = \case
                        pure $ AbiArray n t xs
 
   AbiArrayDynamic t l -> AbiArrayDynamic t <$> mutateLL Nothing mempty l
-  AbiTuple v -> AbiTuple <$> traverse mutateAbiValue v
+  AbiTuple v -> AbiTuple <$> traverse (mutateAbiValue smallSteps) v
   AbiFunction a sel -> pure $ AbiFunction a sel
 
 -- | Given a 'SolCall', generate a random \"similar\" call with the same 'SolSignature'.
 -- Note that this function will mutate a *single* argument (if any)
-mutateAbiCall :: MonadRandom m => SolCall -> m SolCall
-mutateAbiCall = traverse f
+mutateAbiCall :: MonadRandom m => Bool -> SolCall -> m SolCall
+mutateAbiCall smallSteps = traverse f
   where f [] = pure []
         f xs = do k <- getRandomR (0, length xs - 1)
-                  mv <- mutateAbiValue $ xs !! k
+                  mv <- mutateAbiValue smallSteps $ xs !! k
                   return $ replaceAt mv xs k
 
 -- Generation, with dictionary
@@ -543,7 +549,7 @@ genAbiCallM genDict (name, types) = do
                              genDict.wholeCalls
                              (const ((name,) <$> genVals))
                              (name, types)
-      mutateAbiCall solCall
+      mutateAbiCall genDict.smallSteps solCall
 
 -- | Given a list of 'SolSignature's, generate a random 'SolCall' for one,
 -- possibly with a dictionary.
@@ -596,19 +602,6 @@ dictFor rules dict = case rules.values of
 -- source, and some that a step of arithmetic needs, generator_mutational.go:97-100.
 startIntegers :: GenDict -> Set Integer
 startIntegers dict = dict.medusaStart.integers <> Set.fromList [0, 1, -1, 2]
-
--- | The literals of the source as Medusa takes them when it has no result of
--- Slither, value_set_from_ast.go:12-55: a number itself, its negation, and the
--- address with its last 160 bits. Two mistakes are not repeated: Medusa's year
--- has 7 * 365 days, and it loses numbers with an underscore.
-medusaLiterals :: Literals -> MedusaStart
-medusaLiterals literals = MedusaStart
-  { integers = found <> Set.map negate found
-  , others = Set.map (AbiAddress . fromInteger) found <> Set.map AbiString literals.strings
-  }
-  where
-  -- to Medusa an address is a number like the others
-  found = literals.numbers <> Set.fromList [ value | ("address", value) <- Set.toList literals.constants ]
 
 -- | A value of a type for which Medusa has a rule of its own. Bytes, strings,
 -- and how long an array is stay as Echidna makes them.
@@ -679,7 +672,7 @@ mutateCallMedusa dict = traverse (traverse change)
     AbiArray n t values -> AbiArray n t <$> traverse change values
     AbiArrayDynamic t values -> AbiArrayDynamic t <$> traverse change values
     AbiTuple values -> AbiTuple <$> traverse change values
-    _ -> rarely value $ mutateAbiValue value
+    _ -> rarely value $ mutateAbiValue False value
   rarely value new = withChance 0.1 >>= \yes -> if yes then new else pure value
   -- generator_mutational.go:496-509, fuzzer.go:902
   changeInt x signed n = do

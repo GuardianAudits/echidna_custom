@@ -24,10 +24,12 @@ import EVM.Types (Addr, FunctionSelector(..), W256)
 import Echidna.ABI (encodeSig, hashSig)
 import Echidna.Events (assertionEvents)
 import Echidna.Evm2.Words
+import Echidna.FoundBy (stillLooks)
 import Echidna.HevmQueue (testsWithSecond)
 import Echidna.Test (isAnyAssertion, failedOutputs)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Core (CoreKind(Foundry))
 import Echidna.Types.Signature (SolSignature)
 import Echidna.Types.Test
 import Echidna.Types.Tx (TxConf(..))
@@ -61,12 +63,17 @@ canSee test = case test.testType of
   _ -> isAnyAssertion test
 
 -- | The list for these functions, with the tests as they are now. A test that has
--- failed is over, but not in a cluster: there every failure counts as a break.
+-- failed is over, but not when only workers of another kind saw it fail, and not in a
+-- cluster: there every failure counts as a break.
 signsOf :: Env -> Map.Map (Addr, FunctionSelector) SolSignature -> IO Signs
 signsOf env functions = do
   enough <- testsWithSecond env
-  tests <- forM env.testRefs $ \ref -> (\test -> (test, isOpen test && ref `notElem` enough)) <$> readIORef ref
-  invariants <- forM env.foundryInvariants $ \(ref, calldata) -> (\test -> (test, isOpen test && ref `notElem` enough, calldata)) <$> readIORef ref
+  let look ref = do
+        test <- readIORef ref
+        looks <- if isOpen test && ref `notElem` enough then pure True else stillLooks env Foundry ref
+        pure (test, looks)
+  tests <- forM env.testRefs look
+  invariants <- forM env.foundryInvariants $ \(ref, calldata) -> (\(test, looks) -> (test, looks, calldata)) <$> look ref
   let counts open = open || isJust env.breakCollector
       tested = Set.fromList [ (addr, signature) | (EchidnaTest { testType = AssertionTest how signature addr }, open) <- tests, how /= OnRevertOrFalse, counts open ]
       topicsOf names = [ topic | (topic, Event name _ _) <- Map.toList env.dapp.eventMap, name `elem` names ]
@@ -79,7 +86,7 @@ signsOf env functions = do
         [ Question { sender = env.cfg.testConf.testSender target, target, ask }
         | (target, ask) <- Map.toList $ Map.fromListWith (flip (<>))
             [ (addr, [(env.cfg.campaignConf.foundryInvariantReverts, calldata)])
-            | (EchidnaTest { testType = AssertionTest OnAssertion _ addr }, True, calldata) <- invariants ] ]
+            | (EchidnaTest { testType = AssertionTest failsOn _ addr }, True, calldata) <- invariants, failsOn /= OnRevert ] ]
     }
 
 putSigns :: Signs -> Words

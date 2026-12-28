@@ -5,7 +5,7 @@ module Echidna.Execution where
 
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
-import Control.Monad (when, unless, forM, forM_, join, void, zipWithM)
+import Control.Monad (filterM, when, unless, forM, forM_, join, void, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, liftIO, ask, local, runReaderT)
@@ -20,6 +20,8 @@ import Data.Map qualified as Map
 import Data.Map.Strict qualified as MapStrict
 import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
+import Data.Sequence ((<|))
+import Data.Sequence qualified as Seq
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Vector qualified as V
@@ -40,7 +42,7 @@ import Echidna.Cluster.Hooks (finishSequence, isOwnCall)
 import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked)
 import Echidna.Exec
-import Echidna.Foundry (SavedState(..))
+import Echidna.FoundBy (noteFound, stillLooks)
 import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
@@ -53,14 +55,14 @@ import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), Values
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.Signature (FunctionName, SolSignature)
+import Echidna.Types.SavedState (SavedState(..))
+import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
 import Echidna.Transaction (removeCallTx, setupTx)
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
-import Echidna.Types.World (MedusaFunctions(..), World(..))
 import Echidna.Unconfirmed (Dispute(..), Run(..), askHevm, keep, keepFirst, runInHevm, whereTheyPart)
 import Echidna.Worker (pushWorkerEvent, showTest)
 
@@ -146,7 +148,7 @@ callseqDeciding
   -> m (VM Concrete, Bool)
 callseqDeciding origin publishState vm = callseqWith Nothing origin publishState vm
 
--- | What is different in the run of a core.
+-- | What is different in the run of a core, or in one that begins at a saved state.
 data CoreRun = CoreRun
   { from      :: Maybe SavedState
     -- ^ Where it begins, if not at the state after setUp
@@ -157,6 +159,10 @@ data CoreRun = CoreRun
     -- ^ Seconds and blocks that the last call moved on before it reverted. The next call
     -- waits so much longer, and the invariants are asked at that time
   }
+
+-- | For a sequence that only begins somewhere else, if it does
+beginningAt :: Maybe SavedState -> CoreRun
+beginningAt from = CoreRun { from, atEnd = Nothing, afterCall = \_ _ -> pure (), timeLeft = pure (0, 0) }
 
 -- | 'callseqDeciding', also for the runs of a core. They can begin at a state
 -- that an earlier run left. Wherever the sequence is kept, checked or reported,
@@ -289,9 +295,12 @@ callseqWith coreRun origin publishState vm choices = do
       (_, found) <- readIORef foundRef
       finishSequence cluster origin [ (ix, stateBefore) | (ix, Just stateBefore) <- found ] before made
   when intoCorpus $ do
+    kind <- gets (.core)
     inCorpus <- case rules.keep of
-      AllCalls -> ran <$ keepSequence ran
+      -- the corpus of a deep worker is for the calls after a start, the file has all
+      AllCalls -> ran <$ keepSequence (if kind == EchidnaDeep then made else ran)
       UpToFinding -> liftIO $ readIORef keptRef
+    liftIO $ leaveStart env ran vm'
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -419,6 +428,16 @@ keepSequence txs = do
   -- Only the new one can be, so the time does not grow with the corpus.
   let !entry = force (ncallseqs + 1, txs)
   liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
+
+-- | Let 'EchidnaDeep' workers begin at the state that these calls led to.
+leaveStart :: Env -> [Tx] -> VM Concrete -> IO ()
+leaveStart env txs vm = forM_ env.starts $ \starts ->
+  -- with the calls after it no sequence is longer than those of foundry workers
+  when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
+    let !end = compactVM vm
+        !calls = reverse txs
+    atomicModifyIORef' starts $ \others ->
+      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls } <| others, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
@@ -555,10 +574,12 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
         cannotFail test = case test.testType of
           AssertionTest OnAssertion _ _ | calm -> True
           _ -> otherFunction lastCall test
-    failedInCall <- fmap catMaybes $ forTests $ \testRef stored -> do
-      let test = ofCalls stored
-      if cannotFail test then pure Nothing else
-        (\fails -> if fails then Just testRef else Nothing) <$> updateOpenTest vm0 vm (reverse executedSoFar) testRef test
+        -- an invariant that was asked and has failed: as a call it does not fail by a revert
+        asCall test = case test.testType of
+          AssertionTest OnAssertionOrRevert signature addr -> test { testType = AssertionTest OnAssertion signature addr }
+          _ -> test
+    failedInCall <- forTests $ \testRef test ->
+      if cannotFail $ asCall test then pure False else updateOpenTest vm0 vm (reverse executedSoFar) testRef $ asCall test
     interval <- gets (.rules.invariants)
     -- Where a sequence begins they were asked when that state was made. Foundry asks
     -- there only once for each worker, crates/evm/evm/src/executors/invariant/mod.rs
@@ -573,13 +594,12 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
     left <- if isJust interval && made > 0 then liftIO timeLeft else pure (0, 0)
     let askNow
           | left /= (0, 0) = askLater left vm executedSoFar
-          | asBefore = pure []
+          | asBefore = pure False
           | otherwise = askInvariants vm0 vm executedSoFar
-    failedWhenAsked <- if due then askNow else pure []
-    firstTime <- noteEnded $ failedInCall <> failedWhenAsked
+    failedWhenAsked <- if due then askNow else pure False
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
-    chosen <- if endAtFailure && firstTime then pure Nothing else maybe (pure Nothing) fst (List.uncons choices)
+    chosen <- if endAtFailure && (or failedInCall || failedWhenAsked) then pure Nothing else maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
       Nothing -> do
         when (isJust interval && not due) $ void askNow
@@ -600,16 +620,9 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
         (remaining, vm'', eventDiffs'') <- go (made + 1 :: Int) vm' (tx:executedSoFar) eventDiffs' (drop 1 choices)
         pure ((tx, result) : remaining, vm'', eventDiffs'')
 
-  -- A test that failed as an invariant says what is a failure of that. A call of
-  -- the function fails only by an assertion, see 'askInvariants'.
-  ofCalls test = case test.testType of
-    AssertionTest OnAssertionOrRevert signature addr ->
-      test { testType = AssertionTest OnAssertion signature addr } :: EchidnaTest
-    _ -> test
-
   -- Ask at the time that a reverted call left. The failing sequence ends with a wait
   -- then, which nobody counts as a call.
-  askLater _ _ [] = pure []
+  askLater _ _ [] = pure False
   askLater wait vm soFar@(reverted : _) = do
     let waiting = (removeCallTx reverted) { delay = wait } :: Tx
     then' <- liftIO $ execStateT (setupTx waiting) vm
@@ -617,14 +630,14 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
 
 -- | See if one of the invariants fails in this state, for a worker with the rule
 -- 'invariants'. The call changes nothing and nobody counts it, but it is the
--- last one of the failing sequence. Those that failed before are not asked.
--- Gives those that fail.
+-- last one of the failing sequence. Those that this kind of worker saw fail are not asked.
+-- Says whether one fails that this kind never saw fail.
 askInvariants
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => VM Concrete -- ^ after setUp
   -> VM Concrete
   -> [Tx] -- ^ the calls that led there, the last one first
-  -> m [IORef EchidnaTest]
+  -> m Bool
 askInvariants vm0 vm soFar = do
   env <- ask
   slot <- gets (.covSlot)
@@ -632,47 +645,26 @@ askInvariants vm0 vm soFar = do
   how <- gets (failsOn env.cfg.campaignConf . (.core))
   invariantRefs <- gets (invariantsOf env . (.core))
   enough <- liftIO $ testsWithSecond env
-  tests <- liftIO $ sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- invariantRefs, ref `notElem` enough ]
+  kind <- gets (.core)
+  tests <- liftIO $ filterM (\(ref, _, test) -> if isOpen test && ref `notElem` enough then pure True else stillLooks env kind ref)
+    =<< sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- invariantRefs ]
   let asked = Map.fromListWith (flip (<>))
-        [ (addr, [(calldata, (signature, ref, test))]) | (ref, calldata, test@EchidnaTest { testType = AssertionTest _ signature addr, state = Open }) <- tests ]
+        [ (addr, [(calldata, (signature, ref, test))]) | (ref, calldata, test@EchidnaTest { testType = AssertionTest failsBy signature addr }) <- tests, failsBy /= OnRevert ]
       holds answer = how /= OnRevertOrFalse || not (isFalse answer)
-  fmap (catMaybes . concat) $ forM (Map.toList asked) $ \(addr, invariants) -> do
+  fmap (or . concat) $ forM (Map.toList asked) $ \(addr, invariants) -> do
     returned <- execQuestions (env.coverageSlots V.! slot) vm (env.cfg.testConf.testSender addr) addr (fst <$> invariants)
     -- the others may have failed
-    forM [ invariant | ((_, invariant), answer) <- zip invariants returned, not (any holds answer) ] $ \(signature@(name, _), testRef, open) -> do
+    forM [ invariant | ((_, invariant), answer) <- zip invariants returned, not (any holds answer) ] $ \(signature@(name, _), testRef, before) -> do
       let question = basicTx name [] (env.cfg.testConf.testSender addr) addr env.cfg.txConf.txGas (0, 0)
           whole = reverse $ question : soFar
-          test = open { testType = AssertionTest how signature addr }
+          test = before { testType = AssertionTest how signature addr }
       (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
-      failed <- updateOpenTest vm0 after whole testRef test
+      firstTime <- updateOpenTest vm0 after whole testRef test
       -- a property can also fail by an assertion, and that has a test of its own
       when (how == OnRevertOrFalse) $ void $ forTests $ \ref assertion ->
         when (assertion.testType == AssertionTest OnAssertion signature addr) $ void $ updateOpenTest vm0 after whole ref assertion
-      forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) origin vm0 after.logs whole question after
-      pure $ if failed then Just testRef else Nothing
-
--- | The tests that can still end a sequence of this worker, by the rule
--- 'endAtFailure': all that did not do it yet for its kind. Whether another kind
--- of worker found the failure makes no difference, so a worker does the same
--- beside other kinds as alone.
-mayEnd :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m (IORef EchidnaTest -> Bool)
-mayEnd = do
-  worker <- get
-  if not worker.rules.endAtFailure then pure (const False) else do
-    ended <- asks (.endedBy) >>= liftIO . readIORef
-    pure (`notElem` Map.findWithDefault [] worker.core ended)
-
--- | These tests fail now. Says whether one of them ends the sequence.
-noteEnded :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => [IORef EchidnaTest] -> m Bool
-noteEnded [] = pure False
-noteEnded failed = do
-  worker <- get
-  endedBy <- asks (.endedBy)
-  if not worker.rules.endAtFailure then pure False else liftIO $
-    atomicModifyIORef' endedBy $ \ended ->
-      let before = Map.findWithDefault [] worker.core ended
-          new = filter (`notElem` before) failed
-      in (Map.insert worker.core (new <> before) ended, not (null new))
+      when (isOpen test) $ forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) origin vm0 after.logs whole question after
+      pure firstTime
 
 -- | What of an invariant is a failure for a worker of this kind.
 failsOn :: CampaignConf -> CoreKind -> FailsOn
@@ -731,7 +723,9 @@ findFailedTests = do
   tests <- liftIO $ traverse readIORef testRefs
   pure $ filter didFail tests
 
--- | Update an open test after checking if it is falsified by the 'reproducer'
+-- | Update an open test after checking if it is falsified by the 'reproducer'. When it
+-- is not open any more, or has failures enough that wait for hevm, a kind of worker
+-- that did not meet the failure yet still looks, but that changes nothing in the test.
 updateOpenTest
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => VM Concrete -- ^ VM before the potential reproducer
@@ -739,41 +733,29 @@ updateOpenTest
   -> [Tx] -- ^ potential reproducer
   -> IORef EchidnaTest
   -> EchidnaTest -- ^ what was in there
-  -> m Bool -- ^ Whether it failed. If hevm looks at that beside the worker, evm2 decides
+  -> m Bool -- ^ Whether it fails, in evm2, for the first time for this kind of worker
 updateOpenTest vm0 fastVm reproducer testRef test = do
-  case test.state of
-    Open -> do
-      env <- ask
-      enough <- liftIO $ (testRef `elem`) <$> testsWithSecond env
-      if enough then stillFails else do
-        slot <- gets (.covSlot)
-        (value, vm') <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
-        kind <- gets (.core)
-        case env.evm2 of
-          Just evm2 | value == BoolValue False -> do
-            waits <- liftIO $ (testRef `elem`) <$> unsureTests env
-            when (goesBeside env kind && not waits) $ pushWorkerEvent $ Log $
-              "Test " <> T.unpack (showTest test) <> " fails in evm2, hevm checks the " <> show (length reproducer) <> " calls"
-            -- the text now, so that no state of the EVM waits with it
-            let !fastSays = force $ says env value vm'
-            beside kind (Just (testRef, test, reproducer)) $ confirm (goesBeside env kind) evm2 value fastSays
-          -- a better value has to be known before the next one is compared with it
-          Just evm2 | IntValue _ <- value, better value -> beside Echidna Nothing $ confirm False evm2 value (says env value vm')
-          _ -> void $ recordAnswer reproducer testRef test fastVm value vm'
-        if goesBeside env kind then pure $ value == BoolValue False
-          else not . isOpen <$> liftIO (readIORef testRef)
-    _ ->
-      -- not an open test
-      stillFails
+  env <- ask
+  kind <- gets (.core)
+  wanted <- if isOpen test then liftIO $ (testRef `notElem`) <$> testsWithSecond env else pure False
+  looks <- if wanted || isOptimizationTest test then pure wanted else liftIO $ stillLooks env kind testRef
+  if not looks then pure False else do
+    slot <- gets (.covSlot)
+    (value, vm') <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
+    firstTime <- if value == BoolValue False then gets (.ncalls) >>= liftIO . noteFound env kind testRef else pure False
+    when wanted $ case env.evm2 of
+      Just evm2 | value == BoolValue False -> do
+        waits <- liftIO $ (testRef `elem`) <$> unsureTests env
+        when (goesBeside env kind && not waits) $ pushWorkerEvent $ Log $
+          "Test " <> T.unpack (showTest test) <> " fails in evm2, hevm checks the " <> show (length reproducer) <> " calls"
+        -- the text now, so that no state of the EVM waits with it
+        let !fastSays = force $ says env value vm'
+        beside kind (Just (testRef, test, reproducer)) $ confirm (goesBeside env kind) evm2 value fastSays
+      -- a better value has to be known before the next one is compared with it
+      Just evm2 | IntValue _ <- value, better value -> beside Echidna Nothing $ confirm False evm2 value (says env value vm')
+      _ -> void $ recordAnswer reproducer testRef test fastVm value vm'
+    pure firstTime
   where
-  -- Nobody needs this failure any more, but it can end the sequence.
-  stillFails = do
-    ends <- ($ testRef) <$> mayEnd
-    if not ends then pure False else do
-      env <- ask
-      slot <- gets (.covSlot)
-      (value, _) <- checkETestWith (execQuestion (env.coverageSlots V.! slot)) test fastVm
-      pure $ value == BoolValue False
   -- What evm2 found counts only when hevm ends the whole sequence the same way.
   confirm alone evm2 value fastSays = do
     env <- ask

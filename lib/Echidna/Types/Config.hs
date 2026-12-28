@@ -6,6 +6,8 @@ import Data.Aeson (FromJSON(..), withText)
 import Data.Aeson.Key (Key)
 import Data.IORef (IORef, atomicModifyIORef', readIORef, writeIORef)
 import Data.Map (Map)
+import Data.Map qualified as Map
+import Data.Sequence (Seq)
 import Data.Primitive.PrimVar (PrimVar)
 import Data.Set (Set)
 import Data.Text (Text)
@@ -28,6 +30,7 @@ import Echidna.Types.Campaign (CampaignConf)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
 import Echidna.SourceAnalysis.Literals (ProjectCode)
 import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.SavedState (SavedState)
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
 import Echidna.Types.HevmQueue (HevmQueue)
@@ -181,8 +184,8 @@ data Env = Env
     -- ^ of all contracts; lazy: computed by the first report that needs it
 
   , projectCode :: ProjectCode
-    -- ^ Numbers and strings of the sources, for 'Foundry' workers, else empty.
-    -- Lazy: read when the first of them starts
+    -- ^ Numbers and strings of the sources, for 'Foundry' workers and 'sourceNumbers',
+    -- else empty. Lazy: read when the first of them needs it
 
   -- | Whether stdout supports ANSI escape codes. Detected once at startup;
   -- false when output is redirected to a file or pipe so traces can be
@@ -198,9 +201,9 @@ data Env = Env
   , foundryInvariants, medusishInvariants :: [(IORef EchidnaTest, ByteString)]
     -- ^ Those of 'testRefs' that these workers ask after calls, each with the
     -- calldata of the question. Made once: they ask often
-  , endedBy :: IORef (Map CoreKind [IORef EchidnaTest])
-    -- ^ The tests that ended a sequence of these workers when they failed, see
-    -- 'Echidna.Types.Core.endAtFailure'. Each does it once, whoever found it first
+  , foundBy :: Maybe (IORef [((CoreKind, IORef EchidnaTest), Int)])
+    -- ^ With several kinds of workers, or medusish ones: which kind met the failure of
+    -- which test, and after how many calls of the worker, see "Echidna.FoundBy"
   , hevmQueue :: Maybe HevmQueue
     -- ^ What hevm has to run while workers go on, see 'Echidna.Shorten.withThreads'
   , coverageRefInit :: IORef CoverageMap
@@ -217,10 +220,12 @@ data Env = Env
   , hitCountUsed :: PrimVar RealWorld Int
   , corpusRef :: IORef Corpus
     -- ^ of the 'Echidna' workers and of everything that is not a fuzz worker
-  , medusishCorpusRef :: IORef Corpus
-  , foundryCorpusRef :: IORef Corpus
-    -- ^ What 'Foundry' workers found that is new to all. They fuzz with another
-    -- corpus, which only the core has.
+  , otherCorpora :: Map CoreKind (IORef Corpus)
+    -- ^ of the other kinds, see 'corpusFor'. That of 'Foundry' has what they found that is
+    -- new to all. They fuzz with another corpus, which only the core has.
+  , starts :: Maybe (IORef (Seq SavedState))
+    -- ^ With 'EchidnaDeep' workers: the states that the last kept sequences of all
+    -- workers left, the newest first
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
 
   -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated
@@ -256,8 +261,7 @@ data Env = Env
 corpusFor :: Env -> CoreKind -> IORef Corpus
 corpusFor env = \case
   Echidna -> env.corpusRef
-  Medusish -> env.medusishCorpusRef
-  Foundry -> env.foundryCorpusRef
+  kind -> env.otherCorpora Map.! kind
 
 -- | The tests that workers of this kind ask after calls.
 invariantsOf :: Env -> CoreKind -> [(IORef EchidnaTest, ByteString)]

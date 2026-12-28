@@ -22,7 +22,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, rulesOf, switchesOff)
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, nameOf, rulesOf, startsLater, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -152,6 +152,9 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "engineCheck" ..!= 1000
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
+        <*> v ..:? "startsKept" ..!= 256
+        <*> v ..:? "smallSteps" ..!= False
+        <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
         <*> v ..:? "foundryInvariantReverts" ..!= False
         <*> v ..:? "foundryCallsViews"
@@ -271,19 +274,20 @@ instance FromJSON EConfigWithUsage where
 -- | What the kinds of workers of a campaign do not work with, if it has it.
 checkCores :: EConfig -> Either String ()
 checkCores cfg
-  | Medusish `elem` conf.cores && conf.engine == Hevm = Left "medusish workers need engine: evm2"
+  -- hevm would take too long for their sequences, and says nothing of the steps of Medusa
+  | kind : _ <- filter (/= Echidna) conf.cores, conf.engine == Hevm = Left $ nameOf kind <> " workers need engine: evm2"
+  -- Without coverage nothing is kept. A core also learns from what evm2 sees
+  | kind : _ <- filter startsLater conf.cores, not conf.coverageEnabled = Left $ nameOf kind <> " workers need coverage: true"
+  | EchidnaDeep `elem` conf.cores, conf.startsKept < 1 = Left "startsKept: a number from 1"
   | Medusish `elem` conf.cores && cfg.allEvents = Left "medusish workers need allEvents: false, with it every call runs in hevm"
   | Medusish `elem` conf.cores && noEchidna = Left $ needsEchidna "medusish"
   | Foundry `notElem` conf.cores = Right ()
-  -- the core learns from what evm2 sees, and only calls with coverage are watched
-  | conf.engine == Hevm = Left "foundry workers need engine: evm2"
-  | not conf.coverageEnabled = Left "foundry workers need coverage: true"
   | cfg.allEvents = Left "foundry workers need allEvents: false, with it every call runs in hevm"
   | noEchidna = Left $ needsEchidna "foundry"
   | otherwise = Right ()
   where
     conf = cfg.campaignConf
-    noEchidna = isJust cfg.clusterConf && Echidna `notElem` kinds
+    noEchidna = isJust cfg.clusterConf && all (`elem` [Medusish, Foundry]) kinds
     needsEchidna kind = "a shard with " <> kind <> " workers needs an echidna worker too, to replay what other shards found"
     kinds = coreOf conf.cores <$> [0 .. getNFuzzWorkers conf - 1]
 

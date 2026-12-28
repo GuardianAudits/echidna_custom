@@ -3,7 +3,7 @@
 -- They are the literals of the expressions, as in the tree of solc: what is in
 -- comments, pragmas, imports and inline assembly does not count.
 module Echidna.SourceAnalysis.Literals
-  ( Literals(..), literalsIn, literalsOf, enumsOf
+  ( Literals(..), literalsIn, literalsOf, dictionaryValues, medusaLiterals, enumsOf
   , ProjectCode(..), projectCode, isTestFunction, readProjectCode, describeCode
   ) where
 
@@ -23,9 +23,10 @@ import Data.Text qualified as T
 import System.Directory (doesDirectoryExist, listDirectory, makeAbsolute, pathIsSymbolicLink)
 import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
-import EVM.ABI (AbiType)
+import EVM.ABI (AbiType, AbiValue(..))
 import EVM.Solidity (Method(..), SolcContract(..), SourceCache(..))
 
+import Echidna.ABI (MedusaStart(..), makeArrayAbiValues, makeNumAbiValues)
 import Echidna.SourceAnalysis.Constants (constantsIn)
 import Echidna.SourceAnalysis.Tokens
 import Echidna.Solidity.Foundry (ProjectFolders(..), foundryPath, projectFolders)
@@ -50,6 +51,34 @@ instance Monoid Literals where
 -- | The literals of all Solidity files of a build.
 literalsIn :: SourceCache -> Literals
 literalsIn = foldMap (literalsOf . snd) . solidityFiles
+
+-- | What a worker without a core puts into its dictionary for them. It is what
+-- 'Echidna.SourceAnalysis.Slither.enhanceConstants' makes of the constants that
+-- Slither finds: numbers of all sizes with their neighbours, strings, addresses.
+dictionaryValues :: Literals -> Set AbiValue
+dictionaryValues found = Set.fromList $
+  concatMap makeNumAbiValues (Set.toList found.numbers)
+  <> concatMap makeArrayAbiValues (Set.toList $ found.strings <> found.byteStrings)
+  <> concatMap typed (Set.toList found.constants)
+  where
+  typed (kind, value)
+    | kind == "address" = [AbiAddress $ fromInteger value]
+    | "uint" `T.isPrefixOf` kind = makeNumAbiValues value
+    | "int" `T.isPrefixOf` kind = makeNumAbiValues $ if value < 2 ^ (255 :: Int) then value else value - 2 ^ (256 :: Int)
+    | otherwise = []
+
+-- | The literals of the source as Medusa takes them when it has no result of
+-- Slither, value_set_from_ast.go:12-55: a number itself, its negation, and the
+-- address with its last 160 bits. Two mistakes are not repeated: Medusa's year
+-- has 7 * 365 days, and it loses numbers with an underscore.
+medusaLiterals :: Literals -> MedusaStart
+medusaLiterals literals = MedusaStart
+  { integers = found <> Set.map negate found
+  , others = Set.map (AbiAddress . fromInteger) found <> Set.map AbiString literals.strings
+  }
+  where
+  -- to Medusa an address is a number like the others
+  found = literals.numbers <> Set.fromList [ value | ("address", value) <- Set.toList literals.constants ]
 
 solidityFiles :: SourceCache -> [(FilePath, ByteString)]
 solidityFiles cache = [ file | file@(path, _) <- foldr (:) [] cache.files, ".sol" `isSuffixOf` path ]

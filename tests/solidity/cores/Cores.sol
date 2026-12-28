@@ -27,3 +27,22 @@ contract Tells {
     function make(uint256) external { new Finds(); }
     function take(uint256 x, address who) external {}
 }
+
+// A failure after 150 steps. Every 20 steps there is something new, so that the
+// sequences that got there are kept.
+contract Far {
+    uint256 steps;
+    uint256 reached;
+
+    function step() external {
+        steps++;
+        if (steps == 20) reached = 1;
+        if (steps == 40) reached = 2;
+        if (steps == 60) reached = 3;
+        if (steps == 80) reached = 4;
+        if (steps == 100) reached = 5;
+        if (steps == 120) reached = 6;
+        if (steps == 140) reached = 7;
+    }
+    function far() external view { assert(steps < 150); }
+}

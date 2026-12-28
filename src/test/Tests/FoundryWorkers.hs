@@ -41,7 +41,7 @@ import Echidna.Shorten (candidate, firstStage, runWaiting, withThreads)
 import Echidna.Test (checkETest)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
-import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Config (EConfig(..), Env(..), corpusFor)
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.HevmQueue (newHevmQueue)
@@ -50,7 +50,7 @@ import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.World (World(..))
-import Echidna.UI.Report (ppTests, ppTroubles)
+import Echidna.UI.Report (ppCampaign, ppTests, ppTroubles)
 import Echidna.Unconfirmed (askHevm)
 import Echidna.Config (defaultConfig)
 import Tests.Cores (prepare, prepareFor, prepareWith)
@@ -152,18 +152,18 @@ foundryWorkerTests = testGroup "Foundry workers"
   , withCores "a seed gives the same campaign twice" $ do
       let campaign = do
             (env, state) <- fuzzed "Planted" 3 10000 id
-            (state.coreNumbers,,) <$> readIORef env.foundryCorpusRef <*> covered env
+            (state.coreNumbers,,) <$> readIORef (corpusFor env Foundry) <*> covered env
       first <- campaign
       campaign >>= (@?= first)
   , withCores "the corpus covers for an echidna worker what it covered for the core" $ do
       (env, _) <- fuzzed "Planted" 3 10000 id
-      corpus <- map snd . toList <$> readIORef env.foundryCorpusRef
+      corpus <- map snd . toList <$> readIORef (corpusFor env Foundry)
       assertBool "too few sequences" $ length corpus > 2
       (again, _) <- replayed Echidna "Planted" corpus
       covered again >>= \n -> covered env >>= (@?= n)
   , withCores "a core learns from the corpus of another campaign" $ do
       (env, _) <- fuzzed "Planted" 3 10000 id
-      corpus <- map snd . toList <$> readIORef env.foundryCorpusRef
+      corpus <- map snd . toList <$> readIORef (corpusFor env Foundry)
       (again, state) <- replayed Foundry "Planted" corpus
       covered again >>= \(points, edges) -> covered env >>= \(points', edges') ->
         assertBool "something is not covered" $ points >= points' && edges >= edges'
@@ -176,7 +176,7 @@ foundryWorkerTests = testGroup "Foundry workers"
           @?= [[ (slot, if slot == 2 then 7 else 0) | slot <- slots ]]
   , withCores "all workers get the start corpus, and later finds only with foundrySharesFinds" $ do
       (found, _) <- fuzzed "Planted" 3 10000 id
-      corpus <- map snd . toList <$> readIORef found.foundryCorpusRef
+      corpus <- map snd . toList <$> readIORef (corpusFor found Foundry)
       forM_ [True, False] $ \foundrySharesFinds -> do
         (env, vm, dict) <- prepare "cores/Foundry.sol" "Planted" FastEvm $ \conf ->
           (alone Foundry conf) { workers = Just 2, shrinkLimit = 0, foundrySharesFinds }
@@ -189,7 +189,7 @@ foundryWorkerTests = testGroup "Foundry workers"
   , withCores "echidna workers beside foundry workers do what they do alone" $ do
       let campaign cores numbers = do
             (env, vm, dict) <- prepare "cores/Foundry.sol" "Planted" FastEvm $ \conf ->
-              (alone Echidna conf) { cores, workers = Just 6, shrinkLimit = 0 }
+              (alone Echidna conf) { cores, sourceNumbers = Just False, workers = Just 6, shrinkLimit = 0 }
             states <- forM numbers $ \number -> workAs number env vm dict { defSeed = 1 } [] 3000
             corpus <- readIORef env.corpusRef
             pure ([ (state.genDict.defSeed, state.ncalls, state.totalGas) | state <- states ], corpus)
@@ -199,6 +199,26 @@ foundryWorkerTests = testGroup "Foundry workers"
       [ state | (n, state) <- zip [0 :: Int ..] (fst mixed), even n ] @?= states
       snd mixed @?= corpus
       assertBool "nothing was kept" $ not (null corpus)
+  , withCores "a call that hevm runs is new to echidna and medusish workers when only foundry workers had it" $
+      forM_ [Echidna, Medusish] $ \kind -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "ForHevm" FastEvm $ \conf ->
+          (alone kind conf) { cores = [kind, Foundry], workers = Just 2, shrinkLimit = 0 }
+        -- hevm runs a call that vm.assume ends, and up to there both cover the same
+        let ended n = (tx $ SolCall ("assumed", [AbiUInt 8 n])) { dst = env.cfg.solConf.contractAddr, src = 0x10000, gas = env.cfg.txConf.txGas }
+        void $ workAs 1 env vm dict [] 3000
+        void $ workAs 0 env vm dict [ (show n, pure $ Just [ended n]) | n <- [1, 2] ] 1
+        kept <- map snd . toList <$> readIORef (corpusFor env kind)
+        [ txs | txs@[_] <- kept ] @?= [[ended 1]]
+  , withCores "the report says for each failure which kinds of workers found it" $
+      forM_ [[0, 1], [1, 0]] $ \order -> forM_ [WholeRuns, StepByStep] $ \foundryRuns -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "TwoFailures" FastEvm $ \conf ->
+          (alone Echidna conf) { cores = [Echidna, Foundry], workers = Just 2, shrinkLimit = 0, foundryRuns }
+        states <- forM order $ \number -> workAs number env vm dict [] 5000
+        report <- lines <$> runReaderT (ppCampaign states) env
+        let found = [ words line | line <- report, "Found by: " `isPrefixOf` line ]
+        sort [ (test, sort $ filter (`elem` ["echidna", "foundry"]) kinds) | _ : _ : test : kinds <- found ]
+          @?= [("check(uint8):", ["echidna", "foundry"]), ("invariant_small():", ["echidna", "foundry"])]
+        [ line | line <- report, "Failures found by: " `isPrefixOf` line ] @?= ["Failures found by: only echidna 0, only foundry 0, several 2"]
   , withCores "the core hears of every call once, also of those that hevm runs" $ do
       (env, state) <- fuzzed "ForHevm" 1 5000 id
       notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
@@ -392,7 +412,7 @@ foundryWorkerTests = testGroup "Foundry workers"
         <> [(contract, \conf -> conf { foundryKeepsTimeOfReverts = True }) | contract <- ["Clock", "Passing"]]) $ \(contract, change) -> do
         let campaign foundryRuns foundryBatch = do
               (env, state) <- fuzzed contract 5 8000 $ \conf -> (change conf) { foundryRuns, foundryBatch, engineCheck = 20 }
-              corpus <- readIORef env.foundryCorpusRef
+              corpus <- readIORef (corpusFor env Foundry)
               (points, edges) <- covered env
               failed <- failures env
               hits <- Map.map (\counts -> (counts.execs, counts.failedExecs, counts.incomplete)) <$> snapshotHitCounts env.coverageSlots

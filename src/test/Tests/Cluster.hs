@@ -605,7 +605,7 @@ shardTests = testGroup "shard"
       forM_ [(1, 1, 1), (0, 2, 2), (0, 2, 2)] $ \expected -> do
         worker s $ do
           before <- gets (.ncalls)
-          clusterStep cluster (pure ()) vm (pure generated)
+          clusterStep cluster (pure ()) vm (void $ callseqFrom Generated (pure ()) vm generated)
           after <- gets (.ncalls)
           -- 100 calls and the final check, with an import and without
           when (after - before /= 101) $ error (show (before, after))
@@ -687,7 +687,7 @@ shardTests = testGroup "shard"
       s@(env, vm, _) <- prepare cfg { clusterConf = (\c -> c { minimizerBudget = 200 }) <$> cfg.clusterConf }
       let cluster = clusterOf env
           generate = pure (replicate 100 (call "addNoiseB" 0))
-          stepOnce = clusterStep cluster (pure ()) vm generate
+          stepOnce = clusterStep cluster (pure ()) vm (generate >>= void . callseqFrom Generated (pure ()) vm)
       reached <- last <$> coverages env vm opened
       let candidate = Candidate { txs = opened, target = 1, points = reached, handler = "borrow(uint256)", foundAfter = 0 }
       atomically $ do

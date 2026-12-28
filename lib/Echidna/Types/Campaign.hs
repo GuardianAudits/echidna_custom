@@ -192,6 +192,13 @@ data CampaignConf = CampaignConf
     -- ^ The kinds of the fuzz workers, see 'coreOf'. Empty: all are 'Echidna'.
   , medusishRules :: Rules
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
+  , startsKept :: Int
+    -- ^ How many states wait for 'EchidnaDeep' workers to begin at, the newest ones
+  , smallSteps :: Bool
+    -- ^ Whether workers without a core also change numbers by a little, see 'Echidna.ABI.mutateNum'
+  , sourceNumbers :: Maybe Bool
+    -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
+    -- without a core. Nothing: with several kinds of workers, when Slither gave none
   , foundryCheckInterval :: Int
     -- ^ After how many calls a 'Foundry' worker asks the invariants, see 'Rules'
   , foundryInvariantReverts :: Bool
@@ -355,9 +362,9 @@ fillsDictionary worker = worker.core /= Foundry
 -- | The rules of a fuzz worker.
 rulesFor :: CampaignConf -> CoreKind -> Rules
 rulesFor conf = \case
-  Echidna -> rulesOf Echidna
   Medusish -> conf.medusishRules
   Foundry -> (rulesOf Foundry) { invariants = Just conf.foundryCheckInterval }
+  kind -> rulesOf kind
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,
