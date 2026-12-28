@@ -2,6 +2,7 @@
 -- worker is what Echidna always had. A 'Medusish' worker chooses its calls,
 -- keeps its corpus and says what is new by the rules of Medusa
 -- (github.com/crytic/medusa, at commit 34c4a2d; its files are named in comments).
+-- Medusa is by Trail of Bits and its contributors, under the AGPL-3.0 like Echidna.
 -- For a 'Foundry' worker the invariant fuzzer of Foundry chooses the calls. That
 -- is Rust code with a corpus, a dictionary and rules of its own.
 module Echidna.Types.Core where

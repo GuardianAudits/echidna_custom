@@ -510,7 +510,11 @@ genStandardSeq deployedContracts = do
 
        -- 3. Standard fuzzing behavior (no prioritized sequence selected)
        -- Generate new random transactions
-       randTxs <- decideBy rules.decide $ replicate seqLen (genTx world deployedContracts)
+       -- A foundry worker comes here for a sequence that its core cannot give, and
+       -- its rule is for the calls of the core.
+       core <- gets (.core)
+       let decide = if core == Medusish then rules.decide else SequenceFirst
+       randTxs <- decideBy decide $ replicate seqLen (genTx world deployedContracts)
        -- Generate a random mutator
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)

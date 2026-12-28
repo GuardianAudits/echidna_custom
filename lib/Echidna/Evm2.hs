@@ -566,7 +566,7 @@ getCoverage env evm2 worker entryOf result = do
       if evm2.reports == NewCoverage
         then do
           entry <- entriesOf contract
-          when (Foundry `elem` env.cfg.campaignConf.cores) $ sameAsBefore unit entry
+          when (any (`elem` env.cfg.campaignConf.cores) [Medusish, Foundry]) $ sameAsBefore unit entry
           modifyIORef' worker.units $ IntMap.insert unit entry
         else modifyIORef' worker.codes $ IntMap.insert unit contract
   let entryAt unit = IntMap.lookup unit <$> readIORef worker.units >>= \case
@@ -602,7 +602,8 @@ getCoverage env evm2 worker entryOf result = do
       (entry,) <$> traverse (\coverage -> (coverage,) <$> entryLike coverage entry) ofKinds)
     -- A contract that was deployed before with other immutables is another code for
     -- the machine, but has one entry here. Without this every new one would look new
-    -- there, and a whole run of a foundry worker would come back for it.
+    -- there: a whole run of a foundry worker would come back for it, and the machine of a
+    -- medusish worker would keep them all.
     sameAsBefore unit entry = do
       known <- readIORef worker.units
       let earlier = [ before | Just (new, _) <- [entry], (before, Just (old, _)) <- IntMap.toList known, ptrEq new old, before /= unit ]

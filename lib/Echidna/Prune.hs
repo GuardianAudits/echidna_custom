@@ -7,9 +7,9 @@
 -- file in the corpus folder stays.
 module Echidna.Prune (startPruning, pruneCorpus) where
 
-import Control.Concurrent (ThreadId, forkIO, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, newMVar, threadDelay)
 import Control.Monad (filterM, foldM)
-import Data.IORef (atomicModifyIORef', readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
 import Data.Set qualified as Set
 import System.Random (mkStdGen, randoms)
@@ -17,13 +17,14 @@ import UnliftIO.Exception (tryAny)
 
 import EVM.Types (VM, VMType(Concrete))
 
-import Echidna.Evm2 (Evm2, Judging, isNewTo, judgeAfresh, newJudging)
+import Echidna.Evm2 (Judging, isNewTo, judgeAfresh, newJudging)
 import Echidna.Exec (resetTxTransientState)
 import Echidna.Minimize.Replay (execFast, newQueries, privateEnv)
 import Echidna.Onchain (showError)
 import Echidna.Types.Campaign (CampaignConf(..), rulesFor)
 import Echidna.Types.Config (EConfig(..), Env(..), corpusFor)
 import Echidna.Types.Core (CoreKind, Rules(..), kindsIn, nameOf)
+import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Worker (CampaignEvent(ServerLog))
 import Echidna.Worker (pushCampaignEvent)
 
@@ -31,7 +32,11 @@ import Echidna.Worker (pushCampaignEvent)
 -- runs. Without coverage there is no corpus to prune (fuzzing/fuzzer.go:210).
 startPruning :: Env -> VM Concrete -> Int -> IO [ThreadId]
 startPruning env vm seed = sequence
-  [ forkIO $ newJudging >>= pruneAgain evm2 kind minutes seed
+  [ forkIO $ do
+      judging <- newJudging
+      -- a machine of its own: the thread that shortens would send it another state for every call
+      replayer <- newMVar =<< newIORef Nothing
+      pruneAgain (evm2 { replayer } :: Evm2) kind minutes seed judging
   | conf.coverageEnabled
   , Just evm2 <- [env.evm2]
   , kind <- kindsIn conf.cores
