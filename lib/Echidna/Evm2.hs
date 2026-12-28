@@ -13,6 +13,7 @@ module Echidna.Evm2
   , blockWords
   , forgetState
   , settle
+  , startAgain
   , takeCounts
   , takeCountsAnd
   , getMissing
@@ -589,7 +590,10 @@ entryLike coverage entry = Map.lookup place <$> readIORef coverage.covered >>= \
 settle :: Evm2 -> Worker -> Word64 -> IO ()
 settle evm2 worker todo = do
   when (testBit todo 1) $ takeCounts evm2 worker
-  when (testBit todo 0) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
+  when (startAgain todo) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
+
+startAgain :: Word64 -> Bool
+startAgain todo = testBit todo 0
 
 -- | Add what the machine has counted to the hit counts of its worker. Only the
 -- worker's own thread may do this. A frame that stopped half way in a block

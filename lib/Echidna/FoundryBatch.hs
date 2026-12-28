@@ -25,7 +25,7 @@ import Data.Word (Word64)
 import EVM.FeeSchedule (FeeSchedule(..))
 import EVM.Types (Addr, Block(..), FunctionSelector(..), VM(..), VMType(Concrete))
 
-import Echidna.Evm2 (Change, blockWords, forgetState, getChange, getMissing, settle)
+import Echidna.Evm2 (Change, blockWords, forgetState, getChange, getMissing, settle, startAgain)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Foundry (FoundryCore(..), fromCore, getCallAs)
@@ -86,6 +86,8 @@ data Alone = Alone
     -- ^ As @evm2_machine_counts@ writes them
   , changes :: [Change]
     -- ^ What its calls changed, one after the other
+  , oldNumbers :: Bool
+    -- ^ After too many codes their numbers start again: 'hits' still has those from before
   }
 
 -- | What runs did that ended in Rust.
@@ -128,25 +130,26 @@ playBatch env evm2 foundry signs limits = do
       4 -> Refused . decodeUtf8Lenient <$> getBytes
       _ -> const . Missing <$> getMissing env foundry.shared (reason - 1)
     sums <- getSums foundry
-    lift . settle evm2 foundry.worker =<< word64
-    end <- if reason `elem` [1, 4] then begin <$> getRun reason else pure $ begin nothing
+    todo <- word64
+    lift $ settle evm2 foundry.worker todo
+    end <- if reason `elem` [1, 4] then begin <$> getRun reason (startAgain todo) else pure $ begin nothing
     pure Batch { sums, end }
 
   nothing = GivenBack [] [] [] Nothing Nothing
 
-  getRun reason = do
+  getRun reason oldNumbers = do
     why <- times $ (,) . toEnum <$> int <*> int
     before <- times $ fst <$> getCallAs foundry (pure False)
     made <- times $ (,) . fst <$> getCallAs foundry getFlag <*> getEnd
     waiting <- getOptional $ getCallAs foundry getFlag
-    compared <- if limits.everyRun && reason == 1 then Just <$> getAlone else pure Nothing
+    compared <- if limits.everyRun && reason == 1 then Just <$> getAlone oldNumbers else pure Nothing
     pure GivenBack { why, before, made, waiting, compared }
 
-  getAlone = do
+  getAlone oldNumbers = do
     sums <- getSums foundry
     hits <- times word64
     changes <- times getChange
-    pure Alone { sums, hits, changes }
+    pure Alone { sums, hits, changes, oldNumbers }
 
 getSums :: FoundryCore -> Reader Sums
 getSums foundry = Sums <$> int <*> int <*> int <*> times getFunction <*> times getOther

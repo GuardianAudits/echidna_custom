@@ -57,7 +57,10 @@ comparing evm2 core vm run again = case run.compared of
     failed' <- liftIO $ failedTests env
     units <- liftIO $ readIORef core.worker.units
     inRust <- liftIO $ withArray alone.hits $ evalStateT getHits . castPtr
-    let byContract = oneNumber units
+    let byContract
+          -- nobody knows the old numbers any more, but the places in the codes are the same
+          | alone.oldNumbers = Map.mapKeysWith addPair (\(_, place) -> (0, place))
+          | otherwise = oneNumber units
     logic <- addFunctionSums env.cfg.campaignConf.logicalCoverageMaxReasons vm alone.sums.functions worker.logicalCoverage
     begin <- liftIO $ maybe (pure vm) (fmap (.state) . core.playAhead) $ if null run.before then Nothing else Just run.before
     learned <- liftIO $ readIORef core.shared.learned
@@ -90,12 +93,15 @@ comparing evm2 core vm run again = case run.compared of
 -- hear that two of them are one contract. So count under the least number that has the
 -- same coverage here.
 oneNumber :: IntMap (Maybe (CovEntry, Maybe CovEntry)) -> Hits -> Hits
-oneNumber units = Map.mapKeysWith (\(a, b) (c, d) -> (a + c, b + d)) $ first number
+oneNumber units = Map.mapKeysWith addPair $ first number
   where
   number unit = fromMaybe unit $ Map.lookup unit least
   least = Map.fromList
     [ (unit, one) | (unit, Just (entry, _)) <- known, one <- take 1 [ other | (other, Just (same, _)) <- known, ptrEq entry same ] ]
   known = IntMap.toAscList units
+
+addPair :: (Int, Int) -> (Int, Int) -> (Int, Int)
+addPair (a, b) (c, d) = (a + c, b + d)
 
 -- | The numbers of the tests that failed, also of those that hevm has not confirmed.
 failedTests :: Env -> IO (Set.Set Int)
@@ -112,4 +118,4 @@ getHits = do
     unit <- int
     pieces <- times $ (,,) <$> int <*> int <*> times int
     pure [ ((unit, pc), (entries, reverted)) | (entries, reverted, pcs) <- pieces, pc <- pcs ]
-  pure $ Map.fromListWith (\(a, b) (c, d) -> (a + c, b + d)) $ concat units
+  pure $ Map.fromListWith addPair $ concat units
