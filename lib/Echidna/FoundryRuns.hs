@@ -168,13 +168,13 @@ cheaperInRust pace = if pace.left == 0 then not better else better
 -- as long for its next try.
 paceAfter :: Bool -> Cost -> Pace -> Pace
 paceAfter wasInRust spent pace = case (pace.left, cheaper after == wasInRust) of
-  (0, False) -> after { left = longer, patience = longer }
+  (0, False) -> after { left = doubled, patience = doubled }
   (0, True)  -> after { left = shortest, patience = shortest }
   _          -> after { left = pace.left - 1 }
   where
   after = if wasInRust then pace { inRust = add pace.inRust } else pace { here = add pace.here }
   cheaper p = perCall p.inRust <= perCall p.here
-  longer = min 320 $ 2 * pace.patience
+  doubled = min 320 $ 2 * pace.patience
   add old = Cost { seconds = 0.8 * old.seconds + spent.seconds, calls = 0.8 * old.calls + spent.calls }
 
 -- | 0 when nothing is known, so that both ways are tried in the beginning.

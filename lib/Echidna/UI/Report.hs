@@ -19,6 +19,7 @@ import EVM.Types (W256, VM(labels), VMType(Concrete), Addr, Expr (LitAddr), Cont
 
 import Echidna.ABI (GenDict(..), encodeSig)
 import Echidna.Cluster.Breaks (failsAnAssertion, lastOutcome)
+import Echidna.Onchain (rpcWaits)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalCoverageReport)
 import Echidna.Pretty (ppTxCall)
 import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
@@ -192,6 +193,11 @@ ppCorpusSizes env = case kindsIn env.cfg.campaignConf.cores of
   [kind] -> show <$> size kind
   kinds -> intercalate " + " <$> traverse (\kind -> (<> " " <> nameOf kind) . show <$> size kind) kinds
   where size = fmap corpusSize . readIORef . corpusFor env
+
+-- | How often the workers had to wait for an RPC, if they had to.
+ppRpcWaits :: IO String
+ppRpcWaits = readIORef rpcWaits <&> \n ->
+  if n == 0 then "" else ", waits because no RPC answered: " <> show n
 
 -- | The workers that ended with an error, and the calls that hevm could not run.
 -- It stands at the end of the status line, where @--cluster-status@ reads it.

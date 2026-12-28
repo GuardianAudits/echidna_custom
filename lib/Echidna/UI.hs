@@ -512,6 +512,7 @@ statusLine env states lastUpdateRef = do
   breaksPart <- maybe (pure "") (fmap ((", " <>) . unpack) . atomically . breakSummary) env.breakCollector
 
   unsure <- length <$> unsureTests env
+  rpcPart <- ppRpcWaits
   troubles <- ppTroubles env states
 
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)
@@ -526,4 +527,5 @@ statusLine env states lastUpdateRef = do
     <> (if null logicalCoverageSummary then "" else ", " <> logicalCoverageSummary)
     <> clusterPart
     <> breaksPart
+    <> rpcPart
     <> troubles

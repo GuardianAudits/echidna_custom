@@ -77,7 +77,9 @@ import Echidna.Types.Cluster (BreakHits(..), BreakReport(..), Candidate(..), Clu
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Core (CoreKind(..), FoundryRuns(..))
 import Echidna.Types.Coverage.PointId
+import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), didFail, getAssertionFunctionName, isAssertionTest)
 import Echidna.Types.Tx (Tx(..), TxCall(..), basicTx)
@@ -922,6 +924,39 @@ breakTests = testGroup "breaks"
       groupsOf env >>= (@?= Set.fromList [("silent(uint256)", Nothing, 2)])
       summary <- atomically $ breakSummary (collectorOf env)
       summary @?= "break groups: 0, breaks with unknown reason: 1"
+  , testCase "a foundry worker reports the same, whether its runs are played in Rust or not" $ when Evm2.available $ do
+      cfg <- shardConfig "a" 1
+      let campaign foundryRuns foundryBatch = do
+            (env, vm, dict) <- prepareFile "cluster/breaks.sol" cfg
+              { solConf = cfg.solConf { methodFilter = Whitelist ["Breaks.check(uint256)", "Breaks.never(uint256)"] }
+              , campaignConf = cfg.campaignConf { cores = [Foundry, Echidna], workers = Just 2, engine = FastEvm, seqLen = 10, shrinkLimit = 0, engineCheck = 20, foundryRuns, foundryBatch } }
+            -- only the first of the two works. With two kinds a break says which one found it
+            bus <- newBroadcastTChanIO
+            stateRef <- newIORef initialWorkerState
+            runAgent (FuzzerAgent 0 0 vm dict [] 6000 stateRef True) bus env
+            state <- readIORef stateRef
+            groups <- groupsOf env
+            -- the first sequence of each group, and how it was found
+            reports <- Map.map (\b -> (b.handler, b.reason, b.outcome, b.logs, b.foundHow, b.txs)) <$> readTVarIO (collectorOf env).pending
+            executed <- readTVarIO (collectorOf env).executed
+            counters <- readTVarIO (clusterOf env).counters
+            offers <- (,) . length <$> readTVarIO (clusterOf env).findings <*> (queueSize <$> readTVarIO (clusterOf env).candidates)
+            notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
+            let numberOf what = Map.findWithDefault 0 what notes
+            pure ((groups, reports, (state.ncalls, state.ncallseqs, executed, counters.sequenceCalls, counters.foreignCalls), offers), numberOf)
+      (steps, _) <- campaign StepByStep Nothing
+      let (groups, _, _, _) = steps
+      -- the test of a handler is over after its first failure, its other reasons still count
+      assertBool (show groups) $ length groups >= 2 && sum [ hits | (_, _, hits) <- toList groups ] > length groups
+      let (_, reports, _, _) = steps
+      [ how | (_, _, _, _, how, _) <- toList reports ] @?= replicate (length reports) (Just "foundry worker, new sequence")
+      (whole, wholeNumber) <- campaign WholeRuns (Just 0)
+      whole @?= steps
+      assertBool "no run stayed in Rust" $ wholeNumber "evm2: runs of foundry workers that stayed in Rust" > 20
+      (both, bothNumber) <- campaign BothWays Nothing
+      both @?= steps
+      assertBool "nothing was compared" $ bothNumber "evm2: runs compared, in Rust and here" > 100
+      bothNumber "evm2: DIFFERENT: a run in Rust" @?= 0
   , testCase "isolated and connected give the same groups" $ withSystemTempDirectory "isolated" $ \dir -> do
       let campaign :: ([Tx] -> IO ()) -> IO ()
           campaign execute = do

@@ -17,7 +17,8 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=)
 import EVM.Fetch qualified as Fetch
 
 import Echidna ()
-import Echidna.Onchain (fetchWithFallbacks, hideRpc, rpcEndpointLabel, rpcFailureCooldown, safeFetchSlotFrom, shortRpcId)
+import Echidna.UI.Report (ppRpcWaits)
+import Echidna.Onchain (fetchWithFallbacks, hideRpc, rpcEndpointLabel, rpcFailureCooldown, rpcWaits, safeFetchSlotFrom, shortRpcId)
 
 onchainTests :: TestTree
 onchainTests = testGroup "On-chain RPC"
@@ -51,6 +52,18 @@ onchainTests = testGroup "On-chain RPC"
       result <- fetchWithFallbacks [primary, "https://works.example/" <> nonce] $ \url ->
         if url == primary then ioError (userError "no route") else pure $ Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
       assertFetchSuccess result
+
+  , testCase "a call waits until an RPC answers, and the status line says so" $ do
+      nonce <- Text.pack . show <$> getPOSIXTime
+      before <- readIORef rpcWaits
+      attempts <- newIORef (0 :: Int)
+      result <- fetchWithFallbacks ["https://silent.example/" <> nonce] $ \_ -> do
+        modifyIORef' attempts (+ 1)
+        tried <- readIORef attempts
+        pure $ if tried == 1 then Fetch.FetchError "no answer" else Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
+      assertFetchSuccess result
+      readIORef rpcWaits >>= assertEqual "waits" (before + 1)
+      ppRpcWaits >>= assertEqual "status line" (", waits because no RPC answered: " <> show (before + 1))
 
   , testCase "an interrupted fetch ends in time and says nothing about the URL" $
       -- a server that takes requests and never answers

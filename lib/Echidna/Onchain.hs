@@ -8,6 +8,7 @@ module Echidna.Onchain
   , fetchWithFallbacks
   , rpcBlockEnv
   , rpcFailureCooldown
+  , rpcWaits
   , rpcFallbackUrlsEnv
   , rpcUrlEnv
   , safeFetchContractFrom
@@ -25,7 +26,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.UTF8 qualified as UTF8
 import Data.Char (ord, toLower)
 import Data.List (elemIndex, foldl', sortOn)
-import Data.IORef (atomicModifyIORef', readIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Map qualified as Map
 import Data.Maybe (isJust, fromJust, fromMaybe, maybeToList)
 import Data.Sequence (Seq)
@@ -121,6 +122,12 @@ safeFetchSlotFrom session rpcBlock rpcUrls addr slot =
   fetchWithFallbacks rpcUrls $ \rpcUrl ->
     EVM.Fetch.fetchSlotWithCache defaultConfig session rpcBlock rpcUrl addr slot
 
+-- | How often a call had to wait because no RPC answered. The call is not over
+-- then: its worker asks again until one answers.
+rpcWaits :: IORef Int
+rpcWaits = unsafePerformIO (newIORef 0)
+{-# NOINLINE rpcWaits #-}
+
 rpcFailureCooldowns :: MVar (Map.Map Text UTCTime)
 rpcFailureCooldowns = unsafePerformIO (newMVar Map.empty)
 {-# NOINLINE rpcFailureCooldowns #-}
@@ -140,6 +147,7 @@ fetchWithFallbacks urls action = go 1_000_000
           hPutStrLn stderr $
             "WARNING: all RPC URLs failed; retrying in " <> show (delay `div` 1_000_000) <>
             "s: " <> Text.unpack (Text.intercalate "; " (reverse errors))
+          atomicModifyIORef' rpcWaits $ \n -> (n + 1, ())
           threadDelay delay
           go (min maxDelay (delay * 2))
 
