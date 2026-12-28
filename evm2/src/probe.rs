@@ -224,8 +224,9 @@ impl Machine {
         const READ: &str = "it was written";
         assert!(!self.waiting, "keep or discard the last call first");
         let written = self.written.clone().expect("track comes first");
-        let known_empty = |address: &Address| {
-            let empty = |account: &Account| account.info.as_ref().is_none_or(|info| info.is_empty());
+        let was_nothing = |address: &Address| {
+            // setUp can write to the slots of an address without code
+            let empty = |account: &Account| account.storage.is_empty() && account.info.as_ref().is_none_or(|info| info.is_empty());
             let known = self.base.accounts.get(address).map(empty);
             known.or_else(|| self.base.learned.read().unwrap().accounts.get(address).map(empty)).unwrap_or(true)
         };
@@ -238,7 +239,7 @@ impl Machine {
             }
             let storage = keys.iter().map(|key| (*key, state.read_committed_storage(address, key).expect(READ))).collect();
             // The other slots of an account that was nothing before are zero.
-            (*address, Account { info, storage, complete: known_empty(address) })
+            (*address, Account { info, storage, complete: was_nothing(address) })
         });
         let patch = Arc::new(Patch(patch.collect()));
         state.clear_transaction_state();
@@ -454,5 +455,25 @@ mod tests {
             machine.restore(&again);
             assert_eq!(U256::from_be_slice(&machine.call(block(), tx(), false).unwrap().output), U256::from(7));
         }
+    }
+
+    /// The call sends 1 wei to an address that has no code, but a slot.
+    #[test]
+    fn a_saved_state_has_the_slots_of_an_address_without_code() {
+        const PLAIN: Address = Address::repeat_byte(0xbb);
+        let code = [&[op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH0, op::PUSH1, 1, op::PUSH20][..], &PLAIN[..], &[op::GAS, op::CALL, op::STOP]].concat();
+        let info = AccountInfo::default().with_code(Bytecode::new_legacy(code.into())).with_balance(U256::ONE);
+        let mut base = Base::default();
+        base.accounts.insert(COUNTER, Account { info: Some(info), complete: true, ..Default::default() });
+        let storage = std::iter::once((U256::from(5), U256::from(9))).collect();
+        base.accounts.insert(PLAIN, Account { info: Some(AccountInfo::default()), storage, complete: true });
+        let mut machine = Machine::new(Arc::new(base));
+        machine.track();
+        machine.call(block(), tx(), false).unwrap();
+        let saved = machine.save();
+        machine.restore(&saved);
+        assert_eq!(machine.balance(&PLAIN).ok(), Some(U256::ONE));
+        let slot = |machine: &mut Machine, key: u64| machine.evm.state_mut().read_committed_storage(&PLAIN, &U256::from(key)).ok();
+        assert_eq!((slot(&mut machine, 5), slot(&mut machine, 6)), (Some(U256::from(9)), Some(U256::ZERO)));
     }
 }

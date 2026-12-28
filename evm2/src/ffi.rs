@@ -191,8 +191,8 @@ pub unsafe extern "C" fn evm2_machine_counts(machine: *mut Machine, out_len: *mu
 
 /// Two numbers of codes are one contract, deployed with other immutables: from now on its code has
 /// the number `to`, with the coverage of both. Counts can still come with the number `unit` as well.
-/// Only between calls, and only for runtime codes that differ in nothing but operands. Otherwise
-/// nothing changes, and the answer is 0.
+/// Only between calls and while no run of `evm2_core_runs` is open: such a run has the old number.
+/// Codes that differ in more than operands, and creation codes, stay two; the answer is 0 then.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_same_code(machine: *mut Machine, unit: u64, to: u64) -> u64 {
     let (Ok(unit), Ok(to)) = (unit.try_into(), to.try_into()) else { return 0 };

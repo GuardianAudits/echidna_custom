@@ -620,8 +620,9 @@ impl Seen {
         self.full as u64 | (take as u64) << 1
     }
 
-    /// Before a call: forget everything once there were too many codes. Echidna
-    /// then hears about old blocks again, which changes nothing.
+    /// Before a call, and before a run that may be taken back: forget everything
+    /// once there were too many codes. Echidna then hears about old blocks
+    /// again, which changes nothing.
     pub fn before_call(&mut self) {
         if self.full && self.run.is_none() {
             *self = Self { counting: self.counting, generation: self.generation + 1, ..Self::default() };

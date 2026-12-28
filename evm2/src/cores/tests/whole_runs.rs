@@ -72,6 +72,8 @@ struct Campaign {
     books: Books,
     codes: BTreeMap<u64, Bytes>,
     every: Option<u64>,
+    /// How often the numbers of the codes started again. What was covered is new for the machine then.
+    started_again: u64,
 }
 
 /// How a call ended.
@@ -106,7 +108,7 @@ impl Campaign {
         maybe(&mut out, every);
         let set = take(|len| unsafe { runs::evm2_core_setup(worker.core, out.0.as_ptr(), out.0.len(), len) });
         assert_eq!(set, [0]);
-        Self { worker, books: Books::default(), codes: BTreeMap::new(), every }
+        Self { worker, books: Books::default(), codes: BTreeMap::new(), every, started_again: 0 }
     }
 
     /// The same with a start corpus: its second call has a byte too many, so it is no exact encoding.
@@ -197,7 +199,7 @@ impl Campaign {
         let (unit, last, then) = (words.u64(), words.u64(), words.u64());
         let how = if reverted { 0 } else { 1 + output.last().copied().unwrap_or(1) };
         self.books.endings.insert((self.codes[&unit].clone(), last, how));
-        assert_eq!(then & 1, 0, "one code only");
+        self.do_what_it_said(then);
 
         let end = End { reverted, gas_used: GAS - gas_left, output };
         self.books.calls += 1;
@@ -228,6 +230,17 @@ impl Campaign {
     fn take_counts(&mut self) {
         let words = self.worker.counts();
         book_counts(&words, &self.codes, &mut self.books);
+    }
+
+    /// See `Seen::after_call`.
+    fn do_what_it_said(&mut self, then: u64) {
+        if then & 2 != 0 {
+            self.take_counts();
+        }
+        if then & 1 != 0 {
+            self.codes.clear();
+            self.started_again += 1;
+        }
     }
 
     /// Gives the machine the state after these calls, without a trace.
@@ -336,7 +349,7 @@ impl Campaign {
             _ => assert_eq!(string(words), "SelfDestruct"),
         }
         read_sums(words, &mut self.books);
-        assert_eq!(words.u64() & 1, 0);
+        self.do_what_it_said(words.u64());
         if !matches!(answer[0], 1 | 4) {
             assert!(words.is_empty());
             return (answer[0], vec![]);
@@ -379,7 +392,7 @@ impl Campaign {
         self.take_counts();
 
         // Every reason is a real one, and nothing is missing.
-        let forgotten = why.iter().any(|(kind, _)| *kind == 5);
+        let forgotten = self.started_again > 0 || why.iter().any(|(kind, _)| *kind == 5);
         assert!(forgotten || why.iter().copied().filter(|(kind, _)| *kind == 0).collect::<BTreeSet<_>>() == new);
         let failed = |what: &str| self.books.failures.iter().filter(|(_, _, kind)| *kind == what).map(|(_, call, _)| *call).collect::<Vec<_>>();
         let said = |kind: u64| why.iter().filter(|(of, _)| *of == kind).map(|(_, call)| *call).collect::<Vec<_>>();
@@ -596,6 +609,35 @@ fn what_a_live_chain_has_is_learned_on_the_way() {
 
 fn live_copy(base: &Base) -> Base {
     Base { live: true, accounts: base.accounts.clone(), ..Default::default() }
+}
+
+/// After too many codes their numbers start again, also if no run comes back then: line hits must not
+/// come with a number that Haskell has forgotten. Several times, because a run that comes back hides it.
+#[test]
+fn the_books_are_the_same_after_too_many_codes() {
+    let (mut plain, mut whole) = (Campaign::new(USUAL, None), Campaign::new(USUAL, None));
+    (0..RUNS).for_each(|_| drop(plain.step_by_step()));
+    let (mut stayed, mut filled) = (0, 0);
+    while whole.books.runs < RUNS {
+        if whole.books.runs >= 100 + 10 * filled {
+            filled += 1;
+            let seen = unsafe { &mut *whole.worker.machine }.seen();
+            for number in 0..3001_u32 {
+                let code = number.to_be_bytes();
+                seen.unit(&Default::default(), true, keccak256(code), &code);
+            }
+        }
+        let reason = whole.batch(None, Some(1), None, false).0;
+        stayed += (whole.started_again == filled && filled > 0 && reason == 0) as u64;
+    }
+    assert_eq!((filled, whole.started_again), (20, 20));
+    assert!(stayed > 20, "{stayed}");
+    plain.take_counts();
+    whole.take_counts();
+    assert_eq!(whole.worker.stats(), plain.worker.stats());
+    plain.books.not_exact.sort();
+    whole.books.not_exact.sort();
+    assert_eq!(whole.books, plain.books);
 }
 
 /// Haskell may make a call that has to report everything, in the middle of a run. What the run had

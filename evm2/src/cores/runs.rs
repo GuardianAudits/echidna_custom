@@ -501,7 +501,11 @@ impl Working {
             let mut run = match runs.open.take() {
                 Some(run) => run,
                 None if order.most_calls.is_some_and(|most| sums.calls + sums.runs >= most) => return Ok(Stop::Enough),
-                None => Open::new(self.begin(), machine),
+                None => {
+                    // Haskell was told so at the end of the last batch. No call of a run does it.
+                    machine.seen().before_call();
+                    Open::new(self.begin(), machine)
+                }
             };
             match self.step(&mut run, runs, machine, order) {
                 Ok(()) => {}
