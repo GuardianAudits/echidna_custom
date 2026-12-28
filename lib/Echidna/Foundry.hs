@@ -88,7 +88,7 @@ import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (DictionaryLimits(..), CoreKind(..), HowMany(..), coreOf, kindsIn)
+import Echidna.Types.Core (DictionaryLimits(..), CoreKind(..), HowMany(..), coreOf, kindsIn, placeOf)
 import Echidna.Types.Evm2 (Evm2(..), Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
@@ -190,7 +190,7 @@ newCore :: Env -> Int -> VM Concrete -> Int -> IO FoundryCore
 newCore env number vm seed = do
   (shared, worker) <- startWorker env (env.coverageSlots V.! number) vm
   targets <- targetsOf env vm
-  let place = placeOf env number
+  let place = placeAndCount env number
       report = pushCampaignEvent env . WorkerEvent number FuzzWorker . Log
   let start = settings env number seed
         . list address (toList env.world.senders)
@@ -275,7 +275,7 @@ settings env number seed =
     txConf = env.cfg.txConf
     conf = env.cfg.campaignConf
     dictionary = conf.foundryDictionary
-    (place, count) = placeOf env number
+    (place, count) = placeAndCount env number
     nothing = word 0
     no = word 0
     -- a limit of 0 is that there is none of it: no waits, no gas price
@@ -313,8 +313,8 @@ usesSavedStates howMany count place = wanted >= count || place * wanted `mod` co
     ShareOfWorkers share -> ceiling $ share * fromIntegral count
 
 -- | The number of a foundry worker among those of its kind, and how many there are.
-placeOf :: Env -> Int -> (Int, Int)
-placeOf env number = (length $ takeWhile (< number) ofKind, length ofKind)
+placeAndCount :: Env -> Int -> (Int, Int)
+placeAndCount env number = (placeOf conf.cores number, length ofKind)
   where
     ofKind = [w | w <- [0 .. getNFuzzWorkers conf - 1], coreOf conf.cores w == Foundry]
     conf = env.cfg.campaignConf

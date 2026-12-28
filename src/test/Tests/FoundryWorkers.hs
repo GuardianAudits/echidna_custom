@@ -186,6 +186,19 @@ foundryWorkerTests = testGroup "Foundry workers"
         let numbers = mapMaybe (.coreNumbers) states
         [ (n.files, n.filesLeft) | n <- drop 1 numbers ] @?= [(length corpus, 0)]
         [ (n.passedOn > 0, n.received > 0) | n <- numbers ] @?= [(foundrySharesFinds, False), (False, foundrySharesFinds)]
+  , withCores "echidna workers beside foundry workers do what they do alone" $ do
+      let campaign cores numbers = do
+            (env, vm, dict) <- prepare "cores/Foundry.sol" "Planted" FastEvm $ \conf ->
+              (alone Echidna conf) { cores, workers = Just 6, shrinkLimit = 0 }
+            states <- forM numbers $ \number -> workAs number env vm dict { defSeed = 1 } [] 3000
+            corpus <- readIORef env.corpusRef
+            pure ([ (state.genDict.defSeed, state.ncalls, state.totalGas) | state <- states ], corpus)
+      mixed <- campaign [Echidna, Foundry] [0 .. 5]
+      (states, corpus) <- campaign [] [0 .. 2]
+      map (\(seed, _, _) -> seed) states @?= [1, 2, 3]
+      [ state | (n, state) <- zip [0 :: Int ..] (fst mixed), even n ] @?= states
+      snd mixed @?= corpus
+      assertBool "nothing was kept" $ not (null corpus)
   , withCores "the core hears of every call once, also of those that hevm runs" $ do
       (env, state) <- fuzzed "ForHevm" 1 5000 id
       notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2

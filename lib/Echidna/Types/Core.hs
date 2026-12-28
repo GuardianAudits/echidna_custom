@@ -30,6 +30,10 @@ coreOf :: [CoreKind] -> Int -> CoreKind
 coreOf [] _ = Echidna
 coreOf kinds worker = kinds !! (worker `mod` length kinds)
 
+-- | The number of a worker among those of its kind. With one kind it is that among all.
+placeOf :: [CoreKind] -> Int -> Int
+placeOf kinds worker = length [ w | w <- [0 .. worker - 1], coreOf kinds w == coreOf kinds worker ]
+
 -- | The kinds that a campaign has, each once.
 kindsIn :: [CoreKind] -> [CoreKind]
 kindsIn [] = [Echidna]

@@ -56,7 +56,7 @@ import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
-import Echidna.Types.Core (CoreKind(..), coreOf)
+import Echidna.Types.Core (CoreKind(..), coreOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
@@ -92,7 +92,9 @@ instance Agent FuzzerAgent where
         ref = agent.stateRef
         core = coreOf env.cfg.campaignConf.cores workerId
 
-        effectiveSeed = dict.defSeed + workerId
+        -- not the number among all workers: so workers of a kind choose at random as
+        -- they would without the other kinds, and a campaign can be compared with both
+        effectiveSeed = dict.defSeed + placeOf env.cfg.campaignConf.cores workerId
         effectiveGenDict = dict { defSeed = effectiveSeed }
 
         initialState = WorkerState
