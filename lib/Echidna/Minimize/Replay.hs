@@ -240,9 +240,9 @@ coveragePointSet (TouchedPoints units) = Set.fromList $ concatMap points (Map.to
 -- | Drop what the next transaction resets anyway (see
 -- "Echidna.Minimize.State"), so that a VM can be kept cheaply. The fields of a
 -- VM are lazy: the changed ones are evaluated here, or they would keep the old
--- stack and memory.
+-- stack and memory, and those that a call changes, or they would keep the 'VM' before it.
 compactVM :: VM Concrete -> VM Concrete
-compactVM vm = state `seq` tx `seq`
+compactVM vm = state `seq` tx `seq` vm.env `seq` vm.block `seq` vm.result `seq`
   vm { state
      , frames = []
      , traces = emptyEvents

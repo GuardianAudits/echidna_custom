@@ -3,14 +3,14 @@
 -- | Workers of different kinds in one campaign, see "Echidna.Types.Core".
 module Tests.Cores (coreTests, Campaign, prepare, prepareFor, prepareWith, fuzzAs) where
 
-import Control.Concurrent (forkFinally, isEmptyMVar, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent (forkFinally, forkIO, isEmptyMVar, mkWeakThreadId, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.STM (STM, TChan, atomically, dupTChan, newBroadcastTChanIO, tryReadTChan)
 import Control.Exception (ErrorCall(..), throwIO, try)
 import Control.Monad (forM, forM_, replicateM, void, when)
 import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom(..), Rand, RandT, StdGen, evalRand, evalRandT, mkStdGen)
 import Control.Monad.Reader (ReaderT, runReaderT)
-import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, runStateT, state)
+import Control.Monad.State.Strict (MonadIO(..), StateT, evalStateT, gets, modify', runStateT, state)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList)
 import Data.IORef (modifyIORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -27,6 +27,8 @@ import Data.Vector qualified as V
 import Data.Yaml qualified as Y
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Mem (performMajorGC)
+import System.Mem.Weak (deRefWeak)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
@@ -45,7 +47,7 @@ import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Evm2 (judgeIn)
 import Echidna.Exec (execTxWithCov)
 import Echidna.Evm2 (newJudging)
-import Echidna.Execution (callseqDeciding, callseqFrom, keepSequence, updateTests)
+import Echidna.Execution (beginningAt, callseqDeciding, callseqFrom, callseqWith, keepSequence, updateTests)
 import Echidna.LogicalCoverage (CallStats(..), LogicalCoverage(..), logicalCoverageByCore)
 import Echidna.Mutator.Medusish (Slot(..), Strategy(..), arrange, medusishBase, pickStrategy)
 import Echidna.Output.Corpus (loadTxs, saveCorpusEvent)
@@ -187,6 +189,22 @@ coreTests = testGroup "Kinds of workers"
       let sums = (sum $ fst <$> concatMap toList used, sum $ snd <$> concatMap toList used)
       assertBool (show sums) $ snd sums > 0 && fst sums > snd sums && fst sums <= sum ((.ncallseqs) <$> states)
       length [ () | line <- report, "Began at states: echidna-deep at those of echidna " `isPrefixOf` line ] @?= 1
+  , testCase "counting where sequences began does not keep the old states of a worker" $ do
+      made@(_, vm, _) <- prepare "cores/Cores.sol" "Far" Hevm id
+      let start = SavedState { state = vm, calls = [], leftBy = Just Echidna }
+          runOne = void $ callseqWith (Just $ beginningAt $ Just start) Generated (pure ()) vm []
+      (gone, used) <- asWorker (rulesOf EchidnaDeep) made $ do
+        -- something that only the state of the worker holds during the first sequence
+        weak <- liftIO (forkIO $ pure ()) >>= \thread -> do
+          modify' $ \s -> s { runningThreads = [thread] }
+          liftIO $ mkWeakThreadId thread
+        runOne
+        modify' $ \s -> s { runningThreads = [] }
+        runOne
+        gone <- liftIO $ performMajorGC >> isNothing <$> deRefWeak weak
+        (gone,) <$> gets (.usedStarts)
+      used @?= Map.singleton Echidna (2, 0)
+      assertBool "the state during the first sequence is still there" gone
   , testCase "a medusish-deep worker begins at states of the pool, and changes nothing for a medusish one" $ when Evm2.available $ do
       let campaign cores numbers = do
             made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->

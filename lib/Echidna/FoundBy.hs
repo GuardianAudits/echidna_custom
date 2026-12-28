@@ -27,4 +27,6 @@ noteFound env test worker = case env.foundBy of
   Nothing -> pure False
   Just ref -> atomicModifyIORef' ref $ \found -> case lookup (worker.core, test) found of
     Just _ -> (found, False)
-    Nothing -> (((worker.core, test), (worker.ncalls, worker.beganAt)) : found, True)
+    -- evaluated, or the entry would keep the whole state of the worker
+    Nothing | !kind <- worker.core, !calls <- worker.ncalls, !stateOf <- worker.beganAt ->
+      (((kind, test), (calls, stateOf)) : found, True)

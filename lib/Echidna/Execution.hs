@@ -328,18 +328,21 @@ callseqWith coreRun origin publishState vm choices = do
   when (rules.valuesLive == OneSequence) $
     modify' $ \workerState -> workerState { genDict = dictBefore }
 
+  -- Evaluated here: a count that nobody reads until the end would keep the state of the
+  -- worker after each sequence, with its dictionary
+  let !foundNow = fromEnum newCoverage
+      add (a, b) (c, d) = let { !began = a + c; !found = b + d } in (began, found)
   modify' $ \workerState ->
     -- Update the worker state
     workerState
       { -- Reset the new coverage flag
         newCoverage = False
-      , usedStarts = maybe id (\kind -> Map.insertWith add kind (1, fromEnum newCoverage)) stateOf workerState.usedStarts
+      , usedStarts = maybe id (\kind -> MapStrict.insertWith add kind (1, foundNow)) stateOf workerState.usedStarts
         -- Keep track of the number of calls to `callseq`
       , ncallseqs = workerState.ncallseqs + 1
       }
 
   pure (resetTxTransientState vm', newCoverage)
-  where add (a, b) (c, d) = (a + c, b + d)
 
 -- | Append values to the dictionary of the worker, if it makes calls with it
 learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
@@ -439,10 +442,12 @@ leaveStart :: Env -> CoreKind -> [Tx] -> VM Concrete -> IO ()
 leaveStart env kind txs vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
   when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
+    -- evaluated, or the pool would keep the worker and the results of the calls
     let !end = compactVM vm
-        !calls = reverse txs
+        !calls = List.foldl' (\led !tx -> tx : led) [] txs
+        !leftBy = Just $! kind
     atomicModifyIORef' starts $ \others ->
-      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls, leftBy = Just kind } <| others, ())
+      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls, leftBy } <| others, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.
