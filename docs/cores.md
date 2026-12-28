@@ -32,6 +32,13 @@ while there is none.
 - A file in the corpus folder, and the sequence of a failure, has all calls from `setUp`
   on, up to five times `seqLen`. Like those of foundry workers its failures are run in hevm and
   shortened beside the workers.
+- One new call in four gets a value that stands in the storage: some calls need a number
+  that an earlier one worked out, and no event or returned value tells it. An unsigned
+  argument that has room for the value gets it, right before the call runs. The worker
+  picks from the newest 100 values that the calls of its sequence wrote, those before its
+  start included. Calls from the corpus stay as they are, and so do parts of packed slots:
+  only whole slots are remembered, and not those that a call in hevm wrote. The other kinds
+  do without this, like the programs that they follow.
 - It needs `engine: evm2` and `coverage: true`.
 - In a cluster the end of each sequence that came from another shard is such a state too.
   An `echidna-deep` worker also makes sequences with these pieces as an echidna worker does,

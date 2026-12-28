@@ -9,6 +9,7 @@ module Echidna.Evm2
   , newEvm2
   , startWorker
   , callEvm2
+  , writtenBy
   -- * For the runs that a foundry worker plays in Rust
   , blockWords
   , forgetState
@@ -150,6 +151,10 @@ newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef 
 workerOf :: Evm2 -> Int -> Maybe (IORef (Maybe Worker))
 workerOf evm2 slot = evm2.workers V.!? slot
 
+-- | What the last call of this fuzz worker wrote to the storage.
+writtenBy :: Evm2 -> Int -> IO [W256]
+writtenBy evm2 slot = maybe (pure Nothing) readIORef (workerOf evm2 slot) >>= maybe (pure []) (readIORef . (.wrote))
+
 -- | The first call decides which state is the starting state.
 sharedFor :: Env -> Evm2 -> VM Concrete -> IO Shared
 sharedFor env evm2 vm = readMVar evm2.shared >>= \case
@@ -211,12 +216,13 @@ workerFor shared ref counts rule = readIORef ref >>= \case
     alone <- newIORef False
     asked <- newIORef Nothing
     advice <- newIORef noAdvice
+    wrote <- newIORef []
     forM_ counts $ const $ c_machineCount machine
     judge <- case rule of
       Just (kind, MedusaNew) -> Just (BySteps $ coveragesOf shared kind) <$ c_machineJudge machine (fromIntegral (fromEnum kind))
       Just (kind, _) -> pure $ ByCoverage <$> nonEmpty (coveragesOf shared kind)
       Nothing -> pure Nothing
-    let worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice }
+    let worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, wrote }
     writeIORef ref (Just worker)
     pure worker
 
@@ -397,6 +403,7 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
       writeIORef worker.alone alone
       -- until the answer is in, nothing is known about the machine's state
       hold worker Map.empty
+      writeIORef worker.wrote []
       let run = withWords (input ready forget) $ \p n -> alloca $ \len -> do
             when forget $ writeIORef worker.units IntMap.empty
             asked <- readIORef worker.asked
@@ -464,6 +471,7 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     logs <- getLogs
     learned <- lift $ readIORef shared.learned
     changes <- times getChange
+    lift $ writeIORef worker.wrote [ value | change <- changes, (_, value) <- change.slots, value /= 0 ]
     let !contracts = foldl' (applyChange learned) vm.env.contracts changes
         result = if reverted then VMFailure (Revert output) else VMSuccess output
         !earlier = ready.logs

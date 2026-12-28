@@ -77,6 +77,9 @@ data Worker = Worker
     -- to hear what it did, and the calldata. Always 'Nothing' for other calls and other workers.
   , advice  :: IORef Advice
     -- ^ What the core said about the state after the last call that it chose
+  , wrote   :: IORef [W256]
+    -- ^ The values that the last call wrote to the storage and that are not zero. Nothing
+    -- after a call that reverted or that hevm made
   }
 
 -- | Which states a core wants to begin later runs at, by its own numbers.

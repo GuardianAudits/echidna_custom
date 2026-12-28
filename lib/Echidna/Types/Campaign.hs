@@ -10,6 +10,7 @@ import GHC.Conc (numCapabilities)
 
 import EVM.Solvers (Solver(..))
 import EVM.ABI (AbiValue(..))
+import EVM.Types (W256)
 
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
@@ -281,6 +282,9 @@ data WorkerState = WorkerState
   , usedStarts  :: !(Map CoreKind (Int, Int))
     -- ^ How many sequences began at states of each kind, and how many of these found
     -- new coverage
+  , storedValues :: ![W256]
+    -- ^ With a pool of states: what the calls of the sequence of now, and those before the
+    -- state where it began, wrote to the storage. The newest first, see 'maxStored'
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -314,6 +318,7 @@ initialWorkerState =
               , nowRunning = Nothing
               , beganAt = Nothing
               , usedStarts = Map.empty
+              , storedValues = []
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0
@@ -371,9 +376,10 @@ fillsDictionary worker = worker.core /= Foundry
 rulesFor :: CampaignConf -> CoreKind -> Rules
 rulesFor conf = \case
   Medusish -> conf.medusishRules
-  MedusishDeep -> conf.medusishRules { pruneEvery = (rulesOf MedusishDeep).pruneEvery }
+  MedusishDeep -> conf.medusishRules { pruneEvery = own.pruneEvery, storedShare = own.storedShare }
   Foundry -> (rulesOf Foundry) { invariants = Just conf.foundryCheckInterval }
   kind -> rulesOf kind
+  where own = rulesOf MedusishDeep
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,

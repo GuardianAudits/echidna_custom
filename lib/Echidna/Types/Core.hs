@@ -132,6 +132,9 @@ data Rules = Rules
   , pruneEvery  :: !(Maybe Int)
     -- ^ After how many minutes, again and again, sequences leave the corpus that
     -- the others make needless, see "Echidna.Prune"
+  , storedShare :: !Double
+    -- ^ The share of new calls that get a value which stands in the storage, see
+    -- 'Echidna.Execution.withStoredValue'. Neither Echidna nor Medusa has this.
   } deriving (Eq, Show)
 
 rulesOf :: CoreKind -> Rules
@@ -149,8 +152,9 @@ rulesOf Echidna = Rules
   , invariants = Nothing
   , endAtFailure = False
   , pruneEvery = Nothing
+  , storedShare = 0
   }
-rulesOf EchidnaDeep = rulesOf Echidna
+rulesOf EchidnaDeep = (rulesOf Echidna) { storedShare = storedShareOfDeep }
 rulesOf Medusish = Rules
   { decide = CallByCall       -- fuzzing/fuzzer_worker_sequence_generator.go:239-277
   , keep = UpToFinding        -- fuzzing/fuzzer_worker.go:382, fuzzing/corpus/corpus.go:372-415
@@ -165,10 +169,11 @@ rulesOf Medusish = Rules
   , invariants = Just 1       -- fuzzing/test_case_property_provider.go:265-298
   , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
   , pruneEvery = Just 5       -- fuzzing/config/config_defaults.go:48
+  , storedShare = 0
   }
 -- The corpus has only the calls after a start. The pruner runs them after setUp, where
 -- most reach nothing, and would throw them away.
-rulesOf MedusishDeep = (rulesOf Medusish) { pruneEvery = Nothing }
+rulesOf MedusishDeep = (rulesOf Medusish) { pruneEvery = Nothing, storedShare = storedShareOfDeep }
 -- What the core learns from a call never gets here. A sequence that is kept here
 -- is one for the corpus folder, so it has to have something that no file has.
 rulesOf Foundry = (rulesOf Echidna)
@@ -176,6 +181,11 @@ rulesOf Foundry = (rulesOf Echidna)
   , newRule = NewToAll
   , invariants = Just 1       -- crates/config/src/invariant.rs, check_interval
   }
+
+-- | A worker that begins at a state of the pool knows nothing of the numbers in it, and
+-- some calls need exactly one of them. The share is a guess, not a measurement.
+storedShareOfDeep :: Double
+storedShareOfDeep = 0.25
 
 -- | The names for `switchesOff`. Each sets one rule back to that of an
 -- 'Echidna' worker, to measure what the rule is worth.

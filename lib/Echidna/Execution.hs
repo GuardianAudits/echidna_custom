@@ -7,7 +7,7 @@ import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
 import Control.Monad (filterM, when, unless, forM, forM_, join, void, zipWithM)
 import Control.Monad.Catch (MonadThrow(..))
-import Control.Monad.Random.Strict (MonadRandom)
+import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, liftIO, ask, local, runReaderT)
 import Control.Monad.State.Strict
   (MonadState(..), StateT(..), evalStateT, execStateT, gets, MonadIO, modify')
@@ -40,7 +40,7 @@ import Echidna.ABI
 import Echidna.Cluster.Breaks (onlyFor, collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence, isOwnCall)
 import Echidna.Events (extractEventValues)
-import Echidna.Evm2 (noteCause, noteChecked)
+import Echidna.Evm2 (noteCause, noteChecked, writtenBy)
 import Echidna.Exec
 import Echidna.FoundBy (noteFound, stillLooks)
 import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
@@ -208,7 +208,7 @@ callseqWith coreRun origin publishState vm choices = do
       stateOf = saved >>= (.leftBy)
       -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
       afterStart = if isJust stateOf then drop (length before) else id
-  modify' $ \worker -> worker { beganAt = stateOf }
+  modify' $ \worker -> worker { beganAt = stateOf, storedValues = foldMap (.storedValues) saved }
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
   foundRef <- liftIO $ newIORef (length before, [])
@@ -245,6 +245,7 @@ callseqWith coreRun origin publishState vm choices = do
       liftIO $ modifyIORef' ranRef (tx :)
       (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
       when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
+      when (isJust env.starts) noteStored
       when (rules.keep == UpToFinding && new && maybe True (\cluster -> isReplaying || isOwnCall cluster tx) env.cluster) $ do
         calls <- liftIO $ reverse <$> readIORef ranRef
         keepSequence $ afterStart calls
@@ -303,7 +304,8 @@ callseqWith coreRun origin publishState vm choices = do
     inCorpus <- case rules.keep of
       AllCalls -> ran <$ keepSequence (afterStart ran)
       UpToFinding -> liftIO $ readIORef keptRef
-    liftIO $ leaveStart env kind ran vm'
+    values <- gets (.storedValues)
+    liftIO $ leaveStart env kind ran values vm'
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -437,9 +439,44 @@ keepSequence txs = do
   let !entry = force (ncallseqs + 1, txs)
   liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
 
+-- | Remember what the last call wrote to the storage. Calls that hevm made are left out.
+noteStored :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m ()
+noteStored = asks (.evm2) >>= mapM_ (\evm2 -> do
+  slot <- gets (.covSlot)
+  wrote <- liftIO $ writtenBy evm2 slot
+  let new = List.nub $ take maxStored wrote
+  -- each value once, at the place of its last write
+  unless (null new) $ modify' $ \worker ->
+    (worker { storedValues = force $ take maxStored $ new <> filter (`notElem` new) worker.storedValues } :: WorkerState))
+
+-- | So many values of the storage are remembered. The chance to pick the right one falls
+-- with their number, and an early one is lost when there are too few.
+maxStored :: Int
+maxStored = 100
+
+-- | Put a value that stands in the storage into a new call right before it runs, now and
+-- then: some calls need a number that an earlier one worked out, and no event or returned
+-- value tells it. One unsigned argument that has room for the value gets it. Other
+-- workers than those with the rule throw no dice for it.
+withStoredValue :: (MonadRandom m, MonadState WorkerState m) => Tx -> m Tx
+withStoredValue tx = do
+  share <- gets (.rules.storedShare)
+  values <- gets (.storedValues)
+  case tx.call of
+    SolCall (name, arguments) | share > 0, not (null values) -> do
+      now <- (< share) <$> getRandom
+      if not now then pure tx else do
+        value <- (values !!) <$> getRandomR (0, length values - 1)
+        let places = [ (place, size) | (place, AbiUInt size _) <- zip [0 ..] arguments, size == 256 || value < 2 ^ size ]
+        if null places then pure tx else do
+          (place, size) <- (places !!) <$> getRandomR (0, length places - 1)
+          let changed = [ if at == place then AbiUInt size (fromIntegral value) else argument | (at, argument) <- zip [0 :: Int ..] arguments ]
+          pure (tx { call = SolCall (name, changed) } :: Tx)
+    _ -> pure tx
+
 -- | Let the workers of 'isDeep' kinds begin at the state that these calls led to.
-leaveStart :: Env -> CoreKind -> [Tx] -> VM Concrete -> IO ()
-leaveStart env kind txs vm = forM_ env.starts $ \starts ->
+leaveStart :: Env -> CoreKind -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveStart env kind txs storedValues vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
   when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
     -- evaluated, or the pool would keep the worker and the results of the calls
@@ -447,7 +484,7 @@ leaveStart env kind txs vm = forM_ env.starts $ \starts ->
         !calls = List.foldl' (\led !tx -> tx : led) [] txs
         !leftBy = Just $! kind
     atomicModifyIORef' starts $ \others ->
-      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls, leftBy } <| others, ())
+      (Seq.take env.cfg.campaignConf.startsKept $ SavedState { state = end, calls, leftBy, storedValues } <| others, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.

@@ -41,7 +41,7 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, replayCorpusWith, beginningAt, callseqWith, callseqWithStateFlush, updateTests)
+import Echidna.Execution (replayCorpus, replayCorpusWith, beginningAt, callseqWith, callseqWithStateFlush, updateTests, withStoredValue)
 import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
@@ -114,6 +114,7 @@ instance Agent FuzzerAgent where
           , nowRunning = Nothing
           , beganAt = Nothing
           , usedStarts = mempty
+          , storedValues = []
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0
@@ -526,7 +527,8 @@ genStandardSeq deployedContracts = do
        -- its rule is for the calls of the core.
        core <- gets (.core)
        let decide = if isMedusish core then rules.decide else SequenceFirst
-       randTxs <- decideBy decide $ replicate seqLen (genTx world deployedContracts)
+       -- the values of the storage come in when the call runs, and only into new calls
+       randTxs <- map (>>= withStoredValue) <$> decideBy decide (replicate seqLen $ genTx world deployedContracts)
        -- Generate a random mutator
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)
@@ -549,7 +551,7 @@ genMedusishSeq deployedContracts = do
   corpus <- ownCorpus
   (slots, changed) <- medusishBase rules.freshShare env.cfg.campaignConf.seqLen corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
-    Fresh -> genTx env.world deployedContracts
+    Fresh -> genTx env.world deployedContracts >>= withStoredValue
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx
 
 -- | Choose all calls now, or leave each until its turn.

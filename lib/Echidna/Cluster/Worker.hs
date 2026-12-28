@@ -155,8 +155,8 @@ replayImport cluster publishState vm imported
       -- where it ended the workers of deep kinds of this shard can begin, also after
       -- one that is too long for the pool of imports
       when (Set.null missing) $ do
-        kind <- gets (.core)
-        liftIO $ leaveStart env kind imported.txs after
+        (kind, values) <- gets $ \worker -> (worker.core, worker.storedValues)
+        liftIO $ leaveStart env kind imported.txs values after
       if | not (Set.null missing) -> reportMismatch missing
          -- nothing could be generated after it
          | length imported.txs >= seqLen ->

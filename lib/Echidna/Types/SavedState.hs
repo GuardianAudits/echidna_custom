@@ -1,6 +1,6 @@
 module Echidna.Types.SavedState where
 
-import EVM.Types (VM, VMType(Concrete))
+import EVM.Types (VM, VMType(Concrete), W256)
 
 import Echidna.Types.Core (CoreKind)
 import Echidna.Types.Tx (Tx)
@@ -15,4 +15,6 @@ data SavedState = SavedState
   , leftBy :: Maybe CoreKind
     -- ^ In the pool of all workers the kind of the one that left it. Nothing for a state
     -- that a foundry core keeps for itself
+  , storedValues :: ![W256]
+    -- ^ In the pool: values that the calls wrote to the storage, see 'WorkerState'
   }

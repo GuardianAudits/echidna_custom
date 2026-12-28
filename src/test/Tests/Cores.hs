@@ -193,7 +193,7 @@ coreTests = testGroup "Kinds of workers"
       length [ () | line <- report, "Began at states: echidna-deep at those of echidna " `isPrefixOf` line ] @?= 1
   , testCase "counting where sequences began does not keep the old states of a worker" $ do
       made@(_, vm, _) <- prepare "cores/Cores.sol" "Far" Hevm id
-      let start = SavedState { state = vm, calls = [], leftBy = Just Echidna }
+      let start = SavedState { state = vm, calls = [], leftBy = Just Echidna, storedValues = [] }
           runOne = void $ callseqWith (Just $ beginningAt $ Just start) Generated (pure ()) vm []
       (gone, used) <- asWorker (rulesOf EchidnaDeep) made $ do
         -- something that only the state of the worker holds during the first sequence
@@ -232,6 +232,23 @@ coreTests = testGroup "Kinds of workers"
       sequence [forgets works, forgets (works <> [call "first" 1]), forgets [call "first" 1], forgets []] >>= (@?= replicate 4 True)
       -- a state that is kept as it is has all events of its sequence, or this test shows nothing
       forgetsWith id works >>= (@?= False)
+  , testCase "only workers of deep kinds find a number that stands only in the storage" $ when Evm2.available $ do
+      let campaign seed cores seqLen = prepareFile "cores/Stored.sol" seed "Stored" FastEvm $ \conf ->
+            conf { cores, workers = Just $ fromIntegral $ length cores, seqLen, testLimit = 20000 }
+          finds kind seed = do
+            made@(env, _, _) <- campaign seed [kind] 10
+            fuzzAs 0 made
+            any didFail <$> mapM readIORef env.testRefs
+          howOften kind = length . filter id <$> mapM (finds kind) [1 .. 5]
+      mapM howOften [Echidna, Medusish, EchidnaDeep, MedusishDeep] >>= (@?= [0, 0, 5, 5])
+      -- with one call to a sequence the number can only come with the state, here from another kind
+      made@(env, _, _) <- campaign 7 [Echidna, EchidnaDeep] 1
+      fuzzAs 0 made
+      left <- maybe (pure []) (fmap toList . readIORef) env.starts
+      assertBool "states without values" $ not (null left) && any (not . null . (.storedValues)) left
+      any didFail <$> mapM readIORef env.testRefs >>= (@?= False)
+      fuzzAs 1 made
+      any didFail <$> mapM readIORef env.testRefs >>= (@?= True)
   , testCase "a medusish-deep worker begins at states of the pool, and changes nothing for a medusish one" $ when Evm2.available $ do
       let campaign cores numbers = do
             made@(env, _, _) <- prepare "cores/Cores.sol" "Far" FastEvm $ \conf ->
