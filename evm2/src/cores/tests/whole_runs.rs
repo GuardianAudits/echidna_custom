@@ -725,9 +725,17 @@ fn clock() -> Vec<u8> {
 /// begins at a saved state, that is brought back, or that goes back.
 #[test]
 fn the_time_of_reverted_calls_stays() {
-    for (saved_states, every, longest) in [(false, Some(1), Some(50)), (true, Some(1), Some(50)), (true, Some(0), Some(50)), (true, Some(1), None)] {
+    // Without waits of its own the core leaves reverted calls out, and mostly no question follows them.
+    let kinds_of_campaign = [
+        (false, Some(1), Some(50), Some(50)),
+        (true, Some(1), Some(50), Some(50)),
+        (true, Some(0), Some(50), Some(50)),
+        (true, Some(1), Some(50), None),
+        (true, Some(1), None, Some(50)),
+    ];
+    for (saved_states, every, longest, longest_wait) in kinds_of_campaign {
         let new = || {
-            let mut campaign = Campaign::on(base(&clock()), Given { saved_states, longest_wait: Some(50), ..USUAL }, every, longest.map(U256::from));
+            let mut campaign = Campaign::on(base(&clock()), Given { saved_states, longest_wait, ..USUAL }, every, longest.map(U256::from));
             if longest.is_some() {
                 // from an older campaign: the first call reverts, and the wait of the second one has its time
                 let file = [(3, 0), (2, 100_010), (0, 0), (1, 100_020), (4, 100_030)].map(|(a, wait)| {

@@ -108,12 +108,23 @@ struct Working {
     /// How many runs began at a saved state, and at which ones.
     from_saved: u64,
     began_at: HashSet<u32>,
+    ways: Option<Ways>,
     /// For whole runs without Haskell. Not here while such runs are made.
     runs: Option<Runs>,
 }
 
 mod runs;
 use runs::Runs;
+
+/// The calls that lead to each saved state. Without waits the core leaves out the reverted ones, as
+/// Foundry does, also those whose `warp` or `roll` stays (`foundryKeepsTimeOfReverts`). With waits it
+/// has them all itself.
+#[derive(Default)]
+struct Ways {
+    /// To the present state.
+    here: Vec<Call>,
+    to: HashMap<u32, Vec<Call>>,
+}
 
 /// How many runs long a sequence can be: before a saved state are at most the calls of four runs
 /// (foundry-core/core/src/snapshot.rs, `MAX_PREFIX_DEPTHS`), and then comes a run.
@@ -563,6 +574,7 @@ impl Working {
         let build = Build { targets, senders, literals, excluded_senders, libraries, fixtures, enums };
         let (depth, worker, workers) = (settings.depth, settings.worker as usize, settings.workers as usize);
         let arguments = arguments(&build.targets)?;
+        let waits = settings.max_time_delay.is_some() || settings.max_block_delay.is_some();
         let core = Core::new(Start { state: state(base), build, settings, seed })?;
         let wants = core.wants();
         let finds = workers > 1 && passes_on;
@@ -585,6 +597,7 @@ impl Working {
             mail: Mail::new(base.exchange.clone(), worker, workers, finds),
             from_saved: 0,
             began_at: HashSet::default(),
+            ways: (!waits).then(Ways::default),
             runs: None,
         })
     }
@@ -635,7 +648,13 @@ impl Working {
             self.left = self.left.max(calls.len() as u32);
             self.core.import(calls);
         }
-        let start = self.core.begin_run();
+        let mut start = self.core.begin_run();
+        if let Some(ways) = &mut self.ways {
+            if let Some(way) = start.saved_state.and_then(|number| ways.to.get(&number)) {
+                start.prefix.clone_from(way);
+            }
+            ways.here.clone_from(&start.prefix);
+        }
         self.from_saved += start.saved_state.is_some() as u64;
         self.began_at.extend(start.saved_state);
         start
@@ -721,8 +740,9 @@ impl Working {
         };
         read(machine, result.as_ref().ok());
         let mut done = result.map_err(NotRun::Unsupported)?;
+        let passed_time = (done.timestamp, done.number) != (block.timestamp, block.number);
         let record = observed::record(&mut done, seen, paid);
-        let told = self.tell(&record, &mut Again { machine, block, gas, max_value: self.max_value });
+        let told = self.tell(&record, passed_time, &mut Again { machine, block, gas, max_value: self.max_value });
         Ok((done, told))
     }
 
@@ -733,21 +753,26 @@ impl Working {
             sent_value: call.value.filter(|value| !value.is_zero()),
             ..observed::plain(outcome != 0, output)
         };
-        Ok(self.tell(&record, &mut NotAgain))
+        Ok(self.tell(&record, false, &mut NotAgain))
     }
 
-    fn tell(&mut self, record: &CallRecord, again: &mut dyn Rerun) -> Told {
+    fn tell(&mut self, record: &CallRecord, passed_time: bool, again: &mut dyn Rerun) -> Told {
         let handed = self.handed.take();
         if self.mail.file().is_some()
-            && let Some(call) = handed
+            && let Some(call) = &handed
         {
-            let new_coverage = self.core.replay_call(&call, record, again);
+            let new_coverage = self.core.replay_call(call, record, again);
             return Told { new_coverage, save_state: None, drop_states: Vec::new() };
         }
         self.rejected = record.rejected;
         self.left -= !record.rejected as u32;
         let told = self.core.tell(record, again);
         self.found |= told.new_coverage && self.made > self.replayed;
+        if let Some(ways) = &mut self.ways {
+            ways.here.extend(handed.filter(|_| !record.rejected && (!record.reverted || passed_time)));
+            ways.to.extend(told.save_state.map(|number| (number, ways.here.clone())));
+            told.drop_states.iter().for_each(|number| drop(ways.to.remove(number)));
+        }
         if let Some(runs) = &mut self.runs {
             runs.drop_states(&told.drop_states);
         }
