@@ -37,3 +37,10 @@ contract Waits {
     function no() external { revert("no"); }
     function invariant_early() external view returns (bool) { return block.timestamp < start + 1 weeks; }
 }
+
+// To Medusa the revert is a failure already, to the others only the assertion.
+contract Later {
+    uint256 n;
+    function add(uint8) external { n++; }
+    function invariant_later() external view returns (bool) { assert(n != 6); return n != 3 || n - 4 > 0; }
+}

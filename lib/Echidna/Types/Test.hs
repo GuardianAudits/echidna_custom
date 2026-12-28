@@ -60,9 +60,14 @@ data FailsOn
   | OnAssertionOrRevert
     -- ^ An invariant that a foundry worker asks, with 'foundryInvariantReverts'
   | OnRevertOrFalse
-    -- ^ An invariant that a medusish worker asks, as a property test of Medusa.
-    -- All that is a failure 'OnAssertion' is one too
+    -- ^ A property test of Medusa, which only medusish workers ask. Its function has
+    -- a test 'OnAssertion' beside it. What is a failure for that is one here too
   deriving (Eq, Show)
+
+-- | What the name of such a test ends with, to tell it from the other one.
+asProperty :: FailsOn -> Text
+asProperty OnRevertOrFalse = " as a property"
+asProperty _ = ""
 
 data TestType
   = PropertyTest Text Addr
@@ -82,7 +87,7 @@ instance Eq TestType where
 instance Show TestType where
   show = \case
     PropertyTest t _     -> show t
-    AssertionTest _ s _  -> show s
+    AssertionTest how s _ -> show s <> unpack (asProperty how)
     OptimizationTest s _ -> show s
     CallTest t _         -> show t
     Exploration          -> "Exploration"
@@ -93,6 +98,8 @@ instance ToJSON TestType where
       object [ "type" .= ("property_test" :: String), "name" .= name, "addr" .= addr ]
     OptimizationTest name addr ->
       object [ "type" .= ("optimization_test" :: String), "name" .= name, "addr" .= addr ]
+    AssertionTest OnRevertOrFalse (name, _) addr ->
+      object [ "type" .= ("property_test" :: String), "name" .= name, "addr" .= addr ]
     AssertionTest _ sig addr ->
       object [ "type" .= ("assertion_test" :: String), "signature" .= sig, "addr" .= addr ]
     CallTest name _ ->

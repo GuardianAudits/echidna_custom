@@ -55,7 +55,7 @@ import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
 import Echidna.Types.Signature (ContractName, knownBzzrPrefixes)
 import Echidna.Types.Solidity
-import Echidna.Types.Test (EchidnaTest(..), TestType(..))
+import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestType(..))
 import Echidna.Types.Tx
 import Echidna.Types.World
 import Echidna.Worker (getNWorkers)
@@ -197,7 +197,7 @@ instance ReadConfig IO where
   readConfig = pure hevmSettings
 
 mkEnv :: EConfig -> BuildOutput -> [EchidnaTest] -> World -> Maybe SlitherInfo -> IO Env
-mkEnv cfg buildOutput tests world slitherInfo = do
+mkEnv cfg buildOutput givenTests world slitherInfo = do
   assertWordSize
   codehashMap <- newIORef mempty
   chainId <- Onchain.fetchChainIdFrom (maybe [] (: cfg.fallbackRpcUrls) cfg.rpcUrl)
@@ -218,10 +218,18 @@ mkEnv cfg buildOutput tests world slitherInfo = do
   -- worker) plus a trailing one for deployment-time coverage.
   coverageSlots <- V.generateM (getNWorkers cfg.campaignConf + 1) newCovSlot
   let deploymentSlot = V.last coverageSlots
+  let -- To Medusa any revert of a property is a failure, and so is a false. To the
+      -- others only an assertion is, and they have to go on when it reverted. So
+      -- what medusish workers ask are tests of their own.
+      properties = [ test { testType = AssertionTest OnRevertOrFalse signature addr } :: EchidnaTest
+                   | Medusish `elem` cfg.campaignConf.cores
+                   , test@EchidnaTest { testType = AssertionTest OnAssertion signature addr } <- givenTests
+                   , signature `Set.member` world.medusaFunctions.properties ]
+      tests = givenTests <> properties
   testRefs <- traverse newIORef tests
-  let asked signatures = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest _ signature _ }) <- zip testRefs tests, signature `Set.member` signatures ]
-      foundryInvariants = asked world.invariants
-      medusishInvariants = asked world.medusaFunctions.properties
+  let asked wanted = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest how signature _ }) <- zip testRefs tests, wanted how signature ]
+      foundryInvariants = asked $ \how signature -> how /= OnRevertOrFalse && signature `Set.member` world.invariants
+      medusishInvariants = asked $ \how _ -> how == OnRevertOrFalse
   endedBy <- newIORef mempty
   evm2 <- if cfg.campaignConf.engine == Hevm then pure Nothing else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
   forkContracts <- newIORef mempty

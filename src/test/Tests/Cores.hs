@@ -63,7 +63,7 @@ import Echidna.Types.Cluster (ClusterConf(..), SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep(..), NewRule(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail)
+import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestState(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.Types.World (MedusaFunctions(..), World(..))
@@ -461,6 +461,15 @@ coreTests = testGroup "Kinds of workers"
         Map.keys <$> failures "Waits" engine Echidna >>= (@?= [])
         others <- Map.keys <$> failures "Properties" engine Echidna
         filter (/= "invariant_asserts") others @?= []
+  , testCase "a property that reverted leaves the assertion of its function to the others" $ when Evm2.available $ do
+      campaign@(env, _, _) <- prepareFile "cores/Properties.sol" 7 "Later" FastEvm $ \conf -> conf { cores = [Echidna, Medusish], workers = Just 2, testLimit = 20000 }
+      let failures = do
+            tests <- filter didFail <$> mapM readIORef env.testRefs
+            pure [ (how, length $ filter ((== "add") . calledIn) reproducer) | EchidnaTest { testType = AssertionTest how ("invariant_later", _) _, reproducer } <- tests ]
+      fuzzAs 1 campaign
+      failures >>= (@?= [(OnRevertOrFalse, 3)])
+      fuzzAs 0 campaign
+      failures >>= (@?= [(OnAssertion, 6), (OnRevertOrFalse, 3)])
   , testCase "a sequence ends when a test fails that had not failed" $ when Evm2.available $ do
       let adds = replicate 8 (call "add" 1) { call = SolCall ("add", [AbiUInt 8 1]) }
           callsOf rules origin = do

@@ -603,7 +603,7 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
   -- A test that failed as an invariant says what is a failure of that. A call of
   -- the function fails only by an assertion, see 'askInvariants'.
   ofCalls test = case test.testType of
-    AssertionTest how signature addr | how `elem` [OnAssertionOrRevert, OnRevertOrFalse] ->
+    AssertionTest OnAssertionOrRevert signature addr ->
       test { testType = AssertionTest OnAssertion signature addr } :: EchidnaTest
     _ -> test
 
@@ -617,8 +617,8 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
 
 -- | See if one of the invariants fails in this state, for a worker with the rule
 -- 'invariants'. The call changes nothing and nobody counts it, but it is the
--- last one of the failing sequence. Those that failed before are not asked, but
--- see 'mayEnd'. Gives those that fail.
+-- last one of the failing sequence. Those that failed before are not asked.
+-- Gives those that fail.
 askInvariants
   :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
   => VM Concrete -- ^ after setUp
@@ -632,11 +632,9 @@ askInvariants vm0 vm soFar = do
   how <- gets (failsOn env.cfg.campaignConf . (.core))
   invariantRefs <- gets (invariantsOf env . (.core))
   enough <- liftIO $ testsWithSecond env
-  stillEnds <- mayEnd
-  tests <- liftIO $ sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- invariantRefs, ref `notElem` enough || stillEnds ref ]
+  tests <- liftIO $ sequence [ (ref, calldata,) <$> readIORef ref | (ref, calldata) <- invariantRefs, ref `notElem` enough ]
   let asked = Map.fromListWith (flip (<>))
-        [ (addr, [(calldata, (signature, ref, test))])
-        | (ref, calldata, test@EchidnaTest { testType = AssertionTest _ signature addr }) <- tests, isOpen test || stillEnds ref ]
+        [ (addr, [(calldata, (signature, ref, test))]) | (ref, calldata, test@EchidnaTest { testType = AssertionTest _ signature addr, state = Open }) <- tests ]
       holds answer = how /= OnRevertOrFalse || not (isFalse answer)
   fmap (catMaybes . concat) $ forM (Map.toList asked) $ \(addr, invariants) -> do
     returned <- execQuestions (env.coverageSlots V.! slot) vm (env.cfg.testConf.testSender addr) addr (fst <$> invariants)
@@ -647,6 +645,9 @@ askInvariants vm0 vm soFar = do
           test = open { testType = AssertionTest how signature addr }
       (_, after) <- execQuestion (env.coverageSlots V.! slot) vm question
       failed <- updateOpenTest vm0 after whole testRef test
+      -- a property can also fail by an assertion, and that has a test of its own
+      when (how == OnRevertOrFalse) $ void $ forTests $ \ref assertion ->
+        when (assertion.testType == AssertionTest OnAssertion signature addr) $ void $ updateOpenTest vm0 after whole ref assertion
       forM_ env.breakCollector $ \collector -> collectBreak (onlyFor test collector) origin vm0 after.logs whole question after
       pure $ if failed then Just testRef else Nothing
 
@@ -684,7 +685,9 @@ failsOn conf = \case
 -- function with another name. Saying so here saves every such test a hash of
 -- its signature after every call, which was most of the time of a cheap call
 -- in a contract with many functions.
+-- A property of Medusa fails only when it is asked, whatever was called.
 otherFunction :: Maybe TxCall -> EchidnaTest -> Bool
+otherFunction _ EchidnaTest { testType = AssertionTest OnRevertOrFalse _ _ } = True
 otherFunction (Just (SolCall (called, _))) test
   | AssertionTest OnAssertion (name, _) _ <- test.testType = called /= name
 otherFunction _ _ = False

@@ -122,6 +122,6 @@ ppWorkerEvent = \case
 showTest :: EchidnaTest -> Text
 showTest test = case test.testType of
   PropertyTest n _ -> n
-  AssertionTest _ n _ -> encodeSig n
+  AssertionTest how n _ -> encodeSig n <> asProperty how
   CallTest n _ -> n
   _ -> error "impossible"

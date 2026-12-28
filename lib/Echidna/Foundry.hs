@@ -92,7 +92,7 @@ import Echidna.Types.Core (DictionaryLimits(..), CoreKind(..), HowMany(..), core
 import Echidna.Types.Evm2 (Evm2(..), Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
-import Echidna.Types.Test (EchidnaTest(..), TestType(..))
+import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestType(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), basicTx)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.Types.World (World(..))
@@ -211,7 +211,7 @@ newCore env number vm seed = do
     else pure Nothing
   whole <- Map.fromList . catMaybes <$> traverse (functionsWithoutFallback env vm . fst) targets.callable
   tests <- traverse readIORef env.testRefs
-  let invariants = [ name | EchidnaTest { testType = AssertionTest _ signature@(name, _) _ } <- tests, signature `Set.member` env.world.invariants ]
+  let invariants = [ name | EchidnaTest { testType = AssertionTest how signature@(name, _) _ } <- tests, how /= OnRevertOrFalse, signature `Set.member` env.world.invariants ]
       names = T.unpack . T.intercalate ", " . sort
       often = case env.cfg.campaignConf.foundryCheckInterval of { 0 -> "every sequence"; 1 -> "every call"; n -> "every " <> show n <> " calls" }
   -- who misses a failure looks here first

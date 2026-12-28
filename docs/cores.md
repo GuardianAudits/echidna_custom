@@ -42,7 +42,9 @@ cores: [echidna, medusish, foundry]
   The sequence up to that call is kept. Every five minutes the corpus loses the sequences
   that the others make needless; their files stay.
 - Functions `invariant_*` that return a `bool` are asked after every call. One that
-  returns `false` or reverts has failed. A sequence ends where a test fails for the first time.
+  returns `false` or reverts has failed: the report has it as `invariant_x() as a property`,
+  beside the test for the assertions of the function, with which the other kinds go on.
+  A sequence ends where a test fails for the first time.
 - One call of 1,000 is a view and one the fallback function.
 
 What differs from Medusa on purpose: hevm confirms every failure, shortening runs beside

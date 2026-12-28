@@ -319,7 +319,7 @@ testWidget test =
     Exploration          -> widget tsWidget "exploration" ""
     PropertyTest n _     -> widget tsWidget n ""
     OptimizationTest n _ -> widget optWidget n "optimizing "
-    AssertionTest _ s _  -> widget tsWidget (encodeSig s) "assertion in "
+    AssertionTest how s _ -> widget tsWidget (encodeSig s <> asProperty how) $ if how == OnRevertOrFalse then "" else "assertion in "
     CallTest n _         -> widget tsWidget n ""
   where
   widget f n infront = do
