@@ -199,6 +199,15 @@ foundryWorkerTests = testGroup "Foundry workers"
       [ state | (n, state) <- zip [0 :: Int ..] (fst mixed), even n ] @?= states
       snd mixed @?= corpus
       assertBool "nothing was kept" $ not (null corpus)
+  , withCores "a call that hevm runs is new to the echidna workers when only foundry workers had it" $ do
+      (env, vm, dict) <- prepare "cores/Foundry.sol" "ForHevm" FastEvm $ \conf ->
+        (alone Echidna conf) { cores = [Echidna, Foundry], workers = Just 2, shrinkLimit = 0 }
+      -- hevm runs a call that vm.assume ends, and up to there both cover the same
+      let ended n = (tx $ SolCall ("assumed", [AbiUInt 8 n])) { dst = env.cfg.solConf.contractAddr, src = 0x10000, gas = env.cfg.txConf.txGas }
+      void $ workAs 1 env vm dict [] 3000
+      void $ workAs 0 env vm dict [ (show n, pure $ Just [ended n]) | n <- [1, 2] ] 1
+      kept <- map snd . toList <$> readIORef env.corpusRef
+      [ txs | txs@[_] <- kept ] @?= [[ended 1]]
   , withCores "the core hears of every call once, also of those that hevm runs" $ do
       (env, state) <- fuzzed "ForHevm" 1 5000 id
       notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2

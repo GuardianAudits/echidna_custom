@@ -30,6 +30,8 @@ module Echidna.Evm2
   , askAll
   , countsIn
   , judgeIn
+  , judgedBy
+  , entryLike
   , handInCounts
   , sameOutcome
   , tellResult
@@ -306,6 +308,12 @@ judgeIn env evm2 slot
   where
     conf = env.cfg.campaignConf
     kind = coreOf conf.cores slot.slotIx
+
+-- | The coverage of its kind, for a call of this worker that hevm runs, when
+-- 'judgeIn' says that a call is judged by it. The 'VM' is that before the call.
+judgedBy :: Env -> Evm2 -> CovSlot -> VM Concrete -> IO (Maybe KindCoverage)
+judgedBy env evm2 slot vm = forM (judgeIn env evm2 slot) $ \kind ->
+  (Map.! kind) . (.coverageOf) <$> sharedFor env evm2 vm
 
 -- | The engine for replays that need the coverage of each call.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
