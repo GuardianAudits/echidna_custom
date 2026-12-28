@@ -153,6 +153,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
         <*> v ..:? "startsKept" ..!= 256
+        <*> v ..:? "fromSetUp" ..!= 0
         <*> v ..:? "smallSteps" ..!= False
         <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
@@ -279,6 +280,7 @@ checkCores cfg
   -- Without coverage nothing is kept. A core also learns from what evm2 sees
   | kind : _ <- filter startsLater conf.cores, not conf.coverageEnabled = Left $ nameOf kind <> " workers need coverage: true"
   | any isDeep conf.cores, conf.startsKept < 1 = Left "startsKept: a number from 1"
+  | conf.fromSetUp < 0 || conf.fromSetUp > 1 = Left "fromSetUp: a number from 0 to 1"
   | kind : _ <- filter isMedusish conf.cores, cfg.allEvents = Left $ nameOf kind <> " workers need allEvents: false, with it every call runs in hevm"
   | kind : _ <- filter isMedusish conf.cores, noEchidna = Left $ needsEchidna $ nameOf kind
   | Foundry `notElem` conf.cores = Right ()

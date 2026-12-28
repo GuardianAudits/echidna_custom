@@ -196,6 +196,10 @@ data CampaignConf = CampaignConf
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
   , startsKept :: Int
     -- ^ How many states wait for workers of 'isDeep' kinds to begin at, the newest ones
+  , fromSetUp :: Double
+    -- ^ The share of the sequences of a deep worker that begin after setUp and continue what
+    -- was found there, before anything else is chosen. States of the pool wear out: some
+    -- functions fail there for good, because an earlier call broke what they need
   , smallSteps :: Bool
     -- ^ Whether workers without a core also change numbers by a little, see 'Echidna.ABI.mutateNum'
   , sourceNumbers :: Maybe Bool

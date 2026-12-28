@@ -435,8 +435,12 @@ chooseStart = do
         let alive = mapMaybe ((`Map.lookup` pool.states) . (.number)) saved.way
         rElem $ Nothing :| map Just alive
       begin start [] material $ if isJust start then OnTheWay else AfterSetUp
+  share <- asks (.cfg.campaignConf.fromSetUp)
+  -- without the setting no dice are thrown
+  atSetUp <- if share > 0 then (< share) <$> getRandom else pure False
   onlyFresh <- (<= own.freshShare) <$> getRandom
-  if onlyFresh || null own.corpus then withoutCorpus else do
+  if atSetUp then begin Nothing [] own { corpus = Set.filter (null . wayTo) own.corpus } AfterSetUp
+  else if onlyFresh || null own.corpus then withoutCorpus else do
     way <- wayTo <$> selectEntry own.corpus
     let (start, between) = nearest pool way
         fromThere entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 way)
