@@ -5,7 +5,7 @@
 -- the quick way, and no way to fuzz.
 module Echidna.FoundryCompare (comparing) where
 
-import Control.Monad (forM, unless, void, when)
+import Control.Monad (forM, unless)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Reader (MonadReader, ask)
 import Control.Monad.State.Strict (MonadState, evalStateT, get)
@@ -79,10 +79,6 @@ comparing evm2 core vm run again = case run.compared of
           , [ "a test failed without a sign" | oneWorker, not (failed' `Set.isSubsetOf` failed), Sign `notElem` kinds, Question `notElem` kinds ]
           ]
     _ <- liftIO $ countNote evm2 "evm2: runs compared, in Rust and here"
-    -- no wrong result, but played twice for nothing: for Rust a contract that was
-    -- deployed again with other immutables is another code
-    when (oneWorker && not new && SomethingNew `elem` kinds) $ liftIO $ void $
-      countNote evm2 "evm2: runs with something new for Rust and nothing new here"
     unless (null differences) $ liftIO $ noteDifferent evm2 "a run in Rust" differences
   where
   onePerCode places = [ (code, place, one, two) | (code, (place, (one, two))) <- Map.toList $ Map.fromListWith (\_ lowest -> lowest) [ (code, (place, both)) | ((code, place), both) <- Map.toList places ] ]

@@ -140,7 +140,13 @@ batch callback vm core evm2 limits = do
         ComesBack run -> do
           forM_ (nub $ map fst run.why) $ \why -> liftIO $
             noteMany evm2 ("evm2: runs of foundry workers played again, " <> inWords why) 1
-          comparing evm2 core vm run $ playAgain callback vm core evm2 run []
+          comparing evm2 core vm run $ do
+            played@(_, new) <- playAgain callback vm core evm2 run []
+            -- no wrong result, but played twice for nothing: another worker was there before,
+            -- or a contract was deployed again with other immutables
+            when (not new && any ((== SomethingNew) . fst) run.why) $ liftIO $ void $
+              noteMany evm2 "evm2: runs of foundry workers with something new for Rust and nothing new here" 1
+            pure played
         Refused why run -> do
           liftIO $ noteRefused evm2 $ T.unpack why
           void $ playAgain callback vm core evm2 run $ goOn run
