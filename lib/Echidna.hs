@@ -10,7 +10,7 @@ import Data.List (find, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -40,14 +40,14 @@ import Echidna.Output.Corpus
 import Echidna.Output.Source (buildRunnableLines)
 import Echidna.Solidity
 import Echidna.Solidity.Foundry (artifactFolder, enumFunctions)
-import Echidna.SourceAnalysis.Literals (ProjectCode(..), readProjectCode)
+import Echidna.SourceAnalysis.Literals (ProjectCode(..), dictionaryValues, readProjectCode)
 import Echidna.SourceAnalysis.Slither
 import Echidna.SourceMapping (findSrcForReal)
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Core (CoreKind(..), kindsIn)
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
@@ -105,7 +105,8 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
   isProject <- doesDirectoryExist (NE.head solFiles)
   let root = if isProject then NE.head solFiles else "."
       workersOfFoundry = Foundry `elem` campaignConf.cores
-  code <- if workersOfFoundry
+      withSourceNumbers = fromMaybe (length (kindsIn campaignConf.cores) > 1 && null slitherInfo.constantValues) campaignConf.sourceNumbers
+  code <- if workersOfFoundry || withSourceNumbers
     then readProjectCode campaignConf.foundryLiteralsFrom (fileOf mainContract) root contracts buildOutput.sources
     else pure env0.projectCode
 
@@ -124,6 +125,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     env = env0 { cluster, breakCollector, projectCode = code { withEnums } }
     deployedAddresses = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
     constants = enhanceConstants slitherInfo
+                <> (if withSourceNumbers then dictionaryValues code.literals else mempty)
                 <> timeConstants
                 <> extremeConstants
                 <> staticAddresses solConf

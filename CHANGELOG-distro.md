@@ -154,6 +154,7 @@ build is prepared while the old one goes on, and nothing changes if it fails.
 Linux and macOS, each for x86-64 and ARM64. The archives contain `echidna` and
 `echidna-hub`. The launcher and its hosts have to be x86-64 Linux; it has only
 been used there.
+* With several kinds of workers (`cores`) and without Slither, echidna workers have the numbers and strings of the sources in their dictionary. `sourceNumbers: true` or `false` decides it for every campaign, see docs/cores.md
 
 ### Known limits
 

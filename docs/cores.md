@@ -143,6 +143,14 @@ make the useful ones rarer. The log names the count, the folders and how many
 files were left out. A protocol that lies in neither folder needs
 `foundryLiteralsFrom: ["contracts"]`.
 
+Echidna workers get the same numbers and strings, each number with its three
+neighbours on both sides. Slither gives them too, but many campaigns run without it.
+So the key `sourceNumbers` is `null` by default: they are used when `cores` names
+several kinds and Slither gave none. `true` uses them always, also without a `cores`
+line, `false` never. Sums and products of numbers are worked out, like `10 ** 18` or
+`1_000_000e18`, but not names: of `X * 2` only `2` counts, and the value of the
+constant `X` where it is declared.
+
 ## Which start for the sequences
 
 `foundrySavedStates: true` is what `forge` does. For long runs, for clusters, and when

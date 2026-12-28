@@ -192,6 +192,9 @@ data CampaignConf = CampaignConf
     -- ^ The kinds of the fuzz workers, see 'coreOf'. Empty: all are 'Echidna'.
   , medusishRules :: Rules
     -- ^ What a 'Medusish' worker goes by, see 'switchesOff'
+  , sourceNumbers :: Maybe Bool
+    -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
+    -- without a core. Nothing: with several kinds of workers, when Slither gave none
   , foundryCheckInterval :: Int
     -- ^ After how many calls a 'Foundry' worker asks the invariants, see 'Rules'
   , foundryInvariantReverts :: Bool

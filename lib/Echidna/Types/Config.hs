@@ -181,8 +181,8 @@ data Env = Env
     -- ^ of all contracts; lazy: computed by the first report that needs it
 
   , projectCode :: ProjectCode
-    -- ^ Numbers and strings of the sources, for 'Foundry' workers, else empty.
-    -- Lazy: read when the first of them starts
+    -- ^ Numbers and strings of the sources, for 'Foundry' workers and 'sourceNumbers',
+    -- else empty. Lazy: read when the first of them needs it
 
   -- | Whether stdout supports ANSI escape codes. Detected once at startup;
   -- false when output is redirected to a file or pipe so traces can be

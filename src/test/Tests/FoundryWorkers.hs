@@ -189,7 +189,7 @@ foundryWorkerTests = testGroup "Foundry workers"
   , withCores "echidna workers beside foundry workers do what they do alone" $ do
       let campaign cores numbers = do
             (env, vm, dict) <- prepare "cores/Foundry.sol" "Planted" FastEvm $ \conf ->
-              (alone Echidna conf) { cores, workers = Just 6, shrinkLimit = 0 }
+              (alone Echidna conf) { cores, sourceNumbers = Just False, workers = Just 6, shrinkLimit = 0 }
             states <- forM numbers $ \number -> workAs number env vm dict { defSeed = 1 } [] 3000
             corpus <- readIORef env.corpusRef
             pure ([ (state.genDict.defSeed, state.ncalls, state.totalGas) | state <- states ], corpus)

@@ -3,7 +3,7 @@
 -- They are the literals of the expressions, as in the tree of solc: what is in
 -- comments, pragmas, imports and inline assembly does not count.
 module Echidna.SourceAnalysis.Literals
-  ( Literals(..), literalsIn, literalsOf, enumsOf
+  ( Literals(..), literalsIn, literalsOf, dictionaryValues, enumsOf
   , ProjectCode(..), projectCode, isTestFunction, readProjectCode, describeCode
   ) where
 
@@ -23,9 +23,10 @@ import Data.Text qualified as T
 import System.Directory (doesDirectoryExist, listDirectory, makeAbsolute, pathIsSymbolicLink)
 import System.FilePath (joinPath, normalise, splitDirectories, takeDirectory, (</>))
 
-import EVM.ABI (AbiType)
+import EVM.ABI (AbiType, AbiValue(AbiAddress))
 import EVM.Solidity (Method(..), SolcContract(..), SourceCache(..))
 
+import Echidna.ABI (makeArrayAbiValues, makeNumAbiValues)
 import Echidna.SourceAnalysis.Constants (constantsIn)
 import Echidna.SourceAnalysis.Tokens
 import Echidna.Solidity.Foundry (ProjectFolders(..), foundryPath, projectFolders)
@@ -50,6 +51,21 @@ instance Monoid Literals where
 -- | The literals of all Solidity files of a build.
 literalsIn :: SourceCache -> Literals
 literalsIn = foldMap (literalsOf . snd) . solidityFiles
+
+-- | What a worker without a core puts into its dictionary for them. It is what
+-- 'Echidna.SourceAnalysis.Slither.enhanceConstants' makes of the constants that
+-- Slither finds: numbers of all sizes with their neighbours, strings, addresses.
+dictionaryValues :: Literals -> Set AbiValue
+dictionaryValues found = Set.fromList $
+  concatMap makeNumAbiValues (Set.toList found.numbers)
+  <> concatMap makeArrayAbiValues (Set.toList $ found.strings <> found.byteStrings)
+  <> concatMap typed (Set.toList found.constants)
+  where
+  typed (kind, value)
+    | kind == "address" = [AbiAddress $ fromInteger value]
+    | "uint" `T.isPrefixOf` kind = makeNumAbiValues value
+    | "int" `T.isPrefixOf` kind = makeNumAbiValues $ if value < 2 ^ (255 :: Int) then value else value - 2 ^ (256 :: Int)
+    | otherwise = []
 
 solidityFiles :: SourceCache -> [(FilePath, ByteString)]
 solidityFiles cache = [ file | file@(path, _) <- foldr (:) [] cache.files, ".sol" `isSuffixOf` path ]

@@ -152,6 +152,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "engineCheck" ..!= 1000
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
+        <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
         <*> v ..:? "foundryInvariantReverts" ..!= False
         <*> v ..:? "foundryCallsViews"

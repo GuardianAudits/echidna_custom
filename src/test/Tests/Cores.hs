@@ -25,11 +25,12 @@ import Data.Yaml qualified as Y
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
 
+import EVM.ABI (AbiType(..), AbiValue(..))
 import EVM.Types (VM, VMType(Concrete), W256, keccak')
 
 import Common (overrideQuiet, runContract, solcV, withSolcVersion)
 import Echidna (prepareContract)
-import Echidna.ABI (GenDict)
+import Echidna.ABI (GenDict(..))
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (checkCores, defaultConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
@@ -91,6 +92,22 @@ coreTests = testGroup "Kinds of workers"
         foundry "\nworkers: 2\ncluster:\n  isolated: true" >>= (@?= "nothing")
         refused "cores: [foundry, echidna]\nengine: evm2\nworkers: 1\ncluster:\n  isolated: true"
           >>= (@?= "a shard with foundry workers needs an echidna worker too, to replay what other shards found")
+  , testCase "sourceNumbers: the dictionary has the numbers of the sources" $ do
+      let dictionary cores sourceNumbers = do
+            (_, _, dict) <- prepare "cores/Numbers.sol" "Numbers" Hevm $ \conf -> conf { cores, sourceNumbers }
+            pure dict.constants
+          numbers size dict = Set.map (\case { AbiUInt _ n -> toInteger n; _ -> 0 }) $ Map.findWithDefault mempty (AbiUIntType size) dict
+          near = Set.fromList [9997 .. 10003]
+      without <- dictionary [] Nothing
+      near `Set.intersection` numbers 256 without @?= mempty
+      with <- dictionary [Echidna, Medusish] Nothing
+      near Set.\\ (numbers 256 with `Set.intersection` numbers 16 with) @?= mempty
+      -- a sum of two numbers is known, with the name of a constant it is not
+      [ n | n <- [10 ^ (18 :: Int), 10 ^ (24 :: Int), 86407, 2 ^ (64 :: Int) - 1, 20000], n `Set.notMember` numbers 256 with ] @?= [20000]
+      Map.lookup AbiStringType with @?= Just (Set.fromList [AbiString "a word"])
+      dictionary [Echidna, Medusish] (Just False) >>= (@?= without)
+      dictionary [Echidna, Echidna] Nothing >>= (@?= without)
+      dictionary [] (Just True) >>= (@?= with)
   , testCase "every kind replays all sequences" $ do
       splitAmong (replicate 3 Echidna) ['a' .. 'g'] @?= ["abc", "de", "fg"]
       splitAmong [Echidna, Medusish, Echidna, Medusish] ['a' .. 'e'] @?= ["abc", "abc", "de", "de"]
@@ -127,7 +144,7 @@ coreTests = testGroup "Kinds of workers"
       let report cores = do
             (env, state) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig)
               { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
-              , campaignConf = defaultConfig.campaignConf { cores, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
+              , campaignConf = defaultConfig.campaignConf { cores, sourceNumbers = Just False, engine = Hevm, seed = Just 7, testLimit = 1000, shrinkLimit = 0 }
               } FuzzWorker
             lines <$> runReaderT (ppCampaign [state]) env
       plain <- report []
@@ -180,7 +197,7 @@ coreTests = testGroup "Kinds of workers"
         (.workerId) <$> readIORef testRef >>= (@?= Just other)
   , testCase "an echidna worker finds the same beside another kind" $ when Evm2.available $ do
       let corpusOf cores workersBefore = do
-            campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, workers = Just 2, testLimit = 20000 }
+            campaign@(env, _, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf -> conf { cores, sourceNumbers = Just False, workers = Just 2, testLimit = 20000 }
             mapM_ (`fuzzAs` campaign) workersBefore
             fuzzAs 0 campaign
             points <- readPrimVar env.coveragePoints
