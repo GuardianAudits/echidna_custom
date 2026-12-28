@@ -200,6 +200,11 @@ foundryLiteralsFrom: []
 #over the workers. A share of 0.5 is better in long and distributed runs, and when a check
 #stays without the failure that you expect: the two starts find different things
 foundrySavedStates: true
+#how many values, addresses and literals of the source each foundry worker remembers. null
+#for the limits of Foundry, max for none. Lower ones save memory in a suite with a large state
+foundryMaxFuzzDictionaryValues: null
+foundryMaxFuzzDictionaryAddresses: null
+foundryMaxFuzzDictionaryLiterals: null
 #whether the time and block that a call set with vm.warp or vm.roll stay when it
 #reverts, as in Foundry, for the next call of a foundry worker. They become part of its
 #waits, which can then exceed maxTimeDelay and maxBlockDelay by what the handler set. No

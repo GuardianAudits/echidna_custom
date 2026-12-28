@@ -82,8 +82,8 @@ import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Transaction (callableContracts)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), HowMany(..), coreOf, kindsIn)
-import Echidna.Types.Evm2 (Advice(..), Core, Shared(..), Worker(..), noAdvice)
+import Echidna.Types.Core (DictionaryLimits(..), CoreKind(..), HowMany(..), coreOf, kindsIn)
+import Echidna.Types.Evm2 (Evm2(..), Advice(..), Core, Shared(..), Worker(..), noAdvice)
 import Echidna.Types.Signature (ContractA, SolSignature, isEntryPoint, isInvariant)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestType(..))
@@ -236,7 +236,7 @@ settings env number seed =
   . limit 32 txConf.maxTimeDelay . limit 32 txConf.maxBlockDelay
   . (1 :) . num txConf.maxValue
   . limit 64 txConf.maxGasprice
-  . nothing . nothing . nothing -- how much the dictionary holds: Foundry's limits
+  . optional word dictionary.values . optional word dictionary.addresses . optional word dictionary.literals
   . flag (usesSavedStates conf.foundrySavedStates count place) . no . no -- calls between contracts, rejected calls
   . word 0                      -- values to make as large as possible
   where
@@ -260,6 +260,7 @@ functionsWithoutFallback env vm addr = do
       calldata = BS.pack [ fromIntegral (missing `shiftR` bits) | bits <- [24, 16, 8, 0] ]
       probe = (basicTx "" [] (head' $ toList env.world.senders) addr env.cfg.txConf.txGas (0, 0)) { call = SolCalldata calldata }
   (result, _) <- runReaderT (execTxOrThrow vm probe) env
+    dictionary = conf.foundryDictionary
   pure $ case (source, result) of
     (Just _, VMFailure (Revert (ConcreteBuf ""))) -> Just (addr, own)
     _ -> Nothing

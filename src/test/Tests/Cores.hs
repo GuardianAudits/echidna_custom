@@ -39,7 +39,7 @@ import Echidna.Solidity (compileContracts)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), HowMany(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Rules(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail)
@@ -70,6 +70,14 @@ coreTests = testGroup "Kinds of workers"
         right ("foundrySavedStates: " <> yaml) >>= \conf -> conf.campaignConf.foundrySavedStates @?= wanted
       wrong "foundrySavedStates: -1" "a number of workers"
       wrong "foundrySavedStates: 1.5" "foundrySavedStates"
+  , testCase "how much the dictionary of foundry workers holds" $ do
+      let limits yaml = (.campaignConf.foundryDictionary) <$> right yaml
+      limits "" >>= (@?= DictionaryLimits Nothing Nothing Nothing)
+      limits "foundryMaxFuzzDictionaryValues: 50\nfoundryMaxFuzzDictionaryAddresses: max\nfoundryMaxFuzzDictionaryLiterals: 7"
+        >>= (@?= DictionaryLimits (Just 50) (Just maxBound) (Just 7))
+      forM_ ["0", "-1", "1.5", "many", "true", "[5]"] $ \value -> do
+        wrong ("foundryMaxFuzzDictionaryValues: " <> value) "foundryMaxFuzzDictionaryValues: a number from 1, or max"
+        wrong ("foundryMaxFuzzDictionaryLiterals: " <> value) "foundryMaxFuzzDictionaryLiterals: a number from 1, or max"
   , testCase "what other kinds of workers cannot have is refused" $ do
       let refused yaml = either id (const "nothing") . checkCores <$> right yaml
       refused "cores: [echidna, medusish]" >>= (@?= "medusish workers are not finished yet")

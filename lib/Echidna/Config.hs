@@ -4,6 +4,7 @@ import Control.Applicative ((<|>))
 import Control.Monad.State (StateT(..), runStateT, modify')
 import Control.Monad.Trans (lift)
 import Data.Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap (keys)
 import Data.Bool (bool)
 import Data.ByteString qualified as BS
@@ -21,7 +22,7 @@ import Echidna.Test
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), FoundryRuns(..), HowMany(..), coreOf, rulesOf, switchesOff)
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, rulesOf, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestConf(..))
@@ -158,12 +159,21 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "foundryLiteralsFrom" ..!= []
         <*> savedStates
         <*> v ..:? "foundryKeepsTimeOfReverts" ..!= False
+        <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
         <*> pure 100
         <*> foundryRuns
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
         savedStates = v ..:? "foundrySavedStates" >>= \case
+        -- forge calls them max_fuzz_dictionary_values and so on, and knows "max" too
+        limitOf what = v ..:? key >>= \case
+          Nothing -> pure Nothing
+          Just (String "max") -> pure $ Just maxBound
+          Just other -> lift $ do
+            n <- parseJSON other <|> pure 0
+            if n >= 1 then pure $ Just n else fail $ Key.toString key <> ": a number from 1, or max"
+          where key = "foundryMaxFuzzDictionary" <> what
           Nothing -> pure $ ShareOfWorkers 1
           Just (Bool on) -> pure $ if on then ShareOfWorkers 1 else SoManyWorkers 0
           Just (Number n) | n > 0 && n < 1 -> pure $ ShareOfWorkers $ toRational n

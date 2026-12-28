@@ -164,6 +164,13 @@ data FoundryRuns
   | BothWays   -- ^ both, and what they say is compared
   deriving (Show, Eq)
 
+-- | How much the dictionary of a foundry worker holds. Nothing: the limit of Foundry.
+data DictionaryLimits = DictionaryLimits
+  { values    :: Maybe Int
+  , addresses :: Maybe Int
+  , literals  :: Maybe Int
+  } deriving (Show, Eq)
+
 -- | How many of the foundry workers do something, for 'foundrySavedStates'
 data HowMany
   = SoManyWorkers Int

@@ -41,7 +41,7 @@ import Echidna.Test (checkETest)
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), CoreNumbers(..), WorkerState(..), initialWorkerState)
 import Echidna.Types.Config (EConfig(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), FoundryRuns(..), HowMany(..))
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.HevmQueue (newHevmQueue)
 import Echidna.Types.Evm2 (Evm2(..))
@@ -311,6 +311,20 @@ foundryWorkerTests = testGroup "Foundry workers"
         assertBool "the real failure is missing" $ "real" `elem` failed
         notes <- filter ((== ".md") . takeExtension) <$> listDirectory (dir </> "unconfirmed")
         assertBool "it was not kept" $ not (null notes)
+  , withCores "the limits of the dictionary reach the core" $ do
+      let campaign contract limits = do
+            (_, state) <- fuzzed contract 5 3000 $ \conf -> conf { foundryDictionary = limits }
+            numbers <- maybe (assertFailure "no core") pure state.coreNumbers
+            pure ((numbers.inDictionary, numbers.addresses), state.logicalCoverage)
+          forge = DictionaryLimits Nothing Nothing Nothing
+      ((values, _), calls) <- campaign "Planted" forge
+      ((fewer, _), _) <- campaign "Planted" forge { values = Just 1 }
+      assertBool ("values: " <> show (fewer, values)) $ fewer < values
+      (_, others) <- campaign "Planted" forge { literals = Just 1 }
+      assertBool "the literals are the same" $ others /= calls
+      ((_, addresses), _) <- campaign "Addresses" forge
+      ((_, fewerAddresses), _) <- campaign "Addresses" forge { addresses = Just 1 }
+      assertBool ("addresses: " <> show (fewerAddresses, addresses)) $ fewerAddresses < addresses
   , withCores "whole runs in Rust do the same as single steps, and count the same" $
       forM_ (((, id) <$> ["Planted", "ForHevm", "Deep", "Selfdestructs", "Declared", "Reserved", "Divides", "Failures", "Tickets"])
         <> [("Reserved", \conf -> conf { foundryCheckInterval = n }) | n <- [0, 7]]

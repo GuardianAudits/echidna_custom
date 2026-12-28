@@ -237,3 +237,11 @@ contract Clock {
     function later() external view { assert(block.timestamp < start + 1e12); }
     function never() external view { assert(block.timestamp < start + 1e15); }
 }
+
+// The state after setUp has more than one address, for the dictionary.
+contract Addresses {
+    Child one = new Child();
+    Child two = new Child();
+
+    function which(bool first) external view returns (Child) { return first ? one : two; }
+}

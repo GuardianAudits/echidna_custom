@@ -14,7 +14,7 @@ import EVM.ABI (AbiValue(..))
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
-import Echidna.Types.Core (CoreKind(..), FoundryRuns, HowMany, Rules(..), rulesOf)
+import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany, Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Tx (TxResult(..))
@@ -204,6 +204,8 @@ data CampaignConf = CampaignConf
     -- ^ More folders whose numbers and strings 'Foundry' workers use, see 'projectCode'
   , foundrySavedStates :: HowMany
     -- ^ How many of the 'Foundry' workers begin runs at states that earlier runs left
+  , foundryDictionary :: DictionaryLimits
+    -- ^ How much a 'Foundry' worker remembers
   , foundryKeepsTimeOfReverts :: Bool
     -- ^ Whether the time that a reverted call set stays for the next call of a 'Foundry' worker
   , foundryBatch :: Int

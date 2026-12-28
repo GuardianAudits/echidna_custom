@@ -80,6 +80,9 @@ value has to be written by a handler. The log names the functions that can write
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
 | `foundryLiteralsFrom` | `[]` | more folders or files whose numbers, strings and constants become arguments, see below |
 | `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it. A share like `0.5`: that part of them, rounded up, whatever the number of workers |
+| `foundryMaxFuzzDictionaryValues` | `null` | how many values each foundry worker remembers. `null`: the 9,830,400 of `forge`, which it calls `max_fuzz_dictionary_values`. `max`: no limit |
+| `foundryMaxFuzzDictionaryAddresses` | `null` | how many addresses, in `forge` 15,728,640 |
+| `foundryMaxFuzzDictionaryLiterals` | `null` | how many literals of the source, in `forge` 6,553,600 |
 | `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
 | `foundryRuns` | `fast` | where the calls run, see below. `step`: one by one. `both`: both ways, compared |
 
