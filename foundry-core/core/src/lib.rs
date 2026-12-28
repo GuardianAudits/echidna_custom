@@ -5,6 +5,7 @@
 //! `foundry-evm-fuzz`. Nothing here knows a machine: the crate `foundry_driver` puts both together.
 pub mod api;
 mod call;
+mod compared;
 mod corpus;
 mod frontier;
 mod learn;

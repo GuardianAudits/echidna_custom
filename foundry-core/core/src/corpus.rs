@@ -4,7 +4,10 @@
 //! exchange between workers and the metrics that only get printed. Line numbers without a file
 //! name are of that file.
 
-use crate::api::Edge;
+use crate::{
+    api::Edge,
+    compared::{Comparisons, Stored},
+};
 use alloy_primitives::I256;
 use foundry_evm_fuzz::{
     BasicTxDetails,
@@ -18,7 +21,7 @@ use foundry_shim::{
     edgecov::CmpOperands,
 };
 use proptest::test_runner::TestRunner;
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
 /// An entry is favored when more than this share of the runs made from it found something new.
 /// Line 96.
@@ -27,8 +30,8 @@ const FAVORABILITY_THRESHOLD: f64 = 0.3;
 /// Nothing changes the calls of an entry, so all workers that have it hold the same ones.
 pub type Calls = Arc<[BasicTxDetails]>;
 
-/// What the calls of an entry compared, one set for each call, or nothing at all. This is most of
-/// what an entry needs: some kilobytes for each call.
+/// What the calls of an entry compared, one set for each call, or nothing at all: some kilobytes for
+/// each call. The corpus keeps it as `Stored`.
 pub type Hints = Arc<[CmpHints]>;
 
 /// Lines 109-133.
@@ -38,14 +41,14 @@ struct Entry {
     /// How many of them found something new.
     new_finds_produced: usize,
     calls: Calls,
-    hints: Hints,
+    hints: Vec<Stored>,
     is_favored: bool,
     /// The number of the file of the start corpus that it comes from.
     file: Option<usize>,
 }
 
 impl Entry {
-    fn new(calls: Calls, hints: Hints, file: Option<usize>) -> Self {
+    fn new(calls: Calls, hints: Vec<Stored>, file: Option<usize>) -> Self {
         Self { total_mutations: 0, new_finds_produced: 0, calls, hints, is_favored: false, file }
     }
 }
@@ -73,6 +76,9 @@ pub struct Best {
 pub struct Corpus {
     config: FuzzCorpusConfig,
     entries: Vec<Entry>,
+    comparisons: Comparisons,
+    /// How many entries were dropped since `comparisons` was cleaned.
+    dropped: usize,
     /// The entry that the current run was made from.
     source: Option<usize>,
     /// Foundry's numbers for the edges, in the order in which they were first seen.
@@ -85,7 +91,7 @@ pub struct Corpus {
 
 impl Corpus {
     pub fn new(config: FuzzCorpusConfig) -> Self {
-        Self { config, entries: Vec::new(), source: None, numbers: EdgeIndexMap::default(), history: History::default(), replayed: History::default(), best: None }
+        Self { config, entries: Vec::new(), comparisons: Comparisons::default(), dropped: 0, source: None, numbers: EdgeIndexMap::default(), history: History::default(), replayed: History::default(), best: None }
     }
 
     pub fn len(&self) -> usize {
@@ -111,7 +117,14 @@ impl Corpus {
             self.evict_oldest();
         }
         let entries = &self.entries;
-        let entry_at = |index: usize| CorpusEntryView::new(&entries[index].calls, &entries[index].hints);
+        // A plan looks at two entries at most.
+        let loaded: [OnceCell<Vec<CmpHints>>; 2] = Default::default();
+        let mut free = loaded.iter();
+        let entry_at = |index: usize| {
+            let hints = free.next().expect("two are enough");
+            let hints = hints.get_or_init(|| self.comparisons.load(&entries[index].hints));
+            CorpusEntryView::new(&entries[index].calls, hints)
+        };
         let plan = generator.start(runner, entries.len(), entry_at, guided)?;
         self.source = plan.source();
         Ok(plan)
@@ -162,6 +175,7 @@ impl Corpus {
             (file, _) => file.is_some(),
         };
         let at = self.entries.iter().position(comes_later).unwrap_or(self.entries.len());
+        let hints = self.comparisons.store(&hints);
         self.entries.insert(at, Entry::new(calls, hints, file));
     }
 
@@ -219,7 +233,8 @@ impl Corpus {
                 };
                 hints(call, compared, patches)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let hints = self.comparisons.store(&hints);
         self.entries.push(Entry::new(calls.clone(), hints, None));
         Some(calls)
     }
@@ -233,6 +248,12 @@ impl Corpus {
             })
         {
             self.entries.remove(index);
+            self.dropped += 1;
+            // Rarely, as it takes all entries: then each of them pays for one other.
+            if self.dropped >= self.entries.len() {
+                self.comparisons.clean(self.entries.iter_mut().map(|entry| &mut entry.hints));
+                self.dropped = 0;
+            }
         }
     }
 }

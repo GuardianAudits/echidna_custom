@@ -306,6 +306,6 @@ fn an_entry_is_in_memory_once_for_all_workers() {
     assert!(found.hints.iter().any(|hints| !hints.operands.is_empty()));
     assert!(cores.iter_mut().all(|core| core.add(&found, Some(0))));
     assert_eq!(std::sync::Arc::strong_count(&found.calls), 4);
-    assert_eq!(std::sync::Arc::strong_count(&found.hints), 2, "only the first worker uses them");
+    assert_eq!(std::sync::Arc::strong_count(&found.hints), 1, "the first worker stores them in its own way");
     assert_eq!(found.calls(), file);
 }

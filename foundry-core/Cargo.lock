@@ -1758,6 +1758,7 @@ dependencies = [
  "flate2",
  "foundry-evm-fuzz",
  "foundry-shim",
+ "indexmap 2.15.0",
  "proptest",
  "serde_json",
 ]
