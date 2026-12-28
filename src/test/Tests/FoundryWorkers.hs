@@ -5,13 +5,13 @@ import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeM
 import Control.Concurrent.STM (newBroadcastTChanIO)
 import Control.Exception (finally)
 import Control.Monad.Reader (runReaderT)
-import Control.Monad (forM_, replicateM, void, when)
+import Control.Monad (forM, forM_, replicateM, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, partition, sort)
 import Data.Map qualified as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust, isNothing, mapMaybe)
 import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -168,6 +168,18 @@ foundryWorkerTests = testGroup "Foundry workers"
         assertBool "something is not covered" $ points >= points' && edges >= edges'
       ((.files) <$> state.coreNumbers, (.filesLeft) <$> state.coreNumbers) @?= (Just $ length corpus, Just 0)
       assertBool "nothing was kept" $ maybe False ((> 1) . (.sequences)) state.coreNumbers
+  , withCores "all workers get the start corpus, and later finds only with foundrySharesFinds" $ do
+      (found, _) <- fuzzed "Planted" 3 10000 id
+      corpus <- map snd . toList <$> readIORef found.foundryCorpusRef
+      forM_ [True, False] $ \foundrySharesFinds -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" "Planted" FastEvm $ \conf ->
+          (alone Foundry conf) { workers = Just 2, shrinkLimit = 0, foundrySharesFinds }
+        -- one after the other: what the first one finds waits for the second
+        states <- forM [(0, take 1 corpus), (1, corpus)] $ \(number, files) ->
+          workAs number env vm dict { defSeed = 1 } [ ("", pure $ Just txs) | txs <- files ] 5000
+        let numbers = mapMaybe (.coreNumbers) states
+        [ (n.files, n.filesLeft) | n <- drop 1 numbers ] @?= [(length corpus, 0)]
+        [ (n.passedOn > 0, n.received > 0) | n <- numbers ] @?= [(foundrySharesFinds, False), (False, foundrySharesFinds)]
   , withCores "the core hears of every call once, also of those that hevm runs" $ do
       (env, state) <- fuzzed "ForHevm" 1 5000 id
       notes <- maybe (pure mempty) (readIORef . (.notes)) env.evm2
@@ -476,10 +488,14 @@ agent env0 vm dict corpus limit = do
 
 -- | The same without the threads that run hevm beside the worker.
 work :: Env -> VM Concrete -> GenDict -> [(FilePath, IO (Maybe [Tx]))] -> Int -> IO WorkerState
-work env vm dict corpus limit = do
+work = workAs 0
+
+-- | As the worker with this number.
+workAs :: Int -> Env -> VM Concrete -> GenDict -> [(FilePath, IO (Maybe [Tx]))] -> Int -> IO WorkerState
+workAs number env vm dict corpus limit = do
   bus <- newBroadcastTChanIO
   stateRef <- newIORef initialWorkerState
-  runAgent (FuzzerAgent 0 0 vm dict corpus limit stateRef True) bus env
+  runAgent (FuzzerAgent number number vm dict corpus limit stateRef True) bus env
   readIORef stateRef
 
 -- | How many instructions and jumps were covered.

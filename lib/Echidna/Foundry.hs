@@ -193,7 +193,7 @@ newCore env number vm seed = do
         . list address (toList env.world.senders)
         . list target targets.chosen
         . literals env.projectCode.literals
-        . typesOf env.projectCode
+        . typesOf env.cfg.campaignConf env.projectCode
   core <- withWords start (\p n -> answer (c_coreNew shared.base p n) (const word64)) >>= \case
     Right pointer -> pure $ intPtrToPtr $ fromIntegral pointer
     Left why -> throwIO $ userError $ "the Foundry core cannot start: " <> T.unpack why
@@ -386,10 +386,10 @@ literals found =
   . list bytes (Set.toList found.strings)
   . list bytes (Set.toList found.byteStrings)
 
--- | What follows the literals: they pass on their finds, the constants with a
+-- | What follows the literals: whether they pass on their finds, the constants with a
 -- type, and the enums.
-typesOf :: ProjectCode -> Words
-typesOf code = word 1
+typesOf :: CampaignConf -> ProjectCode -> Words
+typesOf conf code = flag conf.foundrySharesFinds
   . list (\(kind, value) -> text kind . num (fromInteger value)) (Set.toList code.literals.constants)
   . list (\(name, size) -> bytes name . word size) (Set.toList code.enums)
 

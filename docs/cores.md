@@ -83,12 +83,13 @@ value has to be written by a handler. The log names the functions that can write
 | `foundryMaxFuzzDictionaryValues` | `null` | how many values each foundry worker remembers. `null`: the 9,830,400 of `forge`, which it calls `max_fuzz_dictionary_values`. `max`: no limit |
 | `foundryMaxFuzzDictionaryAddresses` | `null` | how many addresses, in `forge` 15,728,640 |
 | `foundryMaxFuzzDictionaryLiterals` | `null` | how many literals of the source, in `forge` 6,553,600 |
+| `foundrySharesFinds` | `true` | a foundry worker gets the sequences that the others keep. `false`: they work apart, as the workers of an invariant test in `forge`. All of them get the whole start corpus either way |
 | `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge` |
 | `foundryRuns` | `fast` | where the calls run, see below. `step`: one by one. `both`: both ways, compared |
 
 To compare a foundry worker with `forge` itself, give both the same length of a
 sequence and the same limits for waits, and use `cores: [foundry]`,
-`foundryCallsViews: false`, `foundryInvariantReverts: true` and
+`foundryCallsViews: false`, `foundrySharesFinds: false`, `foundryInvariantReverts: true` and
 `callTestFunctions: true`.
 
 ## Whole runs in Rust

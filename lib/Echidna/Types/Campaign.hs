@@ -206,6 +206,8 @@ data CampaignConf = CampaignConf
     -- ^ How many of the 'Foundry' workers begin runs at states that earlier runs left
   , foundryDictionary :: DictionaryLimits
     -- ^ How much a 'Foundry' worker remembers
+  , foundrySharesFinds :: Bool
+    -- ^ Whether a 'Foundry' worker gets what the others keep after the start corpus
   , foundryKeepsTimeOfReverts :: Bool
     -- ^ Whether the time that a reverted call set stays for the next call of a 'Foundry' worker
   , foundryBatch :: Maybe Int
