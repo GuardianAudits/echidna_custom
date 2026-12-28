@@ -305,6 +305,14 @@ foundryWorkerTests = testGroup "Foundry workers"
         failed <- sort <$> failures env
         if foundryKeepsTimeOfReverts then failed @?= ["high", "invariant_now", "invariant_seen", "lastOne", "late", "row"]
           else assertBool (show failed) $ not $ any (`elem` failed) ["high", "row"]
+  , withCores "the invariants are asked at the time that a reverted call left, if wanted" $
+      -- after the last call and between two calls
+      forM_ [(ways, keeps, at) | ways <- [StepByStep, WholeRuns], keeps <- [True, False], at <- [("OnlyThen", 1), ("Between", 20)]] $ \(foundryRuns, foundryKeepsTimeOfReverts, (contract, seqLen)) -> do
+        (env, vm, dict) <- prepare "cores/Foundry.sol" contract FastEvm $ \conf ->
+          (alone Foundry conf) { seqLen, foundryKeepsTimeOfReverts, foundryRuns, foundryBatch = Just 100, testLimit = 20000 }
+        state <- agent env vm dict { defSeed = 1 } [] 20000
+        failures env >>= (@?= [ "invariant_now" | foundryKeepsTimeOfReverts ])
+        (.calls) <$> state.coreNumbers @?= Just (state.ncalls - state.ncallseqs)
   , withCores "the way to a saved state has the time of reverted calls, if wanted" $
       forM_ [(True, [(107, 1000)]), (False, [(7, 0)])] $ \(foundryKeepsTimeOfReverts, waits) -> do
         (env, vm, _) <- prepare "cores/Foundry.sol" "Passing" FastEvm $ \conf -> (alone Foundry conf) { foundryKeepsTimeOfReverts }

@@ -19,6 +19,7 @@ module Echidna.Foundry
   , afterCall
   , atEnd
   , clockForAgain
+  , timeLeft
   , endRun
   , importSequence
   , shareOf
@@ -487,6 +488,10 @@ keepTime foundry (result, vm) = forM_ foundry.clock $ \clock -> do
       when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ foundry.report $
         "a call set the clock back and reverted (" <> show n <> "), the next call does not begin so early"
     _ -> pure ()
+
+-- | What the last call left for the next one, see 'Clock'.
+timeLeft :: FoundryCore -> IO (W256, W256)
+timeLeft foundry = maybe (pure (0, 0)) (readIORef . (.passed)) foundry.clock
 
 -- | How far ahead a call was when it reverted: the state after it, and the time and
 -- block at its end, if they are known.

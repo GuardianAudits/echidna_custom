@@ -84,7 +84,7 @@ value has to be written by a handler. The log names the functions that can write
 | `foundryMaxFuzzDictionaryAddresses` | `null` | how many addresses, in `forge` 15,728,640 |
 | `foundryMaxFuzzDictionaryLiterals` | `null` | how many literals of the source, in `forge` 6,553,600 |
 | `foundrySharesFinds` | `true` | a foundry worker gets the sequences that the others keep. `false`: they work apart, as the workers of an invariant test in `forge`. All of them get the whole start corpus either way |
-| `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge`. The next call waits so much longer, which hevm can confirm. After the last call of a sequence there is none: `forge` asks the invariants at the new time then, a foundry worker at the old one |
+| `foundryKeepsTimeOfReverts` | `false` | `true`: the time that a call sets stays when it reverts, as in `forge`. The next call waits so much longer, which hevm can confirm. The invariants are asked at the new time already, and a sequence that fails there ends with a wait |
 | `foundryRuns` | `fast` | where the calls run, see below. `step`: one by one. `both`: both ways, compared |
 
 To compare a foundry worker with `forge` itself, give both the same length of a

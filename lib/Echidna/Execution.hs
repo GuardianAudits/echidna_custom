@@ -10,7 +10,7 @@ import Control.Monad.Catch (MonadThrow(..))
 import Control.Monad.Random.Strict (MonadRandom)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, liftIO, ask, local, runReaderT)
 import Control.Monad.State.Strict
-  (MonadState(..), StateT(..), evalStateT, gets, MonadIO, modify')
+  (MonadState(..), StateT(..), evalStateT, execStateT, gets, MonadIO, modify')
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
@@ -31,7 +31,7 @@ import UnliftIO.Exception (tryAny)
 
 import EVM (cheatCode)
 import EVM.ABI (getAbi, AbiType(AbiAddressType, AbiTupleType), AbiValue(..), abiValueType)
-import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..))
+import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..), W256)
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
@@ -56,6 +56,7 @@ import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM)
+import Echidna.Transaction (removeCallTx, setupTx)
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (TxCall(..), Tx(..), TxConf(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerEvent(..))
@@ -151,6 +152,9 @@ data CoreRun = CoreRun
   , atEnd     :: Maybe (VM Concrete -> IO ())
     -- ^ Wants to see the VM at the end of each call, before a revert is undone
   , afterCall :: Tx -> (VMResult Concrete, VM Concrete) -> IO ()
+  , timeLeft  :: IO (W256, W256)
+    -- ^ Seconds and blocks that the last call moved on before it reverted. The next call
+    -- waits so much longer, and the invariants are asked at that time
   }
 
 -- | 'callseqDeciding', also for the runs of a core. They can begin at a state
@@ -237,7 +241,8 @@ callseqWith coreRun origin publishState vm choices = do
       pure r
   disputed <- liftIO $ newIORef mempty
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
-  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (start, before) (if isJust checked then kept else run) choices
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState vm0 (start, before)
+    (if isJust checked then kept else run) (maybe (pure (0, 0)) (.timeLeft) coreRun) choices
   let made = fst <$> results
       ran = before <> made
   disputes <- liftIO $ readIORef disputed
@@ -494,9 +499,10 @@ evalSeq
   -> VM Concrete -- ^ after setUp
   -> (VM Concrete, [Tx]) -- ^ Where the sequence begins, and the calls that led there
   -> (VM Concrete -> Tx -> m (result, VM Concrete))
+  -> IO (W256, W256) -- ^ 'timeLeft'
   -> [m (Maybe Tx)]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) Map.empty where
+evalSeq publishState vm0 (start, before) execFunc timeLeft = go 0 start (reverse before) Map.empty where
   go made vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
@@ -521,13 +527,18 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
           (tx : _, Just (VMFailure _)) -> tx.delay == (0, 0)
           _ -> False
     -- before the next call is chosen: a core that chose one waits for its end
-    when (due && not asBefore) $ askInvariants vm0 vm executedSoFar
+    left <- if isJust interval && made > 0 then liftIO timeLeft else pure (0, 0)
+    let askNow
+          | left /= (0, 0) = askLater left vm executedSoFar
+          | asBefore = pure ()
+          | otherwise = askInvariants vm0 vm executedSoFar
+    when due askNow
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     chosen <- maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
       Nothing -> do
-        when (isJust interval && not due) $ askInvariants vm0 vm executedSoFar
+        when (isJust interval && not due) askNow
         pure ([], resetTxTransientState vm, eventDiffs)
       Just tx -> do
         (result, vm') <- execFunc vm tx
@@ -547,6 +558,13 @@ evalSeq publishState vm0 (start, before) execFunc = go 0 start (reverse before) 
         -- of each transaction - `m ([(Tx, result, VM)])`
         (remaining, vm'', eventDiffs'') <- go (made + 1 :: Int) vm' (tx:executedSoFar) eventDiffs' (drop 1 choices)
         pure ((tx, result) : remaining, vm'', eventDiffs'')
+
+  -- Ask at the time that a reverted call left. The failing sequence ends with a wait
+  -- then, which nobody counts as a call.
+  askLater wait vm soFar = forM_ (take 1 soFar) $ \reverted -> do
+    let waiting = (removeCallTx reverted) { delay = wait } :: Tx
+    then' <- liftIO $ execStateT (setupTx waiting) vm
+    askInvariants vm0 then' (waiting : soFar)
 
 -- | See if one of the invariants fails in this state, for a worker with the rule
 -- 'invariants'. The call changes nothing and nobody counts it, but it is the

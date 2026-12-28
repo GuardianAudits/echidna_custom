@@ -90,7 +90,7 @@ foundryRun callback vm origin core files = liftIO (beginRun core) >>= \case
   Nothing -> pure False
   Just start -> do
     modify' $ \worker -> worker { startFile = (files !?) =<< start.file }
-    void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core)) origin callback vm $ repeat $ liftIO $ nextCall core
+    void $ callseqWith (Just $ CoreRun start.from (atEnd core) (afterCall core) (timeLeft core)) origin callback vm $ repeat $ liftIO $ nextCall core
     liftIO $ endRun core
     modify' $ \worker -> worker { startFile = Nothing }
     True <$ noteNumbers core
@@ -231,7 +231,7 @@ playAgain callback vm core evm2 run more = do
   let look tx result = do
         afterCall core tx result
         compareEnd expected burned parted tx result
-  end <- callseqWith (Just $ CoreRun from (atEnd core) look) Generated callback vm $ (pure . Just . fst <$> run.made) <> more
+  end <- callseqWith (Just $ CoreRun from (atEnd core) look (timeLeft core)) Generated callback vm $ (pure . Just . fst <$> run.made) <> more
   differences <- liftIO $ readIORef parted
   when (not $ null differences) $ liftIO $ do
     let txs = foldMap (reverse . (.calls)) from <> map fst run.made

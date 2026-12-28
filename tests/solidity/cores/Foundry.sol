@@ -306,3 +306,32 @@ contract Passing {
     function invariant_seen() external view { assert(seen < start + 1900 days); }
     function invariant_now() external view { assert(block.timestamp < start + 6000 days); }
 }
+
+// With sequences of one call there is no call after the jump.
+contract OnlyThen {
+    address constant vm = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    uint256 seen = block.timestamp;
+
+    function jump() external {
+        vm.call(abi.encodeWithSignature("warp(uint256)", block.timestamp + 1000 days));
+        revert();
+    }
+    function look() external { seen = block.timestamp; }
+    function invariant_now() external view { assert(block.timestamp < seen + 1000 days); }
+}
+
+// Every call but 'jump' ends the danger, and 'jump' works only within a day of 'arm'.
+// So the invariant is broken only right after the jump, before the next call.
+contract Between {
+    address constant vm = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    uint256 armed;
+
+    function arm() external { armed = block.timestamp; }
+    function rest() external { armed = 0; }
+    function jump() external {
+        if (armed == 0 || block.timestamp > armed + 1 days) { armed = 0; return; }
+        vm.call(abi.encodeWithSignature("warp(uint256)", block.timestamp + 1000 days));
+        revert();
+    }
+    function invariant_now() external view { assert(armed == 0 || block.timestamp < armed + 100 days); }
+}
