@@ -114,6 +114,9 @@ impl Found {
         Self { calls: calls.iter().map(crate::call::to_foundry).collect(), hints: Default::default(), edges }
     }
     pub fn calls(&self) -> Vec<Call> { self.calls.iter().map(crate::call::from_foundry).collect() }
+    /// Without what its calls compared, which can take megabytes. The calls are not copied.
+    pub fn light(&self) -> Self { Self { calls: self.calls.clone(), hints: Default::default(), edges: self.edges.clone() } }
+    pub fn is_light(&self) -> bool { self.hints.is_empty() }
 }
 #[derive(Clone, Debug)]
 pub struct Stats { pub runs: u64, pub calls: u64, pub corpus: usize, pub favored: usize, pub edges: usize,

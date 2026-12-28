@@ -37,6 +37,11 @@ struct Shared {
     waiting: VecDeque<File>,
     /// Never gets shorter: each worker remembers how far it has read.
     done: Vec<Replayed>,
+    /// How many of `done` each worker has read, by its number.
+    read: Vec<usize>,
+    /// So many of `done` were read by all, and are there without what their calls compared: each
+    /// worker has that in a smaller form.
+    light: usize,
     /// The finds for each worker, by its number.
     inboxes: Vec<Inbox>,
 }
@@ -81,6 +86,12 @@ impl Exchange {
         self.shared().waiting.len()
     }
 
+    /// For each file that was replayed, whether what its calls compared is gone.
+    #[cfg(test)]
+    pub fn files_light(&self) -> Vec<bool> {
+        self.shared().done.iter().map(|file| file.found.is_light()).collect()
+    }
+
     #[cfg(test)]
     pub fn files_done(&self) -> Vec<Vec<Call>> {
         self.shared().done.iter().map(|file| file.found.calls()).collect()
@@ -90,6 +101,14 @@ impl Exchange {
 impl Shared {
     fn done(&mut self, file: File, found: Found) {
         self.done.push(Replayed { number: file.number, found: Arc::new(found) });
+    }
+
+    fn lighten_what_all_read(&mut self) {
+        let all_read = self.read.iter().copied().min().unwrap_or_default().min(self.done.len());
+        for file in self.done.get_mut(self.light..all_read).into_iter().flatten() {
+            file.found = Arc::new(file.found.light());
+        }
+        self.light = self.light.max(all_read);
     }
 
     fn give_back(&mut self, mut file: File) {
@@ -126,6 +145,8 @@ impl Mail {
         let count = shared.inboxes.len().max(workers).max(worker + 1);
         shared.inboxes.resize_with(count, || Inbox { open: true, ..Default::default() });
         shared.inboxes[worker].open = finds;
+        shared.read.resize(count, 0);
+        shared.read[worker] = 0;
         drop(shared);
         Self { exchange, worker, read: 0, file: None, file_later: false, finds, sent: 0, received: 0 }
     }
@@ -172,8 +193,11 @@ impl Mail {
 
     /// The files that were replayed since the last time, by this worker or by another one.
     pub fn new_files(&mut self) -> Vec<Replayed> {
-        let new = self.exchange.shared().done[self.read..].to_vec();
+        let mut shared = self.exchange.shared();
+        let new = shared.done[self.read..].to_vec();
         self.read += new.len();
+        shared.read[self.worker] = self.read;
+        shared.lighten_what_all_read();
         new
     }
 
@@ -219,6 +243,9 @@ impl Mail {
 impl Drop for Mail {
     fn drop(&mut self) {
         self.file_was_not_finished();
-        self.exchange.shared().inboxes[self.worker] = Inbox::default();
+        let mut shared = self.exchange.shared();
+        shared.inboxes[self.worker] = Inbox::default();
+        // It reads no more, so nothing has to stay for it.
+        shared.read[self.worker] = usize::MAX;
     }
 }

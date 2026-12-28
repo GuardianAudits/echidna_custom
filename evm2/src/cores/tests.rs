@@ -763,6 +763,32 @@ fn each_file_runs_once_and_all_workers_know_it() {
 
 /// The second worker does not use compared values, but it notes them for the first one.
 #[test]
+fn what_a_file_compared_is_kept_until_every_worker_has_it() {
+    let base = Arc::new(base(&sum()));
+    let [mut first, mut second] = campaign(&base, Given { exchange: Some(0), ..USUAL });
+    let files = [vec![solution()], vec![solution(); 2]];
+    for (at, file) in files.iter().enumerate() {
+        assert_eq!(first.import(file), [0, 1]);
+        first.begin();
+        while first.step().is_some() {}
+        first.end();
+        first.begin();
+        first.end();
+        assert_eq!(base.exchange.files_light()[at..], [false], "the second worker has not read it");
+        if at == 0 {
+            second.begin();
+            second.end();
+            assert_eq!(base.exchange.files_light(), [true]);
+        }
+    }
+    // One that is gone reads nothing more.
+    drop(second);
+    first.begin();
+    assert_eq!(base.exchange.files_light(), [true; 2]);
+    assert_eq!(base.exchange.files_done(), files);
+}
+
+#[test]
 fn the_first_worker_uses_what_a_file_compared_in_another_one() {
     let runs = [true, false].map(|with_hints| {
         let base = Arc::new(base(&sum()));
