@@ -606,7 +606,8 @@ genStandardSeq material deployedContracts = do
        env <- ask
        rules <- gets (.rules)
        let world = env.world
-           mutConsts = env.cfg.campaignConf.mutConsts
+           (mc1, mc2, mc3, mc4) = env.cfg.campaignConf.mutConsts
+           mutConsts = if env.cfg.campaignConf.contractInteractions then (mc1, mc2, mc3, max 75 mc4) else (mc1, mc2, mc3, mc4)
            seqLen = material.room
 
        -- 3. Standard fuzzing behavior (no prioritized sequence selected)
@@ -624,7 +625,8 @@ genStandardSeq material deployedContracts = do
        let mut = if env.cfg.campaignConf.fairCorpus
                    then getCorpusMutationWith (fmap snd . selectEntryByRank) env.cfg.campaignConf.smallSteps cmut
                    else getCorpusMutation env.cfg.campaignConf.smallSteps cmut
-       onlyFresh <- if material.freshShare > 0 then (<= material.freshShare) <$> getRandom else pure False
+       let effFresh = if env.cfg.campaignConf.contractInteractions && not (isMedusish core) then min material.freshShare 0.10 else material.freshShare
+       onlyFresh <- if effFresh > 0 then (<= effFresh) <$> getRandom else pure False
        if null material.corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
          else mut pure seqLen material.corpus randTxs -- Apply the mutator

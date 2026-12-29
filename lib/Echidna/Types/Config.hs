@@ -225,6 +225,8 @@ data Env = Env
     -- new to all. They fuzz with another corpus, which only the core has.
   , starts :: Maybe (IORef StartPool)
     -- ^ With workers of 'isDeep' kinds: states that kept sequences of all workers left
+  , seenInteractions :: IORef (Set (Text, Addr))
+    -- ^ Seen (function, active initial contract) storage-writing pairs when contractInteractions is on
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
   , replayedCalls :: IORef (Map Tx Tx)
     -- ^ While the start corpus is replayed: the calls of what was kept, see

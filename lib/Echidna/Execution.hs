@@ -31,7 +31,7 @@ import UnliftIO.Exception (tryAny)
 
 import EVM (cheatCode)
 import EVM.ABI (getAbi, AbiType(AbiAddressType, AbiTupleType), AbiValue(..), abiValueType)
-import EVM.Types (VM(..), VMResult(..), VMType(..), Expr(..), W256)
+import EVM.Types (Addr, VM(..), VMResult(..), VMType(..), Expr(..), W256)
 import EVM.Types qualified as EVM
 
 import Echidna.ABI
@@ -256,12 +256,14 @@ callseqWith coreRun origin publishState vm choices = do
       (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
       when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
       when (isJust env.starts) noteStored
-      when conf.activeContracts noteTouched
-      when (new && conf.activeContracts) $ do
+      touchedNow <- if conf.activeContracts || conf.contractInteractions then noteTouched else pure []
+      interacted <- if conf.contractInteractions && not isReplaying then checkInteraction tx touchedNow else pure False
+      let new' = new || interacted
+      when (new' && conf.activeContracts) $ do
         callsAt <- liftIO $ reverse <$> readIORef ranRef
         valsAt <- gets (.storedValues)
         liftIO $ writeIORef findStateRef $ Just (callsAt, valsAt, snd r)
-      when (rules.keep == UpToFinding && new && maybe True (\cluster -> isReplaying || isOwnCall cluster tx) env.cluster) $ do
+      when (rules.keep == UpToFinding && new' && maybe True (\cluster -> isReplaying || isOwnCall cluster tx) env.cluster) $ do
         calls <- liftIO $ reverse <$> readIORef ranRef
         keepSequenceFrom way $ afterStart calls
         liftIO $ writeIORef keptRef calls
@@ -474,13 +476,49 @@ noteStored = asks (.evm2) >>= mapM_ (\evm2 -> do
     (worker { storedValues = force $ take maxStored $ new <> filter (`notElem` new) worker.storedValues } :: WorkerState))
 
 -- | Remember which contracts the last non-reverting call wrote storage to.
-noteTouched :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m ()
-noteTouched = asks (.evm2) >>= mapM_ (\evm2 -> do
-  slot <- gets (.covSlot)
-  touched <- liftIO $ touchedBy evm2 slot
-  let addrs = [ AbiAddress a | a <- touched, a /= forceAddr cheatCode ]
-  unless (null addrs) $ modify' $ \worker ->
-    (worker { genDict = noteActiveAddrs addrs worker.genDict } :: WorkerState))
+noteTouched :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m [Addr]
+noteTouched = asks (.evm2) >>= \case
+  Nothing -> pure []
+  Just evm2 -> do
+    slot <- gets (.covSlot)
+    touched <- liftIO $ touchedBy evm2 slot
+    let clean = [ a | a <- touched, a /= forceAddr cheatCode ]
+        addrs = AbiAddress <$> clean
+    unless (null addrs) $ modify' $ \worker ->
+      (worker { genDict = noteActiveAddrs addrs worker.genDict } :: WorkerState)
+    pure clean
+
+maxSeenInteractions :: Int
+maxSeenInteractions = 256
+
+maxInteractionsPerFn :: Int
+maxInteractionsPerFn = 16
+
+-- | Treat the first storage-writing call of a function targeting a live, initial deployed
+-- contract as a novel interaction (bounded globally and per function), recording it in
+-- wholeCalls and marking newCoverage so the sequence and state are kept.
+checkInteraction :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => Tx -> [Addr] -> m Bool
+checkInteraction _ [] = pure False
+checkInteraction tx _ = case tx.call of
+  SolCall c@(name, args) -> do
+    dict <- gets (.genDict)
+    let startAddrs = Map.findWithDefault Set.empty AbiAddressType dict.sourceConstants
+        active = dict.activeAddrs
+        targets = [ a | AbiAddress a <- args, AbiAddress a `elem` active, AbiAddress a `Set.member` startAddrs ]
+    if null targets then pure False else do
+      ref <- asks (.seenInteractions)
+      added <- liftIO $ atomicModifyIORef' ref $ \seen ->
+        if Set.size seen >= maxSeenInteractions then (seen, False) else
+          let forFn = Set.size $ Set.filter ((== name) . fst) seen
+              fresh = [ (name, a) | a <- List.nub targets, (name, a) `Set.notMember` seen ]
+              takeN = max 0 $ min (maxSeenInteractions - Set.size seen) (maxInteractionsPerFn - forFn)
+              picked = take takeN fresh
+          in if null picked then (seen, False) else (Set.union seen (Set.fromList picked), True)
+      when added $ modify' $ \ws ->
+        let dict' = if fillsDictionary ws then gaddCalls (Set.singleton c) ws.genDict else ws.genDict
+        in ws { newCoverage = True, genDict = dict' }
+      pure added
+  _ -> pure False
 
 -- | So many values of the storage are remembered. The chance to pick the right one falls
 -- with their number, and an early one is lost when there are too few.

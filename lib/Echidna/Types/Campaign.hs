@@ -208,6 +208,8 @@ data CampaignConf = CampaignConf
     -- ^ Avoid starving early corpus entries and keep worker dictionaries bounded
   , activeContracts :: Bool
     -- ^ Prioritize contracts with recent storage writes, log-scale uints, and save pool state at find
+  , contractInteractions :: Bool
+    -- ^ Keep first storage-writing calls targeting active initial contracts and increase corpus splicing
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none

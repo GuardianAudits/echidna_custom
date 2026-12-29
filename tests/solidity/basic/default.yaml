@@ -73,6 +73,8 @@ knownAddresses: false
 fairCorpus: false
 #activeContracts: prioritize storage-active contracts as address args, add log-scale uints, and save pool state at the finding call
 activeContracts: false
+#contractInteractions: keep first storage-writing calls targeting active initial contracts (bounded) and boost splice/interleave
+contractInteractions: false
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null
