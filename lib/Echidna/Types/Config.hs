@@ -232,6 +232,8 @@ data Env = Env
     -- ^ Novel interaction calls shared across dictionary-filling workers
   , lastSharedPoints :: IORef Int
     -- ^ Highest global coverage points seen, for post-warmup frontier cross-pollination across deep cores
+  , slotExtrema :: IORef (Map CoreKind (Int, Map (Addr, W256) (Int, Int, Int)))
+    -- ^ Per-core tracked storage slot min/max bit-buckets (totalTriggers, slot -> (minB, maxB, slotTriggers))
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
   , replayedCalls :: IORef (Map Tx Tx)
     -- ^ While the start corpus is replayed: the calls of what was kept, see

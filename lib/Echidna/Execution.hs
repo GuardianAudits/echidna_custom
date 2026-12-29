@@ -38,7 +38,7 @@ import Echidna.ABI
 import Echidna.Cluster.Breaks (onlyFor, collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence, isOwnCall)
 import Echidna.Events (extractEventValues)
-import Echidna.Evm2 (noteCause, noteChecked, touchedBy, writtenBy)
+import Echidna.Evm2 (noteCause, noteChecked, slotWritesBy, touchedBy, writtenBy)
 import Echidna.Exec
 import Echidna.FoundBy (noteFound, stillLooks)
 import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
@@ -53,7 +53,7 @@ import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), Values
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), addFrontierState, SavedState(..), StartPool(..), addState)
+import Echidna.Types.SavedState (Link(..), addFrontierState, SavedState(..), StartPool(..), addState, addDiverseFrontierState)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
@@ -228,6 +228,7 @@ callseqWith coreRun origin publishState vm choices = do
   findStateRef <- liftIO $ newIORef Nothing
   realNewRef <- liftIO $ newIORef False
   breakStateRef <- liftIO $ newIORef Nothing
+  extremumRef <- liftIO $ newIORef False
   rules <- gets (.rules)
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
@@ -260,8 +261,10 @@ callseqWith coreRun origin publishState vm choices = do
       when (isJust env.starts) noteStored
       touchedNow <- if conf.activeContracts || conf.contractInteractions then noteTouched else pure []
       interacted <- if conf.contractInteractions && not isReplaying then checkInteraction tx touchedNow else pure False
+      extremumHit <- if conf.contractInteractions && not isReplaying && not (null touchedNow) then checkStorageExtrema else pure False
+      when extremumHit $ liftIO $ writeIORef extremumRef True
       when new $ liftIO $ writeIORef realNewRef True
-      let new' = new || interacted
+      let new' = new || interacted || extremumHit
       when (new' && conf.activeContracts) $ do
         callsAt <- liftIO $ reverse <$> readIORef ranRef
         valsAt <- gets (.storedValues)
@@ -330,7 +333,10 @@ callseqWith coreRun origin publishState vm choices = do
     values <- gets (.storedValues)
     savedAt <- if conf.activeContracts then liftIO (readIORef findStateRef) else pure Nothing
     let (startCalls, startVals, startVm) = fromMaybe (ran, values, vm') savedAt
-    liftIO $ leaveStart env kind way startCalls startVals startVm
+    gotExtremum <- liftIO $ readIORef extremumRef
+    if gotExtremum
+      then liftIO $ leaveDiverseFrontierStart env kind way startCalls startVals startVm
+      else liftIO $ leaveStart env kind way startCalls startVals startVm
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     realNew <- liftIO $ readIORef realNewRef
     nseqs <- gets (.ncallseqs)
@@ -338,9 +344,7 @@ callseqWith coreRun origin publishState vm choices = do
       isGlobalNew <- liftIO $ atomicModifyIORef' env.lastSharedPoints $ \prev ->
         if points > prev then (points, True) else (prev, False)
       when isGlobalNew $ do
-        savedAt <- if conf.activeContracts then liftIO (readIORef findStateRef) else pure Nothing
-        let (fCalls, fVals, fVm) = fromMaybe (ran, values, vm') savedAt
-        liftIO $ leaveFrontierStart env kind way fCalls fVals fVm
+        liftIO $ leaveDiverseFrontierStart env kind way startCalls startVals startVm
         let after = afterStart inCorpus
             targets = [ k | k <- [EchidnaDeep, MedusishDeep], k /= kind, Map.member k env.otherCorpora || k == EchidnaDeep ]
         unless (null after) $ forM_ targets $ \other -> do
@@ -582,6 +586,56 @@ checkInteraction tx _ = case tx.call of
 
 -- | So many values of the storage are remembered. The chance to pick the right one falls
 -- with their number, and an early one is lost when there are too few.
+-- | Order-of-magnitude bucket of a 256-bit unsigned value: 0 for exact zero, 1..256 for bit-length.
+bitBucket :: W256 -> Int
+bitBucket 0 = 0
+bitBucket w = go (toInteger w) 0 128
+  where
+    go x acc 0 = acc + if x > 0 then 1 else 0
+    go x acc step =
+      let shifted = x `div` (2 ^ step)
+      in if shifted > 0 then go shifted (acc + step) (step `div` 2) else go x acc (step `div` 2)
+
+maxTrackedSlotsPerCore :: Int
+maxTrackedSlotsPerCore = 512
+
+maxExtremaPerSlot :: Int
+maxExtremaPerSlot = 48
+
+maxExtremaPerCore :: Int
+maxExtremaPerCore = 384
+
+-- | Treat a non-reverting storage write that pushes an already-tracked slot to a strictly new
+-- global min or max bit-bucket (including exact 0) as novel, so coverage-blind gradual state
+-- drift (e.g. capped rebases, repeated partial drains, compounding indices) keeps chaining.
+checkStorageExtrema :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m Bool
+checkStorageExtrema = asks (.evm2) >>= \case
+  Nothing -> pure False
+  Just evm2 -> do
+    nseqs <- gets (.ncallseqs)
+    if nseqs <= 50 then pure False else do
+      slot <- gets (.covSlot)
+      writes <- liftIO $ slotWritesBy evm2 slot
+      let clean = [ (a, k, bitBucket v) | (a, k, v) <- writes, a /= forceAddr cheatCode ]
+      if null clean then pure False else do
+        core <- gets (.core)
+        ref <- asks (.slotExtrema)
+        hit <- liftIO $ atomicModifyIORef' ref $ \allMap ->
+          let (tot, smap) = MapStrict.findWithDefault (0, MapStrict.empty) core allMap
+              step (t, m, found) (a, k, b) = case MapStrict.lookup (a, k) m of
+                Nothing
+                  | MapStrict.size m < maxTrackedSlotsPerCore ->
+                      (t, MapStrict.insert (a, k) (b, b, 0) m, found)
+                  | otherwise -> (t, m, found)
+                Just (lo, hi, cnt)
+                  | t < maxExtremaPerCore && cnt < maxExtremaPerSlot && (b < lo || b > hi) ->
+                      (t + 1, MapStrict.insert (a, k) (min lo b, max hi b, cnt + 1) m, True)
+                  | otherwise -> (t, m, found)
+              (tot', smap', foundAny) = List.foldl' step (tot, smap, False) clean
+          in (MapStrict.insert core (tot', smap') allMap, foundAny)
+        when hit $ modify' $ \ws -> ws { newCoverage = True }
+        pure hit
+
 maxStored :: Int
 maxStored = 100
 
@@ -625,6 +679,9 @@ leaveStart = leaveStartWith addState
 
 leaveFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
 leaveFrontierStart = leaveStartWith addFrontierState
+
+leaveDiverseFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveDiverseFrontierStart = leaveStartWith addDiverseFrontierState
 
 leaveStartWith
   :: (Int -> [Tx] -> SavedState -> StartPool -> StartPool)

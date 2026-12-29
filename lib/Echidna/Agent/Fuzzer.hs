@@ -48,7 +48,7 @@ import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
-import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase, medusishBaseActive, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
@@ -474,13 +474,19 @@ chooseStart = do
   -- without the setting no dice are thrown
   atSetUp <- if share > 0 then (< share) <$> getRandom else pure False
   interOn <- asks (.cfg.campaignConf.contractInteractions)
-  let aliveFrontier = mapMaybe (`Map.lookup` pool.states) pool.frontier
-  useFrontier <- if interOn && not (null aliveFrontier) then (< (0.20 :: Float)) <$> getRandom else pure False
+  let aliveBreak = mapMaybe (`Map.lookup` pool.states) pool.frontier
+      aliveDiverse = mapMaybe (`Map.lookup` pool.states) pool.diverseFrontier
+      hasFrontier = not (null aliveBreak) || not (null aliveDiverse)
+  useFrontier <- if interOn && hasFrontier then (< (0.20 :: Float)) <$> getRandom else pure False
   onlyFresh <- (<= own.freshShare) <$> getRandom
   if atSetUp then begin Nothing [] own { corpus = Set.filter (null . wayTo) own.corpus } AfterSetUp
   else if useFrontier then do
+    useDiverse <- if null aliveBreak then pure True
+                  else if null aliveDiverse then pure False
+                  else getRandom :: MonadRandom m => m Bool
+    let lane = if useDiverse then aliveDiverse else aliveBreak
     pickNewest <- getRandom :: MonadRandom m => m Bool
-    saved <- if pickNewest then pure (head aliveFrontier) else rElem (NE.fromList aliveFrontier)
+    saved <- if pickNewest then pure (head lane) else rElem (NE.fromList lane)
     let fromSaved entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 saved.way)
         material = Material { corpus = Set.filter fromSaved own.corpus, freshShare = 0.25, room = own.room }
     begin (Just saved) [] material OwnState
@@ -648,7 +654,9 @@ genStandardSeq material deployedContracts = do
        randTxs <- map (>>= withStoredValue) <$> decideBy decide (replicate seqLen $ genTx world deployedContracts)
        -- Generate a random mutator
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
-                              else seqMutatorsStateful (fromConsts mutConsts)
+                              else if env.cfg.campaignConf.contractInteractions
+                                then seqMutatorsStatefulActive (fromConsts mutConsts)
+                                else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
        let mut = if env.cfg.campaignConf.fairCorpus
                    then getCorpusMutationWith (fmap snd . selectEntryByRank) env.cfg.campaignConf.smallSteps cmut

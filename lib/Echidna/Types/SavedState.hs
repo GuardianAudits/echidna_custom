@@ -48,29 +48,58 @@ data StartPool = StartPool
   , clock :: !Int
     -- ^ One further with every state that comes in and every sequence that begins at one
   , frontier :: ![Int]
-    -- ^ Small LRU list of recent high-value frontier state IDs (first test failures & post-warmup new code)
+    -- ^ Break lane: up to 4 most recent first-failure state IDs
+  , diverseFrontier :: ![Int]
+    -- ^ Diverse lane: up to 4 recent extremum / global-new-code state IDs, deduplicated by root ancestor
   }
 
 emptyPool :: StartPool
-emptyPool = StartPool Map.empty Map.empty 0 []
+emptyPool = StartPool Map.empty Map.empty 0 [] []
+
+data FrontierLane = NoFrontier | BreakLane | DiverseLane
+  deriving (Eq, Show)
 
 -- | Add a state to at most so many, with the calls made since the last one on its 'way'.
 -- The one that nobody has begun at for the longest time leaves (preferring non-frontier states).
 addState :: Int -> [Tx] -> SavedState -> StartPool -> StartPool
-addState = addStateWith False
+addState = addStateWith NoFrontier
 
--- | Same as 'addState', also pinning this state into the small 'frontier' launchpad.
+-- | Pin into the break-lane frontier (first test failures).
 addFrontierState :: Int -> [Tx] -> SavedState -> StartPool -> StartPool
-addFrontierState = addStateWith True
+addFrontierState = addStateWith BreakLane
 
-addStateWith :: Bool -> Int -> [Tx] -> SavedState -> StartPool -> StartPool
-addStateWith isFrontier most since saved pool =
-  pool { states = states', clock = now, frontier = filter (`Map.member` states') frontier' }
+-- | Pin into the diverse-lane frontier (storage extrema & post-warmup new code, deduplicated by root ancestor).
+addDiverseFrontierState :: Int -> [Tx] -> SavedState -> StartPool -> StartPool
+addDiverseFrontierState = addStateWith DiverseLane
+
+rootOfWay :: [Link] -> Int
+rootOfWay [] = 0
+rootOfWay xs = (last xs).number
+
+addStateWith :: FrontierLane -> Int -> [Tx] -> SavedState -> StartPool -> StartPool
+addStateWith lane most since saved pool =
+  pool
+    { states = states'
+    , clock = now
+    , frontier = filter (`Map.member` states') frontier'
+    , diverseFrontier = filter (`Map.member` states') diverse'
+    }
   where
   now = pool.clock + 1
-  states = Map.insert now saved { way = Link now since : saved.way, lastUse = now } pool.states
-  frontier' = if isFrontier then take 6 (now : filter (/= now) pool.frontier) else pool.frontier
-  evictable = [ entry | entry@(k, _) <- Map.toList states, k `notElem` frontier' ]
+  way' = Link now since : saved.way
+  states = Map.insert now saved { way = way', lastUse = now } pool.states
+  frontier' = case lane of
+    BreakLane -> take 4 (now : filter (/= now) pool.frontier)
+    _         -> pool.frontier
+  newRoot = rootOfWay way'
+  sameRoot k = case Map.lookup k states of
+    Just s  -> rootOfWay s.way == newRoot
+    Nothing -> False
+  diverse' = case lane of
+    DiverseLane -> take 4 (now : filter (\k -> k /= now && not (sameRoot k)) pool.diverseFrontier)
+    _           -> pool.diverseFrontier
+  pinned = frontier' ++ diverse'
+  evictable = [ entry | entry@(k, _) <- Map.toList states, k `notElem` pinned ]
   candidates = if null evictable then Map.toList states else evictable
   unused = fst $ minimumBy (comparing $ (.lastUse) . snd) candidates
   states' = if Map.size states > most then Map.delete unused states else states

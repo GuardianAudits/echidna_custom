@@ -21,6 +21,7 @@ data TxsMutation = Identity
                  | Expansion
                  | Swapping
                  | Deletion
+                 | Repeat
   deriving (Eq, Ord, Show)
 
 data CorpusMutation = RandomAppend TxsMutation
@@ -37,6 +38,17 @@ mutator smallSteps Mutation = mapM (mutateTx smallSteps)
 mutator _ Expansion = expandRandList
 mutator _ Swapping = swapRandList
 mutator _ Deletion = deleteRandList
+mutator _ Repeat = repeatOneCall
+
+-- | Duplicate one call in place 2 to 8 times (accelerates gradual state-drift / repeated calls).
+repeatOneCall :: MonadRandom m => [Tx] -> m [Tx]
+repeatOneCall [] = pure []
+repeatOneCall xs = do
+  i <- getRandomR (0, length xs - 1)
+  k <- getRandomR (2, 8 :: Int)
+  case splitAt i xs of
+    (pre, t : post) -> pure $ pre ++ replicate k t ++ post
+    _               -> pure xs
 
 selectAndMutate
   :: MonadRandom m
@@ -125,6 +137,31 @@ seqMutatorsStateful
 seqMutatorsStateful (c1, c2, c3, c4) = weighted
   [(RandomAppend Identity,   800),
    (RandomPrepend Identity,  200),
+
+   (RandomAppend Shrinking,  c1),
+   (RandomAppend Mutation,   c2),
+   (RandomAppend Expansion,  c3),
+   (RandomAppend Swapping,   c3),
+   (RandomAppend Deletion,   c3),
+
+   (RandomPrepend Shrinking, c1),
+   (RandomPrepend Mutation,  c2),
+   (RandomPrepend Expansion, c3),
+   (RandomPrepend Swapping,  c3),
+   (RandomPrepend Deletion,  c3),
+
+   (RandomSplice,            c4),
+   (RandomInterleave,        c4)
+ ]
+
+seqMutatorsStatefulActive
+  :: MonadRandom m
+  => MutationConsts Rational
+  -> m CorpusMutation
+seqMutatorsStatefulActive (c1, c2, c3, c4) = weighted
+  [(RandomAppend Identity,   720),
+   (RandomPrepend Identity,  180),
+   (RandomAppend Repeat,     100),
 
    (RandomAppend Shrinking,  c1),
    (RandomAppend Mutation,   c2),

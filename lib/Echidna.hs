@@ -244,6 +244,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   seenInteractions <- newIORef Set.empty
   sharedWholeCalls <- newIORef Set.empty
   lastSharedPoints <- newIORef 0
+  slotExtrema <- newIORef Map.empty
   useColor <- hNowSupportsANSI stdout
   -- TODO put in real path
   let dapp = dappInfo "/" buildOutput
@@ -251,7 +252,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
       projectCode = mempty -- see 'prepareContract'
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, seenInteractions, sharedWholeCalls, lastSharedPoints, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, seenInteractions, sharedWholeCalls, lastSharedPoints, slotExtrema, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor

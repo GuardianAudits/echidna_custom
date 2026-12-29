@@ -64,17 +64,17 @@ startsKept: 256
 fromSetUp: 0.5
 #smallSteps: when an echidna worker changes a number, it moves it by up to the number
 #itself. With true every second time only by a little, 1 to 2^32, mostly far less
-smallSteps: false
+smallSteps: true
 #knownAddresses: medusish workers take addresses from the contracts and senders of the run and
 # not from every number in the sources, and never completely random ones
-knownAddresses: false
+knownAddresses: true
 #fairCorpus: avoid starving early corpus entries (uniform for medusish, rank-weighted
 # for echidna), merge wholeCalls per signature, and cap learned dictionary entries per type
 fairCorpus: false
 #activeContracts: prioritize storage-active contracts as address args, add log-scale uints, and save pool state at the finding call
-activeContracts: false
+activeContracts: true
 #contractInteractions: keep first storage-writing calls targeting active initial contracts (bounded) and boost splice/interleave
-contractInteractions: false
+contractInteractions: true
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null

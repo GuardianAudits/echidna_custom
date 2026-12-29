@@ -82,6 +82,8 @@ data Worker = Worker
     -- after a call that reverted or that hevm made
   , touched :: IORef [Addr]
     -- ^ Accounts whose storage the last non-reverting call modified
+  , slotWrites :: IORef [(Addr, W256, W256)]
+    -- ^ (contract, slot, value) writes from the last non-reverting call
   }
 
 -- | Which states a core wants to begin later runs at, by its own numbers.

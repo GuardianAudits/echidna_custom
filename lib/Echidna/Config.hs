@@ -154,11 +154,11 @@ instance FromJSON EConfigWithUsage where
         <*> medusishRules
         <*> v ..:? "startsKept" ..!= 256
         <*> v ..:? "fromSetUp" ..!= 0.5
-        <*> v ..:? "smallSteps" ..!= False
-        <*> v ..:? "knownAddresses" ..!= False
+        <*> v ..:? "smallSteps" ..!= True
+        <*> v ..:? "knownAddresses" ..!= True
         <*> v ..:? "fairCorpus" ..!= False
-        <*> v ..:? "activeContracts" ..!= False
-        <*> v ..:? "contractInteractions" ..!= False
+        <*> v ..:? "activeContracts" ..!= True
+        <*> v ..:? "contractInteractions" ..!= True
         <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
         <*> v ..:? "foundryInvariantReverts" ..!= False

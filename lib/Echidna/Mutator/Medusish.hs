@@ -6,7 +6,7 @@ module Echidna.Mutator.Medusish where
 import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR, weighted)
 
 import Echidna.Mutator.Array (interleaveLL)
-import Echidna.Mutator.Corpus (selectFromCorpus)
+import Echidna.Mutator.Corpus (repeatOneCall, selectFromCorpus)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.Tx (Tx(..), TxConf(..))
 
@@ -22,6 +22,7 @@ data Strategy
   | Tail       -- ^ the last calls of an entry, at the very end
   | Splice     -- ^ the first calls of one entry, then the last ones of another
   | Interleave -- ^ the first calls of two entries, in turns
+  | Repeat     -- ^ one entry with one call repeated 2-8x in place
   deriving (Eq, Ord, Show)
 
 -- | The strategies with their weights, fuzzing/fuzzer.go:917-924. With 'True'
@@ -59,14 +60,16 @@ medusishBaseWith pick freshShare seqLen corpus = do
 
 strategiesActive :: [((Strategy, Bool), Rational)]
 strategiesActive =
-  [ ((Head,       False), 550)
-  , ((Tail,       False),  70)
-  , ((Splice,     False), 220)
-  , ((Interleave, False), 150)
-  , ((Head,       True),  180)
+  [ ((Head,       False), 500)
+  , ((Tail,       False),  60)
+  , ((Splice,     False), 200)
+  , ((Interleave, False), 140)
+  , ((Repeat,     False), 100)
+  , ((Head,       True),  160)
   , ((Tail,       True),   20)
-  , ((Splice,     True),   80)
-  , ((Interleave, True),   50)
+  , ((Splice,     True),   70)
+  , ((Interleave, True),   40)
+  , ((Repeat,     True),   40)
   ]
 
 medusishBaseActive :: MonadRandom m => (Corpus -> m [Tx]) -> Double -> Int -> Corpus -> m ([Slot], Bool)
@@ -109,6 +112,10 @@ arrange strategy seqLen pickEntry = case strategy of
     n <- getRandomR (1, min seqLen (length first))
     m <- getRandomR (0, min (seqLen - n) (length second))
     pure $ fillUp $ interleaveLL (take n first) (take m second)
+  Repeat -> do
+    entry <- pickEntry
+    rep <- repeatOneCall entry
+    pure $ fillUp $ take seqLen rep
   where
   fillUp calls = take seqLen $ (Kept <$> calls) ++ repeat Fresh
   lastCalls n calls = drop (length calls - n) calls
