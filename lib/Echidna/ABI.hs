@@ -176,7 +176,7 @@ maxWholeCalls = 64
 
 gaddCalls :: Set SolCall -> GenDict -> GenDict
 gaddCalls calls dict
-  | dict.fairCorpus = dict { wholeCalls = Map.unionWith merge dict.wholeCalls added }
+  | dict.fairCorpus || dict.activeContracts = dict { wholeCalls = Map.unionWith merge dict.wholeCalls added }
   | otherwise = dict { wholeCalls = dict.wholeCalls <> added }
   where
     added = hashMapBy (fmap $ fmap abiValueType) calls
@@ -291,7 +291,7 @@ learnValues found dict
       MedusaValues -> known <> signedNumbers values
     useful = Map.filterWithKey (\t _ -> isUseful dict t) found
     recent = Map.unionWith Set.union dict.recent useful
-    limit = if dict.fairCorpus then maxRecentFair else maxRecent
+    limit = if dict.fairCorpus || dict.activeContracts then maxRecentFair else maxRecent
     (full, rest) = Map.partition ((> limit) . Set.size) recent
     source = Map.intersection dict.sourceConstants full
     constants = Map.unionWith Set.union source full
