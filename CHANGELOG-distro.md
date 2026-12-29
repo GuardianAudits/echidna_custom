@@ -9,7 +9,8 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Fixed
 
-* A campaign with `echidna-deep` or `medusish-deep` workers could end with a heap overflow when it was started again with its corpus. Their sequences are saved with the whole way from `setUp`, up to five times `seqLen` calls, and all of it was kept in memory. Calls that stand in several files are kept once now
+* A campaign with `foundry` workers could end with a heap overflow when it was started again with a large corpus. Each of these workers kept every start file in memory until it had read the last one. A file is now freed as soon as it is read
+* Calls that stand in several start files are kept in memory once. `echidna-deep` and `medusish-deep` workers save their sequences with the whole way from `setUp`, up to five times `seqLen` calls, so most calls of their corpus repeat
 
 ## 4.5.2.3
 
