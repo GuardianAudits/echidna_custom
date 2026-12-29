@@ -36,8 +36,8 @@ import EVM.Format (showTraceTree)
 import EVM.Types (VM(..), VMType(Concrete), Expr(..), EType(..), Contract)
 import qualified EVM.Types as EVM
 
-import EVM.ABI (AbiValue)
-import Echidna.ABI (GenDict(..), dictFor)
+import EVM.ABI (AbiType(AbiAddressType), AbiValue(..))
+import Echidna.ABI (GenDict(..), dictFor, withAddresses)
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
@@ -64,6 +64,7 @@ import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusRepla
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
+import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.SavedState (Beginning(..), Link(..), SavedState(..), StartPool(..), emptyPool, nearest, useState)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
@@ -256,8 +257,21 @@ fuzzerLoop foundry callback vm testLimit bus = do
   ownSequence = do
     deep <- gets (isDeep . (.core))
     (start, between, material) <- if deep then chooseStart else (Nothing, [],) <$> ownMaterial
-    choices <- randseq material vm.env.contracts
-    void $ callseqWith (Just $ beginningAt start) Generated callback vm $ map (fmap Just) $ map pure between <> choices
+    known <- asks (.cfg.campaignConf.knownAddresses)
+    knowingContractsOf (if known then start else Nothing) $ do
+      choices <- randseq material vm.env.contracts
+      void $ callseqWith (Just $ beginningAt start) Generated callback vm $ map (fmap Just) $ map pure between <> choices
+
+  -- A state of the pool can have contracts that came after setUp. Nobody told this worker their
+  -- addresses, or it has forgotten them. It knows them while its sequence goes on from there.
+  knowingContractsOf Nothing sequenceOf = sequenceOf
+  knowingContractsOf (Just saved) sequenceOf = do
+    before <- gets (Map.lookup AbiAddressType . (.genDict.constants))
+    let created = Set.fromList $ AbiAddress . forceAddr <$> Map.keys (saved.state.env.contracts `Map.difference` vm.env.contracts)
+        change f = modify' $ \worker -> (worker { genDict = f worker.genDict } :: WorkerState)
+    change $ withAddresses created
+    sequenceOf
+    change $ \dict -> dict { constants = Map.alter (const before) AbiAddressType dict.constants }
 
   checkMessages = do
      -- Non-blocking read

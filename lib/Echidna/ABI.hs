@@ -219,6 +219,11 @@ neededTypes callbacks fuzzed
       AbiTupleType ts        -> concatMap parts ts
       _                      -> []
 
+-- | The dictionary with these addresses and those that were known at the start, and no others.
+withAddresses :: Set AbiValue -> GenDict -> GenDict
+withAddresses addresses dict = dict { constants = Map.insert AbiAddressType (addresses <> atStart) dict.constants }
+  where atStart = Map.findWithDefault Set.empty AbiAddressType dict.sourceConstants
+
 -- | Add values from return data and events, which have to be evaluated already.
 -- A type with more than 'maxRecent' new values forgets the ones before them,
 -- so a long campaign keeps between one and two times that many, the latest.
