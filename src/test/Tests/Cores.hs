@@ -98,8 +98,8 @@ coreTests = testGroup "Kinds of workers"
   , testCase "how many sequences of deep workers begin after setUp" $ do
       forM_ [("", 0.5), ("fromSetUp: 0", 0), ("fromSetUp: 0.3", 0.3), ("fromSetUp: 1", 1)] $ \(yaml, wanted) ->
         right yaml >>= \conf -> conf.campaignConf.fromSetUp @?= wanted
-      wrong "fromSetUp: 1.5" "fromSetUp"
-      wrong "fromSetUp: -0.1" "fromSetUp"
+      forM_ ["1.5", "-0.1"] $ \share ->
+        (either id (const "nothing") . checkCores <$> right ("fromSetUp: " <> share)) >>= (@?= "fromSetUp: a number from 0 to 1")
   , testCase "how many foundry workers use saved states" $ do
       forM_ [("", ShareOfWorkers 1), ("true", ShareOfWorkers 1), ("false", SoManyWorkers 0), ("3", SoManyWorkers 3), ("0.5", ShareOfWorkers 0.5), ("1", SoManyWorkers 1)] $ \(yaml, wanted) ->
         right ("foundrySavedStates: " <> yaml) >>= \conf -> conf.campaignConf.foundrySavedStates @?= wanted
@@ -259,7 +259,7 @@ coreTests = testGroup "Kinds of workers"
       -- worth when they are left alone
       ends <- forM [EchidnaDeep, MedusishDeep] $ \kind -> forM [1 .. 7] $ \seed -> do
         made@(env, _, _) <- prepareFile "cores/Ladder.sol" seed "Ladder" FastEvm $ \conf ->
-          conf { cores = [kind], workers = Just 1, seqLen = 10, startsKept = 8, stopOnFail = True, testLimit = 100000, shrinkLimit = 0 }
+          conf { cores = [kind], workers = Just 1, seqLen = 10, startsKept = 8, fromSetUp = 0, stopOnFail = True, testLimit = 100000, shrinkLimit = 0 }
         ended <- stateAfter 0 made
         failed <- any didFail <$> mapM readIORef env.testRefs
         pure (failed, Map.findWithDefault 0 OwnState ended.beginnings)
