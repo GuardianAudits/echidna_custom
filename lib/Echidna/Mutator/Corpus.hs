@@ -40,25 +40,27 @@ mutator _ Deletion = deleteRandList
 
 selectAndMutate
   :: MonadRandom m
-  => ([Tx] -> m [Tx])
+  => (Corpus -> m [Tx])
+  -> ([Tx] -> m [Tx])
   -> Corpus
   -> m [Tx]
-selectAndMutate f corpus = do
-  rtxs <- selectFromCorpus corpus
+selectAndMutate pick f corpus = do
+  rtxs <- pick corpus
   k <- getRandomR (0, length rtxs - 1)
   f $ take k rtxs
 
 selectAndCombine
   :: MonadRandom m
-  => ([Tx] -> [Tx] -> m [Tx])
+  => (Corpus -> m [Tx])
+  -> ([Tx] -> [Tx] -> m [Tx])
   -> (Tx -> a)
   -> Int
   -> Corpus
   -> [a]
   -> m [a]
-selectAndCombine f kept ql corpus gtxs = do
-  rtxs1 <- selectFromCorpus corpus
-  rtxs2 <- selectFromCorpus corpus
+selectAndCombine pick f kept ql corpus gtxs = do
+  rtxs1 <- pick corpus
+  rtxs2 <- pick corpus
   txs <- f rtxs1 rtxs2
   pure . take ql $ map kept txs <> gtxs
 
@@ -72,6 +74,14 @@ selectFromCorpus = fmap snd . selectEntry
 selectEntry :: MonadRandom m => Corpus -> m (Int, [Tx])
 selectEntry = weighted . map (\entry -> (entry, fromIntegral $ fst entry)) . Set.toDescList
 
+-- | Uniform pick from the corpus (each entry has equal weight, as in Medusa).
+selectEntryUniform :: MonadRandom m => Corpus -> m (Int, [Tx])
+selectEntryUniform corpus = (`Set.elemAt` corpus) <$> getRandomR (0, Set.size corpus - 1)
+
+-- | Rank-weighted pick (oldest = 1, newest = N): favors newer entries without starving early ones.
+selectEntryByRank :: MonadRandom m => Corpus -> m (Int, [Tx])
+selectEntryByRank = weighted . zipWith (\r entry -> (entry, r)) [1..] . Set.toAscList
+
 -- | Put a sequence together from the corpus and generated calls. These may
 -- still be actions that make a call, so the function turns a call of the
 -- corpus into the same.
@@ -80,19 +90,27 @@ getCorpusMutation
   => Bool
   -> CorpusMutation
   -> ((Tx -> a) -> Int -> Corpus -> [a] -> m [a])
-getCorpusMutation smallSteps (RandomAppend m) = mut (mutator smallSteps m)
+getCorpusMutation = getCorpusMutationWith selectFromCorpus
+
+getCorpusMutationWith
+  :: MonadRandom m
+  => (Corpus -> m [Tx])
+  -> Bool
+  -> CorpusMutation
+  -> ((Tx -> a) -> Int -> Corpus -> [a] -> m [a])
+getCorpusMutationWith pick smallSteps (RandomAppend m) = mut (mutator smallSteps m)
   where
     mut f kept ql ctxs gtxs = do
-      rtxs' <- selectAndMutate f ctxs
+      rtxs' <- selectAndMutate pick f ctxs
       pure . take ql $ map kept rtxs' ++ gtxs
-getCorpusMutation smallSteps (RandomPrepend m) = mut (mutator smallSteps m)
+getCorpusMutationWith pick smallSteps (RandomPrepend m) = mut (mutator smallSteps m)
   where
     mut f kept ql ctxs gtxs = do
-      rtxs' <- selectAndMutate f ctxs
+      rtxs' <- selectAndMutate pick f ctxs
       k <- getRandomR (0, ql - 1)
       pure . take ql $ take k gtxs ++ map kept rtxs'
-getCorpusMutation _ RandomSplice = selectAndCombine spliceAtRandom
-getCorpusMutation _ RandomInterleave = selectAndCombine interleaveAtRandom
+getCorpusMutationWith pick _ RandomSplice = selectAndCombine pick spliceAtRandom
+getCorpusMutationWith pick _ RandomInterleave = selectAndCombine pick interleaveAtRandom
 
 seqMutatorsStateful
   :: MonadRandom m

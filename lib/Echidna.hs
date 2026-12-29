@@ -162,7 +162,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
                      (returnTypes contracts)
                      nonViewPureSigs
                      (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap))
-           { medusaStart, smallSteps = campaignConf.smallSteps, knownAddresses = campaignConf.knownAddresses } :: GenDict
+           { medusaStart, smallSteps = campaignConf.smallSteps, knownAddresses = campaignConf.knownAddresses, fairCorpus = campaignConf.fairCorpus } :: GenDict
   pure (vm, env, dict)
 
 -- | What to say when no contract has the hash of its sources in its metadata. A

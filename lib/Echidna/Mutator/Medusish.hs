@@ -48,11 +48,14 @@ pickStrategy freshShare = do
 -- | The places of a sequence of this length, and whether the values of its
 -- kept calls get changed.
 medusishBase :: MonadRandom m => Double -> Int -> Corpus -> m ([Slot], Bool)
-medusishBase freshShare seqLen corpus = do
+medusishBase = medusishBaseWith selectFromCorpus
+
+medusishBaseWith :: MonadRandom m => (Corpus -> m [Tx]) -> Double -> Int -> Corpus -> m ([Slot], Bool)
+medusishBaseWith pick freshShare seqLen corpus = do
   picked <- if null corpus then pure Nothing else pickStrategy freshShare
   case picked of
     Nothing -> pure (replicate seqLen Fresh, False)
-    Just (strategy, changed) -> (, changed) <$> arrange strategy seqLen (selectFromCorpus corpus)
+    Just (strategy, changed) -> (, changed) <$> arrange strategy seqLen (pick corpus)
 
 -- | The first call of a sequence, never in the block of the deployment: at least
 -- one second and one block later (fuzzing/calls/call_sequence_execution.go:90-110).

@@ -48,8 +48,8 @@ import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
-import Echidna.Mutator.Corpus (getCorpusMutation, selectEntry, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
-import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase)
+import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
 import Echidna.Shrink (shrinkTest)
@@ -458,7 +458,11 @@ chooseStart = do
   onlyFresh <- (<= own.freshShare) <$> getRandom
   if atSetUp then begin Nothing [] own { corpus = Set.filter (null . wayTo) own.corpus } AfterSetUp
   else if onlyFresh || null own.corpus then withoutCorpus else do
-    way <- wayTo <$> selectEntry own.corpus
+    fair <- asks (.cfg.campaignConf.fairCorpus)
+    let pickStart | not fair = selectEntry
+                  | isMedusish kind = selectEntryUniform
+                  | otherwise = selectEntryByRank
+    way <- wayTo <$> pickStart own.corpus
     let (start, between) = nearest pool way
         fromThere entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 way)
         material = Material { corpus = Set.filter fromThere own.corpus, freshShare = 0, room = own.room - length between }
@@ -616,7 +620,9 @@ genStandardSeq material deployedContracts = do
        cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
                               else seqMutatorsStateful (fromConsts mutConsts)
        -- Fetch the mutator
-       let mut = getCorpusMutation env.cfg.campaignConf.smallSteps cmut
+       let mut = if env.cfg.campaignConf.fairCorpus
+                   then getCorpusMutationWith (fmap snd . selectEntryByRank) env.cfg.campaignConf.smallSteps cmut
+                   else getCorpusMutation env.cfg.campaignConf.smallSteps cmut
        onlyFresh <- if material.freshShare > 0 then (<= material.freshShare) <$> getRandom else pure False
        if null material.corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
@@ -631,7 +637,9 @@ genMedusishSeq
 genMedusishSeq material deployedContracts = do
   env <- ask
   rules <- gets (.rules)
-  (slots, changed) <- medusishBase material.freshShare material.room material.corpus
+  (slots, changed) <- if env.cfg.campaignConf.fairCorpus
+    then medusishBaseWith (fmap snd . selectEntryUniform) material.freshShare material.room material.corpus
+    else medusishBase material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts >>= withStoredValue
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx

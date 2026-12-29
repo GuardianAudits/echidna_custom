@@ -68,6 +68,9 @@ smallSteps: false
 #knownAddresses: medusish workers take addresses from the contracts and senders of the run and
 # not from every number in the sources, and never completely random ones
 knownAddresses: false
+#fairCorpus: avoid starving early corpus entries (uniform for medusish, rank-weighted
+# for echidna), merge wholeCalls per signature, and cap learned dictionary entries per type
+fairCorpus: false
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null

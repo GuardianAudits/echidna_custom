@@ -204,6 +204,8 @@ data CampaignConf = CampaignConf
     -- ^ Whether workers without a core also change numbers by a little, see 'Echidna.ABI.mutateNum'
   , knownAddresses :: Bool
     -- ^ Whether medusish workers take addresses as 'Echidna.ABI.knownAddresses' says
+  , fairCorpus :: Bool
+    -- ^ Avoid starving early corpus entries and keep worker dictionaries bounded
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none

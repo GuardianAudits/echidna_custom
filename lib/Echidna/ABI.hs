@@ -146,6 +146,8 @@ data GenDict = GenDict
   , knownAddresses :: !Bool
     -- ^ With 'MedusaValues': three of four addresses are ones that the run knows, the
     -- others one of 'pregenAdds', and numbers of the sources are no addresses
+  , fairCorpus :: !Bool
+    -- ^ Merge wholeCalls per signature up to a cap, and bound learned dictionary entries per type
   , smallSteps :: !Bool
     -- ^ Whether half of the changed numbers move by a little only, see 'mutateNum'
   }
@@ -165,9 +167,16 @@ hashMapBy
   -> Map k (Set a)
 hashMapBy f = Map.fromListWith Set.union . fmap (\v -> (f v, Set.singleton v)) . Set.toList
 
+maxWholeCalls :: Int
+maxWholeCalls = 64
+
 gaddCalls :: Set SolCall -> GenDict -> GenDict
-gaddCalls calls dict =
-  dict { wholeCalls = dict.wholeCalls <> hashMapBy (fmap $ fmap abiValueType) calls }
+gaddCalls calls dict
+  | dict.fairCorpus = dict { wholeCalls = Map.unionWith merge dict.wholeCalls added }
+  | otherwise = dict { wholeCalls = dict.wholeCalls <> added }
+  where
+    added = hashMapBy (fmap $ fmap abiValueType) calls
+    merge old new = if Set.size old >= maxWholeCalls then old else Set.union old new
 
 -- | Construct a 'GenDict' from some dictionaries, a 'Float', a default seed,
 -- and a typing rule for return values
@@ -197,6 +206,7 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , integers = Set.empty
   , medusaStart = MedusaStart Set.empty Set.empty
   , knownAddresses = False
+  , fairCorpus = False
   , smallSteps = False
   }
   where known = hashMapBy abiValueType abiValues
@@ -247,7 +257,8 @@ learnValues found dict
       MedusaValues -> known <> signedNumbers values
     useful = Map.filterWithKey (\t _ -> isUseful dict t) found
     recent = Map.unionWith Set.union dict.recent useful
-    (full, rest) = Map.partition ((> maxRecent) . Set.size) recent
+    limit = if dict.fairCorpus then maxRecentFair else maxRecent
+    (full, rest) = Map.partition ((> limit) . Set.size) recent
     source = Map.intersection dict.sourceConstants full
     constants = Map.unionWith Set.union source full
       <> Map.unionWith Set.union dict.constants useful
@@ -278,6 +289,9 @@ isNumber = \case
 
 maxRecent :: Int
 maxRecent = 20000
+
+maxRecentFair :: Int
+maxRecentFair = 64
 
 mkDictValues :: Set AbiValue -> Set W256
 mkDictValues =
