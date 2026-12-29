@@ -227,6 +227,7 @@ callseqWith coreRun origin publishState vm choices = do
   keptRef <- liftIO $ newIORef []
   findStateRef <- liftIO $ newIORef Nothing
   realNewRef <- liftIO $ newIORef False
+  breakStateRef <- liftIO $ newIORef Nothing
   rules <- gets (.rules)
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
@@ -279,7 +280,10 @@ callseqWith coreRun origin publishState vm choices = do
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
   -- a sequence of the corpus runs whole: what it reached before, it has to reach again
   let endAtFailure = rules.endAtFailure && not isReplaying
-  (results, vm', eventDiffs) <- local ownDisputes $ evalSeq publishState endAtFailure vm0 (start, before)
+  let onNewBreak callsAt vmAt = when (conf.contractInteractions && not isReplaying && not (null callsAt)) $ do
+        valsAt <- gets (.storedValues)
+        liftIO $ writeIORef breakStateRef $ Just (callsAt, valsAt, vmAt)
+  (results, vm', eventDiffs) <- local ownDisputes $ evalSeqWithBreak onNewBreak publishState endAtFailure vm0 (start, before)
     (if isJust checked then kept else run) (maybe (pure (0, 0)) (.timeLeft) coreRun) choices
   let made = fst <$> results
       ran = before <> made
@@ -330,7 +334,7 @@ callseqWith coreRun origin publishState vm choices = do
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     realNew <- liftIO $ readIORef realNewRef
     nseqs <- gets (.ncallseqs)
-    when (realNew && conf.contractInteractions && not isReplaying && nseqs > 200) $ do
+    when (realNew && conf.contractInteractions && not isReplaying && nseqs > 500) $ do
       isGlobalNew <- liftIO $ atomicModifyIORef' env.lastSharedPoints $ \prev ->
         if points > prev then (points, True) else (prev, False)
       when isGlobalNew $ do
@@ -360,6 +364,26 @@ callseqWith coreRun origin publishState vm choices = do
     -- Broadcast new coverage to other agents (e.g. Symbolic)
     workerId <- gets (.workerId)
     liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points inCorpus isReplaying)))
+
+  -- Whenever a test fails for the first time, share that exact state & sequence across deep cores
+  -- so all workers immediately swarm the bug-producing state for sibling bugs.
+  when (conf.contractInteractions && not isReplaying) $ liftIO (readIORef breakStateRef) >>= \case
+    Nothing -> pure ()
+    Just (bCalls, bVals, bVm) -> do
+      kind <- gets (.core)
+      liftIO $ leaveStart env kind way bCalls bVals bVm
+      let after = afterStart bCalls
+          targets = [ k | k <- [EchidnaDeep, MedusishDeep], Map.member k env.otherCorpora || k == EchidnaDeep ]
+      unless (null after) $ forM_ targets $ \target -> do
+        let ref = corpusFor env target
+        curCorp <- liftIO $ readIORef ref
+        let w = case Set.lookupMax curCorp of
+                  Just (mx, _) -> mx + 1
+                  Nothing      -> 1
+            !entry = force (w, after)
+        unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
+          (pool { beginnings = MapStrict.insert (target, entry) way pool.beginnings } :: StartPool, ())
+        liftIO $ atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
 
   -- Unless it was done after each call, we now try to parse the return values as
   -- solidity constants, and add them to 'GenDict', together with the new addresses
@@ -728,7 +752,20 @@ evalSeq
   -> IO (W256, W256) -- ^ 'timeLeft'
   -> [m (Maybe Tx)]
   -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
-evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 start (reverse before) Map.empty where
+evalSeq = evalSeqWithBreak (\_ _ -> pure ())
+
+evalSeqWithBreak
+  :: (MonadIO m, MonadThrow m, MonadRandom m, MonadReader Env m, MonadState WorkerState m)
+  => ([Tx] -> VM Concrete -> m ()) -- ^ Called when a test fails for the first time
+  -> m () -- ^ Publish the current worker state
+  -> Bool -- ^ Whether the sequence ends where a test fails that never did for this kind of worker
+  -> VM Concrete -- ^ after setUp
+  -> (VM Concrete, [Tx]) -- ^ Where the sequence begins, and the calls that led there
+  -> (VM Concrete -> Tx -> m (result, VM Concrete))
+  -> IO (W256, W256) -- ^ 'timeLeft'
+  -> [m (Maybe Tx)]
+  -> m ([(Tx, result)], VM Concrete, Map AbiType (Set AbiValue))
+evalSeqWithBreak onBreak publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 start (reverse before) Map.empty where
   go made vm executedSoFar eventDiffs choices = do
     -- NOTE: we do reverse here because we build up this list by prepending,
     -- see the last line of this function.
@@ -763,12 +800,14 @@ evalSeq publishState endAtFailure vm0 (start, before) execFunc timeLeft = go 0 s
           | asBefore = pure False
           | otherwise = askInvariants vm0 vm executedSoFar
     failedWhenAsked <- if due then askNow else pure False
+    when (or failedInCall || failedWhenAsked) $ onBreak (reverse executedSoFar) vm
     modify' $ \workerState -> workerState { ncalls = workerState.ncalls + 1 }
     publishState
     chosen <- if endAtFailure && (or failedInCall || failedWhenAsked) then pure Nothing else maybe (pure Nothing) fst (List.uncons choices)
     case chosen of
       Nothing -> do
-        when (isJust interval && not due) $ void askNow
+        endFailed <- if isJust interval && not due then askNow else pure False
+        when endFailed $ onBreak (reverse executedSoFar) vm
         pure ([], resetTxTransientState vm, eventDiffs)
       Just tx -> do
         (result, vm') <- execFunc vm tx

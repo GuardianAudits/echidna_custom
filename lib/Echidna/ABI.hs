@@ -262,7 +262,8 @@ getRandomUintLog n | n <= 0 = pure 0
 genActiveAddress :: MonadRandom m => GenDict -> m AbiValue
 genActiveAddress dict = do
   r <- getRandom :: MonadRandom m => m Float
-  if r < 0.55 && not (null dict.activeAddrs)
+  let pActive = min 0.55 (0.08 * fromIntegral (length dict.activeAddrs))
+  if r < pActive && not (null dict.activeAddrs)
     then rElem $ NE.fromList dict.activeAddrs
     else if r < 0.95
       then case Map.lookup AbiAddressType dict.constants of
@@ -327,7 +328,7 @@ maxRecent :: Int
 maxRecent = 20000
 
 maxRecentFair :: Int
-maxRecentFair = 64
+maxRecentFair = 128
 
 mkDictValues :: Set AbiValue -> Set W256
 mkDictValues =
@@ -711,7 +712,7 @@ medusaValue dict = \case
 medusaInt :: MonadRandom m => GenDict -> Maybe Integer -> Bool -> Int -> m Integer
 medusaInt dict start signed bits = do
   random <- withChance 0.5 -- fuzzer.go:890
-  if random then (if dict.activeContracts && not signed then join (Random.weighted [(getRandomR (lowest, highest), 1), (getRandomUintLog bits, 3)]) else getRandomR (lowest, highest)) else do
+  if random then (if dict.activeContracts && not signed then join (Random.weighted [(getRandomR (lowest, highest), 1), (getRandomUintLog bits, 2)]) else getRandomR (lowest, highest)) else do
     value <- wrap <$> maybe known pure start
     steps <- if dict.arithmetic then getRandomR (0, 1 :: Int) else pure 0 -- fuzzer.go:887-888
     if steps == 0 then pure value else do
