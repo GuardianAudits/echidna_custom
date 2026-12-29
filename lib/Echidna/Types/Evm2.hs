@@ -80,6 +80,8 @@ data Worker = Worker
   , wrote   :: IORef [W256]
     -- ^ The values that the last call wrote to the storage and that are not zero. Nothing
     -- after a call that reverted or that hevm made
+  , touched :: IORef [Addr]
+    -- ^ Accounts whose storage the last non-reverting call modified
   }
 
 -- | Which states a core wants to begin later runs at, by its own numbers.

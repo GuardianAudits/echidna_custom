@@ -38,7 +38,7 @@ import Echidna.ABI
 import Echidna.Cluster.Breaks (onlyFor, collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence, isOwnCall)
 import Echidna.Events (extractEventValues)
-import Echidna.Evm2 (noteCause, noteChecked, writtenBy)
+import Echidna.Evm2 (noteCause, noteChecked, touchedBy, writtenBy)
 import Echidna.Exec
 import Echidna.FoundBy (noteFound, stillLooks)
 import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
@@ -225,6 +225,7 @@ callseqWith coreRun origin publishState vm choices = do
   ranRef <- liftIO $ newIORef $ reverse before
   -- with 'UpToFinding' the calls up to the last one that found something
   keptRef <- liftIO $ newIORef []
+  findStateRef <- liftIO $ newIORef Nothing
   rules <- gets (.rules)
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
@@ -255,6 +256,11 @@ callseqWith coreRun origin publishState vm choices = do
       (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
       when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
       when (isJust env.starts) noteStored
+      when conf.activeContracts noteTouched
+      when (new && conf.activeContracts) $ do
+        callsAt <- liftIO $ reverse <$> readIORef ranRef
+        valsAt <- gets (.storedValues)
+        liftIO $ writeIORef findStateRef $ Just (callsAt, valsAt, snd r)
       when (rules.keep == UpToFinding && new && maybe True (\cluster -> isReplaying || isOwnCall cluster tx) env.cluster) $ do
         calls <- liftIO $ reverse <$> readIORef ranRef
         keepSequenceFrom way $ afterStart calls
@@ -314,7 +320,9 @@ callseqWith coreRun origin publishState vm choices = do
       AllCalls -> ran <$ keepSequenceFrom way (afterStart ran)
       UpToFinding -> liftIO $ readIORef keptRef
     values <- gets (.storedValues)
-    liftIO $ leaveStart env kind way ran values vm'
+    savedAt <- if conf.activeContracts then liftIO (readIORef findStateRef) else pure Nothing
+    let (startCalls, startVals, startVm) = fromMaybe (ran, values, vm') savedAt
+    liftIO $ leaveStart env kind way startCalls startVals startVm
     newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
@@ -337,7 +345,7 @@ callseqWith coreRun origin publishState vm choices = do
     learn $ Map.unionsWith Set.union
       [returnValues results dictBefore.rTypes, eventDiffs, newAddresses vm vm']
   when (rules.valuesLive == OneSequence) $
-    modify' $ \workerState -> workerState { genDict = dictBefore }
+    modify' $ \workerState -> workerState { genDict = dictBefore { activeAddrs = workerState.genDict.activeAddrs } }
 
   -- Evaluated here: a count that nobody reads until the end would keep the state of the
   -- worker after each sequence, with its dictionary
@@ -464,6 +472,15 @@ noteStored = asks (.evm2) >>= mapM_ (\evm2 -> do
   -- each value once, at the place of its last write
   unless (null new) $ modify' $ \worker ->
     (worker { storedValues = force $ take maxStored $ new <> filter (`notElem` new) worker.storedValues } :: WorkerState))
+
+-- | Remember which contracts the last non-reverting call wrote storage to.
+noteTouched :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m ()
+noteTouched = asks (.evm2) >>= mapM_ (\evm2 -> do
+  slot <- gets (.covSlot)
+  touched <- liftIO $ touchedBy evm2 slot
+  let addrs = [ AbiAddress a | a <- touched, a /= forceAddr cheatCode ]
+  unless (null addrs) $ modify' $ \worker ->
+    (worker { genDict = noteActiveAddrs addrs worker.genDict } :: WorkerState))
 
 -- | So many values of the storage are remembered. The chance to pick the right one falls
 -- with their number, and an early one is lost when there are too few.

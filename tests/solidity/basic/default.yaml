@@ -71,6 +71,8 @@ knownAddresses: false
 #fairCorpus: avoid starving early corpus entries (uniform for medusish, rank-weighted
 # for echidna), merge wholeCalls per signature, and cap learned dictionary entries per type
 fairCorpus: false
+#activeContracts: prioritize storage-active contracts as address args, add log-scale uints, and save pool state at the finding call
+activeContracts: false
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null

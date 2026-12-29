@@ -157,6 +157,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "smallSteps" ..!= False
         <*> v ..:? "knownAddresses" ..!= False
         <*> v ..:? "fairCorpus" ..!= False
+        <*> v ..:? "activeContracts" ..!= False
         <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
         <*> v ..:? "foundryInvariantReverts" ..!= False

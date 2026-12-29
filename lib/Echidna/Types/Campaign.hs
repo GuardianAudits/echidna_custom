@@ -206,6 +206,8 @@ data CampaignConf = CampaignConf
     -- ^ Whether medusish workers take addresses as 'Echidna.ABI.knownAddresses' says
   , fairCorpus :: Bool
     -- ^ Avoid starving early corpus entries and keep worker dictionaries bounded
+  , activeContracts :: Bool
+    -- ^ Prioritize contracts with recent storage writes, log-scale uints, and save pool state at find
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none

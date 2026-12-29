@@ -37,7 +37,7 @@ import EVM.Types (VM(..), VMType(Concrete), Expr(..), EType(..), Contract)
 import qualified EVM.Types as EVM
 
 import EVM.ABI (AbiType(AbiAddressType), AbiValue(..))
-import Echidna.ABI (GenDict(..), dictFor, withAddresses)
+import Echidna.ABI (GenDict(..), dictFor, noteActiveAddrs, withAddresses)
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
@@ -267,11 +267,12 @@ fuzzerLoop foundry callback vm testLimit bus = do
   knowingContractsOf Nothing sequenceOf = sequenceOf
   knowingContractsOf (Just saved) sequenceOf = do
     before <- gets (Map.lookup AbiAddressType . (.genDict.constants))
+    beforeActive <- gets (.genDict.activeAddrs)
     let created = Set.fromList $ AbiAddress . forceAddr <$> Map.keys (saved.state.env.contracts `Map.difference` vm.env.contracts)
         change f = modify' $ \worker -> (worker { genDict = f worker.genDict } :: WorkerState)
-    change $ withAddresses created
+    change $ (if null created then id else noteActiveAddrs (Set.toList created)) . withAddresses created
     sequenceOf
-    change $ \dict -> dict { constants = Map.alter (const before) AbiAddressType dict.constants }
+    change $ \dict -> dict { constants = Map.alter (const before) AbiAddressType dict.constants, activeAddrs = beforeActive }
 
   checkMessages = do
      -- Non-blocking read

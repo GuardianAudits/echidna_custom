@@ -12,7 +12,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy as BSLazy (toStrict)
 import Data.DoubleWord (Int256, Word256)
 import Data.Foldable (toList)
-import Data.List (intercalate)
+import Data.List (intercalate, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Data.Map (Map)
@@ -148,6 +148,10 @@ data GenDict = GenDict
     -- others one of 'pregenAdds', and numbers of the sources are no addresses
   , fairCorpus :: !Bool
     -- ^ Merge wholeCalls per signature up to a cap, and bound learned dictionary entries per type
+  , activeContracts :: !Bool
+    -- ^ Prioritize recently storage-active contracts for address args and add log-scale uints
+  , activeAddrs :: ![AbiValue]
+    -- ^ Small LRU list of contracts whose storage was recently modified
   , smallSteps :: !Bool
     -- ^ Whether half of the changed numbers move by a little only, see 'mutateNum'
   }
@@ -207,6 +211,8 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , medusaStart = MedusaStart Set.empty Set.empty
   , knownAddresses = False
   , fairCorpus = False
+  , activeContracts = False
+  , activeAddrs = []
   , smallSteps = False
   }
   where known = hashMapBy abiValueType abiValues
@@ -233,6 +239,34 @@ neededTypes callbacks fuzzed
 withAddresses :: Set AbiValue -> GenDict -> GenDict
 withAddresses addresses dict = dict { constants = Map.insert AbiAddressType (addresses <> atStart) dict.constants }
   where atStart = Map.findWithDefault Set.empty AbiAddressType dict.sourceConstants
+
+maxActiveAddrs :: Int
+maxActiveAddrs = 16
+
+-- | Prepend recently storage-active contract addresses to the small LRU list.
+noteActiveAddrs :: [AbiValue] -> GenDict -> GenDict
+noteActiveAddrs [] dict = dict
+noteActiveAddrs addrs dict = dict { activeAddrs = take maxActiveAddrs $ fresh <> filter (`notElem` fresh) dict.activeAddrs }
+  where fresh = nub addrs
+
+-- | Log-scale (bit-length uniform) unsigned integer in [0, 2^n - 1].
+getRandomUintLog :: MonadRandom m => Int -> m Integer
+getRandomUintLog n | n <= 0 = pure 0
+                   | otherwise = do
+                       k <- getRandomR (1, n)
+                       getRandomR (0, (2 ^ k) - 1)
+
+-- | Pick an address favoring recently storage-active contracts when enabled.
+genActiveAddress :: MonadRandom m => GenDict -> m AbiValue
+genActiveAddress dict = do
+  r <- getRandom :: MonadRandom m => m Float
+  if r < 0.40 && not (null dict.activeAddrs)
+    then rElem $ NE.fromList dict.activeAddrs
+    else if r < 0.75
+      then case Map.lookup AbiAddressType dict.constants of
+        Just known | not (null known) -> rElem' known
+        _ -> rElem $ NE.fromList pregenAbiAdds
+      else rElem $ NE.fromList pregenAbiAdds
 
 -- | Add values from return data and events, which have to be evaluated already.
 -- A type with more than 'maxRecent' new values forgets the ones before them,
@@ -530,7 +564,7 @@ genAbiValueM genDict = genAbiValueM' genDict "" 0
 genAbiValueM' :: MonadRandom m => GenDict -> Text -> Int -> AbiType -> m AbiValue
 genAbiValueM' genDict funcName depth t =
   let go = \case
-        AbiUIntType n         -> fixAbiUInt n . fromInteger <$> getRandomUint n
+        AbiUIntType n         -> fixAbiUInt n . fromInteger <$> (if genDict.activeContracts then join (Random.weighted [(getRandomUint n, 1), (getRandomUintLog n, 1)]) else getRandomUint n)
         AbiIntType n          -> fixAbiInt n . fromInteger <$> getRandomInt n
         AbiAddressType        -> rElem $ NE.fromList pregenAbiAdds
         AbiBoolType           -> AbiBool <$> getRandom
@@ -560,7 +594,8 @@ genAbiValueM' genDict funcName depth t =
                                              <*> (FunctionSelector <$> getRandom)
   in case genDict.valueRule of
     MedusaValues | Just value <- medusaValue genDict t -> value
-    _ | AbiAddressType <- t -> genWithDict genDict { pSynthA = genDict.pKnownAddress } genDict.constants go t
+    _ | AbiAddressType <- t, genDict.activeContracts, not (null genDict.activeAddrs) -> genActiveAddress genDict
+      | AbiAddressType <- t -> genWithDict genDict { pSynthA = genDict.pKnownAddress } genDict.constants go t
       | otherwise -> genWithDict genDict genDict.constants go t
 
 -- | Given a 'SolSignature', generate a random 'SolCall' with that signature,
@@ -637,6 +672,7 @@ medusaValue :: MonadRandom m => GenDict -> AbiType -> Maybe (m AbiValue)
 medusaValue dict = \case
   AbiUIntType n  -> Just $ AbiUInt n . fromInteger <$> medusaInt dict Nothing False n
   AbiIntType n   -> Just $ AbiInt n . fromInteger <$> medusaInt dict Nothing True n
+  AbiAddressType | dict.activeContracts, not (null dict.activeAddrs) -> Just $ genActiveAddress dict
   AbiAddressType | dict.knownAddresses -> Just $ do
     fromRun <- withChance 0.75
     case Map.lookup AbiAddressType dict.constants of
@@ -658,7 +694,7 @@ medusaValue dict = \case
 medusaInt :: MonadRandom m => GenDict -> Maybe Integer -> Bool -> Int -> m Integer
 medusaInt dict start signed bits = do
   random <- withChance 0.5 -- fuzzer.go:890
-  if random then getRandomR (lowest, highest) else do
+  if random then (if dict.activeContracts && not signed then join (Random.weighted [(getRandomR (lowest, highest), 1), (getRandomUintLog bits, 1)]) else getRandomR (lowest, highest)) else do
     value <- wrap <$> maybe known pure start
     steps <- if dict.arithmetic then getRandomR (0, 1 :: Int) else pure 0 -- fuzzer.go:887-888
     if steps == 0 then pure value else do
