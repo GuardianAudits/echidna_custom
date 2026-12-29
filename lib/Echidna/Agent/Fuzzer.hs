@@ -473,8 +473,17 @@ chooseStart = do
   share <- asks (.cfg.campaignConf.fromSetUp)
   -- without the setting no dice are thrown
   atSetUp <- if share > 0 then (< share) <$> getRandom else pure False
+  interOn <- asks (.cfg.campaignConf.contractInteractions)
+  let aliveFrontier = mapMaybe (`Map.lookup` pool.states) pool.frontier
+  useFrontier <- if interOn && not (null aliveFrontier) then (< (0.20 :: Float)) <$> getRandom else pure False
   onlyFresh <- (<= own.freshShare) <$> getRandom
   if atSetUp then begin Nothing [] own { corpus = Set.filter (null . wayTo) own.corpus } AfterSetUp
+  else if useFrontier then do
+    pickNewest <- getRandom :: MonadRandom m => m Bool
+    saved <- if pickNewest then pure (head aliveFrontier) else rElem (NE.fromList aliveFrontier)
+    let fromSaved entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 saved.way)
+        material = Material { corpus = Set.filter fromSaved own.corpus, freshShare = 0.25, room = own.room }
+    begin (Just saved) [] material OwnState
   else if onlyFresh || null own.corpus then withoutCorpus else do
     fair <- asks (.cfg.campaignConf.fairCorpus)
     inter <- asks (.cfg.campaignConf.contractInteractions)

@@ -53,7 +53,7 @@ import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), Values
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addState)
+import Echidna.Types.SavedState (Link(..), addFrontierState, SavedState(..), StartPool(..), addState)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
@@ -338,6 +338,9 @@ callseqWith coreRun origin publishState vm choices = do
       isGlobalNew <- liftIO $ atomicModifyIORef' env.lastSharedPoints $ \prev ->
         if points > prev then (points, True) else (prev, False)
       when isGlobalNew $ do
+        savedAt <- if conf.activeContracts then liftIO (readIORef findStateRef) else pure Nothing
+        let (fCalls, fVals, fVm) = fromMaybe (ran, values, vm') savedAt
+        liftIO $ leaveFrontierStart env kind way fCalls fVals fVm
         let after = afterStart inCorpus
             targets = [ k | k <- [EchidnaDeep, MedusishDeep], k /= kind, Map.member k env.otherCorpora || k == EchidnaDeep ]
         unless (null after) $ forM_ targets $ \other -> do
@@ -371,7 +374,7 @@ callseqWith coreRun origin publishState vm choices = do
     Nothing -> pure ()
     Just (bCalls, bVals, bVm) -> do
       kind <- gets (.core)
-      liftIO $ leaveStart env kind way bCalls bVals bVm
+      liftIO $ leaveFrontierStart env kind way bCalls bVals bVm
       let after = afterStart bCalls
           targets = [ k | k <- [EchidnaDeep, MedusishDeep], Map.member k env.otherCorpora || k == EchidnaDeep ]
       unless (null after) $ forM_ targets $ \target -> do
@@ -618,7 +621,15 @@ withStoredValue tx = do
 -- | Let the workers of 'isDeep' kinds begin at the state that these calls led to from setUp
 -- on, the first of them by this way through the pool.
 leaveStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
-leaveStart env kind way txs storedValues vm = forM_ env.starts $ \starts ->
+leaveStart = leaveStartWith addState
+
+leaveFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveFrontierStart = leaveStartWith addFrontierState
+
+leaveStartWith
+  :: (Int -> [Tx] -> SavedState -> StartPool -> StartPool)
+  -> Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveStartWith addFn env kind way txs storedValues vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
   when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
     -- evaluated, or the pool would keep the worker and the results of the calls
@@ -627,7 +638,7 @@ leaveStart env kind way txs storedValues vm = forM_ env.starts $ \starts ->
         !leftBy = Just $! kind
         !since = force $ drop (sum $ length . (.callsTo) <$> way) txs
     atomicModifyIORef' starts $ \pool ->
-      (addState env.cfg.campaignConf.startsKept since SavedState { state = end, calls, leftBy, storedValues, way, lastUse = 0 } pool, ())
+      (addFn env.cfg.campaignConf.startsKept since SavedState { state = end, calls, leftBy, storedValues, way, lastUse = 0 } pool, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.

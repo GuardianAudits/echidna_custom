@@ -47,19 +47,33 @@ data StartPool = StartPool
     -- the calls after that. Those that are missing here began after setUp
   , clock :: !Int
     -- ^ One further with every state that comes in and every sequence that begins at one
+  , frontier :: ![Int]
+    -- ^ Small LRU list of recent high-value frontier state IDs (first test failures & post-warmup new code)
   }
 
 emptyPool :: StartPool
-emptyPool = StartPool Map.empty Map.empty 0
+emptyPool = StartPool Map.empty Map.empty 0 []
 
 -- | Add a state to at most so many, with the calls made since the last one on its 'way'.
--- The one that nobody has begun at for the longest time leaves.
+-- The one that nobody has begun at for the longest time leaves (preferring non-frontier states).
 addState :: Int -> [Tx] -> SavedState -> StartPool -> StartPool
-addState most since saved pool = pool { states = if Map.size states > most then Map.delete unused states else states, clock = now }
+addState = addStateWith False
+
+-- | Same as 'addState', also pinning this state into the small 'frontier' launchpad.
+addFrontierState :: Int -> [Tx] -> SavedState -> StartPool -> StartPool
+addFrontierState = addStateWith True
+
+addStateWith :: Bool -> Int -> [Tx] -> SavedState -> StartPool -> StartPool
+addStateWith isFrontier most since saved pool =
+  pool { states = states', clock = now, frontier = filter (`Map.member` states') frontier' }
   where
   now = pool.clock + 1
   states = Map.insert now saved { way = Link now since : saved.way, lastUse = now } pool.states
-  unused = fst $ minimumBy (comparing $ (.lastUse) . snd) $ Map.toList states
+  frontier' = if isFrontier then take 6 (now : filter (/= now) pool.frontier) else pool.frontier
+  evictable = [ entry | entry@(k, _) <- Map.toList states, k `notElem` frontier' ]
+  candidates = if null evictable then Map.toList states else evictable
+  unused = fst $ minimumBy (comparing $ (.lastUse) . snd) candidates
+  states' = if Map.size states > most then Map.delete unused states else states
 
 -- | A sequence begins at this state.
 useState :: SavedState -> StartPool -> StartPool
