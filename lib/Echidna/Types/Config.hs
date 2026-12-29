@@ -34,6 +34,7 @@ import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
 import Echidna.Types.HevmQueue (HevmQueue)
 import Echidna.Types.InterWorker (Bus)
+import Echidna.Types.Signature (SolCall)
 import Echidna.Types.Solidity (SolConf)
 import Echidna.Types.Test (TestConf, EchidnaTest)
 import Echidna.Types.Tx (Tx, TxConf)
@@ -225,8 +226,10 @@ data Env = Env
     -- new to all. They fuzz with another corpus, which only the core has.
   , starts :: Maybe (IORef StartPool)
     -- ^ With workers of 'isDeep' kinds: states that kept sequences of all workers left
-  , seenInteractions :: IORef (Set (Text, Addr))
-    -- ^ Seen (function, active initial contract) storage-writing pairs when contractInteractions is on
+  , seenInteractions :: IORef (Set (CoreKind, Text, Addr))
+    -- ^ Seen (coreKind, function, active contract) storage-writing triples when contractInteractions is on
+  , sharedWholeCalls :: IORef (Set SolCall)
+    -- ^ Novel interaction calls shared across dictionary-filling workers
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
   , replayedCalls :: IORef (Map Tx Tx)
     -- ^ While the start corpus is replayed: the calls of what was kept, see

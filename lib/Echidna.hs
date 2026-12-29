@@ -242,6 +242,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
   contractNameCache <- newIORef mempty
   seenInteractions <- newIORef Set.empty
+  sharedWholeCalls <- newIORef Set.empty
   useColor <- hNowSupportsANSI stdout
   -- TODO put in real path
   let dapp = dappInfo "/" buildOutput
@@ -249,7 +250,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
       projectCode = mempty -- see 'prepareContract'
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, seenInteractions, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, seenInteractions, sharedWholeCalls, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor

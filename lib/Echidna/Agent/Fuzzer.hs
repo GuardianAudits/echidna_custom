@@ -18,7 +18,7 @@ import Control.Monad.IO.Class (MonadIO)
 import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
-import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
+import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef', newIORef)
 import Data.Functor ((<&>))
 import Data.Map (Map)
 import Data.List.NonEmpty (NonEmpty(..))
@@ -37,7 +37,7 @@ import EVM.Types (VM(..), VMType(Concrete), Expr(..), EType(..), Contract)
 import qualified EVM.Types as EVM
 
 import EVM.ABI (AbiType(AbiAddressType), AbiValue(..))
-import Echidna.ABI (GenDict(..), dictFor, noteActiveAddrs, withAddresses)
+import Echidna.ABI (GenDict(..), dictFor, gaddCalls, maxActiveAddrs, noteActiveAddrs, withAddresses)
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
@@ -48,7 +48,7 @@ import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
-import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
+import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
@@ -59,7 +59,7 @@ import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
-import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
+import Echidna.Types.Campaign (CoreNumbers(..), fillsDictionary, WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusReplayComplete, markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
@@ -254,13 +254,27 @@ fuzzerLoop foundry callback vm testLimit bus = do
     (kind, Just cluster) | not (isMedusish kind) -> clusterStep cluster callback vm ownSequence
     _ -> ownSequence
 
+  setUpAddrs = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
+
+  syncSharedWholeCalls = do
+    inter <- asks (.cfg.campaignConf.contractInteractions)
+    fills <- gets fillsDictionary
+    when (inter && fills) $ do
+      shared <- asks (.sharedWholeCalls) >>= liftIO . readIORef
+      unless (Set.null shared) $
+        modify' $ \worker -> (worker { genDict = gaddCalls shared worker.genDict } :: WorkerState)
+
   ownSequence = do
+    syncSharedWholeCalls
     deep <- gets (isDeep . (.core))
     (start, between, material) <- if deep then chooseStart else (Nothing, [],) <$> ownMaterial
     known <- asks (.cfg.campaignConf.knownAddresses)
     knowingContractsOf (if known then start else Nothing) $ do
       choices <- randseq material vm.env.contracts
       void $ callseqWith (Just $ beginningAt start) Generated callback vm $ map (fmap Just) $ map pure between <> choices
+    modify' $ \worker ->
+      let live = filter (`Set.member` setUpAddrs) worker.genDict.activeAddrs
+      in (worker { genDict = worker.genDict { activeAddrs = live } } :: WorkerState)
 
   -- A state of the pool can have contracts that came after setUp. Nobody told this worker their
   -- addresses, or it has forgotten them. It knows them while its sequence goes on from there.
@@ -272,7 +286,10 @@ fuzzerLoop foundry callback vm testLimit bus = do
         change f = modify' $ \worker -> (worker { genDict = f worker.genDict } :: WorkerState)
     change $ (if null created then id else noteActiveAddrs (Set.toList created)) . withAddresses created
     sequenceOf
-    change $ \dict -> dict { constants = Map.alter (const before) AbiAddressType dict.constants, activeAddrs = beforeActive }
+    change $ \dict ->
+      let kept = filter (`Set.member` setUpAddrs) dict.activeAddrs
+          merged = take maxActiveAddrs $ kept <> filter (`notElem` kept) beforeActive
+      in dict { constants = Map.alter (const before) AbiAddressType dict.constants, activeAddrs = merged }
 
   checkMessages = do
      -- Non-blocking read
@@ -460,9 +477,11 @@ chooseStart = do
   if atSetUp then begin Nothing [] own { corpus = Set.filter (null . wayTo) own.corpus } AfterSetUp
   else if onlyFresh || null own.corpus then withoutCorpus else do
     fair <- asks (.cfg.campaignConf.fairCorpus)
-    let pickStart | not fair = selectEntry
-                  | isMedusish kind = selectEntryUniform
-                  | otherwise = selectEntryByRank
+    inter <- asks (.cfg.campaignConf.contractInteractions)
+    let pickStart | fair && isMedusish kind = selectEntryUniform
+                  | fair = selectEntryByRank
+                  | inter = selectEntryHybrid
+                  | otherwise = selectEntry
     way <- wayTo <$> pickStart own.corpus
     let (start, between) = nearest pool way
         fromThere entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 way)
@@ -624,7 +643,9 @@ genStandardSeq material deployedContracts = do
        -- Fetch the mutator
        let mut = if env.cfg.campaignConf.fairCorpus
                    then getCorpusMutationWith (fmap snd . selectEntryByRank) env.cfg.campaignConf.smallSteps cmut
-                   else getCorpusMutation env.cfg.campaignConf.smallSteps cmut
+                   else if env.cfg.campaignConf.contractInteractions
+                     then getCorpusMutationWith (fmap snd . selectEntryHybrid) env.cfg.campaignConf.smallSteps cmut
+                     else getCorpusMutation env.cfg.campaignConf.smallSteps cmut
        let effFresh = if env.cfg.campaignConf.contractInteractions && not (isMedusish core) then min material.freshShare 0.10 else material.freshShare
        onlyFresh <- if effFresh > 0 then (<= effFresh) <$> getRandom else pure False
        if null material.corpus || onlyFresh
@@ -642,7 +663,9 @@ genMedusishSeq material deployedContracts = do
   rules <- gets (.rules)
   (slots, changed) <- if env.cfg.campaignConf.fairCorpus
     then medusishBaseWith (fmap snd . selectEntryUniform) material.freshShare material.room material.corpus
-    else medusishBase material.freshShare material.room material.corpus
+    else if env.cfg.campaignConf.contractInteractions
+      then medusishBaseWith (fmap snd . selectEntryHybrid) material.freshShare material.room material.corpus
+      else medusishBase material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts >>= withStoredValue
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx

@@ -260,9 +260,9 @@ getRandomUintLog n | n <= 0 = pure 0
 genActiveAddress :: MonadRandom m => GenDict -> m AbiValue
 genActiveAddress dict = do
   r <- getRandom :: MonadRandom m => m Float
-  if r < 0.40 && not (null dict.activeAddrs)
+  if r < 0.55 && not (null dict.activeAddrs)
     then rElem $ NE.fromList dict.activeAddrs
-    else if r < 0.75
+    else if r < 0.95
       then case Map.lookup AbiAddressType dict.constants of
         Just known | not (null known) -> rElem' known
         _ -> rElem $ NE.fromList pregenAbiAdds
@@ -529,6 +529,21 @@ mutateAbiCall smallSteps = traverse f
                   mv <- mutateAbiValue smallSteps $ xs !! k
                   return $ replaceAt mv xs k
 
+mutateAbiValueWith :: MonadRandom m => GenDict -> AbiValue -> m AbiValue
+mutateAbiValueWith dict = \case
+  AbiAddress x -> getRandomR (0, 6 :: Int) >>= \case
+    0 -> genActiveAddress dict
+    _ -> pure $ AbiAddress x
+  AbiTuple v -> AbiTuple <$> traverse (mutateAbiValueWith dict) v
+  v -> mutateAbiValue dict.smallSteps v
+
+mutateAbiCallWith :: MonadRandom m => GenDict -> SolCall -> m SolCall
+mutateAbiCallWith dict = traverse f
+  where f [] = pure []
+        f xs = do k <- getRandomR (0, length xs - 1)
+                  mv <- mutateAbiValueWith dict $ xs !! k
+                  return $ replaceAt mv xs k
+
 -- Generation, with dictionary
 
 -- | Given a generator taking an @a@ and returning a @b@ and a way to get @b@s associated with some
@@ -611,7 +626,7 @@ genAbiCallM genDict (name, types) = do
                              genDict.wholeCalls
                              (const ((name,) <$> genVals))
                              (name, types)
-      mutateAbiCall genDict.smallSteps solCall
+      if genDict.activeContracts then mutateAbiCallWith genDict solCall else mutateAbiCall genDict.smallSteps solCall
 
 -- | Given a list of 'SolSignature's, generate a random 'SolCall' for one,
 -- possibly with a dictionary.

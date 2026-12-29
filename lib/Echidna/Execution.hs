@@ -497,26 +497,39 @@ maxInteractionsPerFn = 16
 -- | Treat the first storage-writing call of a function targeting a live, initial deployed
 -- contract as a novel interaction (bounded globally and per function), recording it in
 -- wholeCalls and marking newCoverage so the sequence and state are kept.
+extractCallAddrs :: AbiValue -> [Addr]
+extractCallAddrs = \case
+  AbiAddress a        -> [a]
+  AbiArray _ _ vs     -> concatMap extractCallAddrs vs
+  AbiArrayDynamic _ vs -> concatMap extractCallAddrs vs
+  AbiTuple vs         -> concatMap extractCallAddrs vs
+  _                   -> []
+
 checkInteraction :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => Tx -> [Addr] -> m Bool
 checkInteraction _ [] = pure False
 checkInteraction tx _ = case tx.call of
   SolCall c@(name, args) -> do
+    core <- gets (.core)
     dict <- gets (.genDict)
-    let startAddrs = Map.findWithDefault Set.empty AbiAddressType dict.sourceConstants
-        active = dict.activeAddrs
-        targets = [ a | AbiAddress a <- args, AbiAddress a `elem` active, AbiAddress a `Set.member` startAddrs ]
+    let active = dict.activeAddrs
+        targets = [ a | a <- concatMap extractCallAddrs args, AbiAddress a `elem` active ]
     if null targets then pure False else do
       ref <- asks (.seenInteractions)
       added <- liftIO $ atomicModifyIORef' ref $ \seen ->
-        if Set.size seen >= maxSeenInteractions then (seen, False) else
-          let forFn = Set.size $ Set.filter ((== name) . fst) seen
-              fresh = [ (name, a) | a <- List.nub targets, (name, a) `Set.notMember` seen ]
-              takeN = max 0 $ min (maxSeenInteractions - Set.size seen) (maxInteractionsPerFn - forFn)
+        let forCore = Set.size $ Set.filter (\(k, _, _) -> k == core) seen
+        in if forCore >= maxSeenInteractions then (seen, False) else
+          let forFn = Set.size $ Set.filter (\(k, n, _) -> k == core && n == name) seen
+              fresh = [ (core, name, a) | a <- List.nub targets, (core, name, a) `Set.notMember` seen ]
+              takeN = max 0 $ min (maxSeenInteractions - forCore) (maxInteractionsPerFn - forFn)
               picked = take takeN fresh
           in if null picked then (seen, False) else (Set.union seen (Set.fromList picked), True)
-      when added $ modify' $ \ws ->
-        let dict' = if fillsDictionary ws then gaddCalls (Set.singleton c) ws.genDict else ws.genDict
-        in ws { newCoverage = True, genDict = dict' }
+      when added $ do
+        sharedRef <- asks (.sharedWholeCalls)
+        liftIO $ atomicModifyIORef' sharedRef $ \s ->
+          if Set.size s >= maxSeenInteractions then (s, ()) else (Set.insert c s, ())
+        modify' $ \ws ->
+          let dict' = if fillsDictionary ws then gaddCalls (Set.singleton c) ws.genDict else ws.genDict
+          in ws { newCoverage = True, genDict = dict' }
       pure added
   _ -> pure False
 

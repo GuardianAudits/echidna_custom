@@ -82,6 +82,12 @@ selectEntryUniform corpus = (`Set.elemAt` corpus) <$> getRandomR (0, Set.size co
 selectEntryByRank :: MonadRandom m => Corpus -> m (Int, [Tx])
 selectEntryByRank = weighted . zipWith (\r entry -> (entry, r)) [1..] . Set.toAscList
 
+-- | Hybrid pick: 85% recency-weighted (preserving frontier focus) + 15% uniform (preventing early starvation).
+selectEntryHybrid :: MonadRandom m => Corpus -> m (Int, [Tx])
+selectEntryHybrid corpus = do
+  r <- getRandomR (0 :: Int, 19)
+  if r < 3 then selectEntryUniform corpus else selectEntry corpus
+
 -- | Put a sequence together from the corpus and generated calls. These may
 -- still be actions that make a call, so the function turns a call of the
 -- corpus into the same.
