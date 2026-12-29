@@ -39,7 +39,8 @@ module Echidna.Foundry
   ) where
 
 import Control.Concurrent.MVar (newMVar)
-import Control.Exception (bracket, throwIO)
+import Control.DeepSeq (force)
+import Control.Exception (bracket, evaluate, throwIO)
 import UnliftIO.Exception (catchAny)
 import Control.Monad (foldM, forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
@@ -544,7 +545,8 @@ importSequence :: FoundryCore -> Maybe [Tx] -> IO (Either Text ())
 importSequence foundry txs = do
   taken <- withWords (list putCall $ fold calls) $ \p n ->
     fromCore foundry (c_coreImport foundry.core p n) (const $ (== 1) <$> word64)
-  pure $ if taken == Just True then Right () else Left whyNot
+  -- evaluated, or every answer would keep its sequence until the last file is read
+  if taken == Just True then pure (Right ()) else Left <$> evaluate (force whyNot)
   where
   calls = onlyCalls foundry.gone =<< txs
   whyNot = case (txs, calls) of
