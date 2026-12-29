@@ -155,6 +155,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "startsKept" ..!= 256
         <*> v ..:? "fromSetUp" ..!= 0.5
         <*> v ..:? "smallSteps" ..!= False
+        <*> v ..:? "knownAddresses" ..!= False
         <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1
         <*> v ..:? "foundryInvariantReverts" ..!= False

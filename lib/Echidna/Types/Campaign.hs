@@ -202,6 +202,8 @@ data CampaignConf = CampaignConf
     -- functions fail there for good, because an earlier call broke what they need
   , smallSteps :: Bool
     -- ^ Whether workers without a core also change numbers by a little, see 'Echidna.ABI.mutateNum'
+  , knownAddresses :: Bool
+    -- ^ Whether medusish workers take addresses as 'Echidna.ABI.knownAddresses' says
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none

@@ -150,8 +150,10 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
     medusaStart = MedusaStart
       { integers = ofSource.integers
       , others = Set.delete (AbiAddress $ forceAddr cheatCode) $
-          ofSource.others <> Set.map AbiAddress (Set.insert solConf.deployer solConf.sender) <> deployedAddresses
+          (if campaignConf.knownAddresses then Set.filter (not . isAddress) ofSource.others <> Set.filter isAddress constants else ofSource.others)
+            <> Set.map AbiAddress (Set.insert solConf.deployer solConf.sender) <> deployedAddresses
       }
+    isAddress = \case { AbiAddress _ -> True; _ -> False }
     dict = (mkGenDict env.cfg.campaignConf.dictFreq
                      -- make sure we don't use cheat codes to form fuzzing call sequences
                      (Set.delete (AbiAddress $ forceAddr cheatCode) constants)
@@ -160,7 +162,7 @@ prepareContract cfg solFiles buildOutput selectedContract seed = do
                      (returnTypes contracts)
                      nonViewPureSigs
                      (concatMap (concatMap toList) $ env.world.highSignatureMap : toList env.world.lowSignatureMap))
-           { medusaStart, smallSteps = campaignConf.smallSteps } :: GenDict
+           { medusaStart, smallSteps = campaignConf.smallSteps, knownAddresses = campaignConf.knownAddresses } :: GenDict
   pure (vm, env, dict)
 
 -- | What to say when no contract has the hash of its sources in its metadata. A

@@ -143,6 +143,9 @@ data GenDict = GenDict
   , medusaStart :: MedusaStart
     -- ^ What is in the dictionary at the start with 'MedusaValues', in place of
     -- 'sourceConstants'. Only read when a worker needs it: it can take all sources
+  , knownAddresses :: !Bool
+    -- ^ With 'MedusaValues': three of four addresses are ones that the run knows, the
+    -- others one of 'pregenAdds', and numbers of the sources are no addresses
   , smallSteps :: !Bool
     -- ^ Whether half of the changed numbers move by a little only, see 'mutateNum'
   }
@@ -193,6 +196,7 @@ mkGenDict mutationChance abiValues solCalls seed typingRule callbacks fuzzed = G
   , arithmetic = False
   , integers = Set.empty
   , medusaStart = MedusaStart Set.empty Set.empty
+  , knownAddresses = False
   , smallSteps = False
   }
   where known = hashMapBy abiValueType abiValues
@@ -614,6 +618,11 @@ medusaValue :: MonadRandom m => GenDict -> AbiType -> Maybe (m AbiValue)
 medusaValue dict = \case
   AbiUIntType n  -> Just $ AbiUInt n . fromInteger <$> medusaInt dict Nothing False n
   AbiIntType n   -> Just $ AbiInt n . fromInteger <$> medusaInt dict Nothing True n
+  AbiAddressType | dict.knownAddresses -> Just $ do
+    fromRun <- withChance 0.75
+    case Map.lookup AbiAddressType dict.constants of
+      Just known | fromRun && not (null known) -> rElem' known
+      _ -> rElem $ NE.fromList pregenAbiAdds
   AbiAddressType -> Just $ do
     -- generator_mutational.go:381-397, fuzzer.go:889
     random <- withChance 0.05
@@ -671,7 +680,8 @@ mutateCallMedusa dict = traverse (traverse change)
     AbiUInt n x -> rarely value $ AbiUInt n . fromInteger <$> changeInt (toInteger x) False n
     AbiInt n x -> rarely value $ AbiInt n . fromInteger <$> changeInt (toInteger x) True n
     -- not one of the dictionary, generator_mutational.go:400-407
-    AbiAddress _ -> rarely value randomAddress
+    AbiAddress _ | dict.knownAddresses, Just new <- medusaValue dict AbiAddressType -> rarely value new
+                 | otherwise -> rarely value randomAddress
     AbiBool _ -> rarely value $ AbiBool <$> getRandom
     -- of these each part is a value of its own
     AbiArray n t values -> AbiArray n t <$> traverse change values
