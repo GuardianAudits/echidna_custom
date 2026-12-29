@@ -153,7 +153,7 @@ instance FromJSON EConfigWithUsage where
         <*> v ..:? "cores" ..!= []
         <*> medusishRules
         <*> v ..:? "startsKept" ..!= 256
-        <*> v ..:? "fromSetUp" ..!= 0
+        <*> v ..:? "fromSetUp" ..!= 0.5
         <*> v ..:? "smallSteps" ..!= False
         <*> v ..:? "sourceNumbers"
         <*> v ..:? "foundryCheckInterval" ..!= 1

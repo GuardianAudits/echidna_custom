@@ -95,6 +95,11 @@ coreTests = testGroup "Kinds of workers"
       deep.campaignConf.cores @?= [Echidna, EchidnaDeep, Foundry]
       wrong "cores: [medusa]" "unknown kind of worker"
       wrong "switchesOff: [arithmetics]" "unknown rule"
+  , testCase "how many sequences of deep workers begin after setUp" $ do
+      forM_ [("", 0.5), ("fromSetUp: 0", 0), ("fromSetUp: 0.3", 0.3), ("fromSetUp: 1", 1)] $ \(yaml, wanted) ->
+        right yaml >>= \conf -> conf.campaignConf.fromSetUp @?= wanted
+      wrong "fromSetUp: 1.5" "fromSetUp"
+      wrong "fromSetUp: -0.1" "fromSetUp"
   , testCase "how many foundry workers use saved states" $ do
       forM_ [("", ShareOfWorkers 1), ("true", ShareOfWorkers 1), ("false", SoManyWorkers 0), ("3", SoManyWorkers 3), ("0.5", ShareOfWorkers 0.5), ("1", SoManyWorkers 1)] $ \(yaml, wanted) ->
         right ("foundrySavedStates: " <> yaml) >>= \conf -> conf.campaignConf.foundrySavedStates @?= wanted
@@ -261,6 +266,16 @@ coreTests = testGroup "Kinds of workers"
       let found = length . filter fst <$> ends
       assertBool ("too few of 7 seeds: " <> show found) $ all (>= 5) found
       assertBool "no sequence began at the state of a kept one" $ all (any $ (> 0) . snd) ends
+  , testCase "a set share of the sequences of a deep worker begins after setUp" $ when Evm2.available $
+      forM_ [EchidnaDeep, MedusishDeep] $ \kind -> do
+        let share fromSetUp = do
+              made <- prepareFile "cores/Ladder.sol" 1 "Ladder" FastEvm $ \conf ->
+                conf { cores = [kind], workers = Just 1, seqLen = 10, fromSetUp, testLimit = 20000, shrinkLimit = 0 }
+              ended <- stateAfter 0 made
+              pure (fromIntegral (Map.findWithDefault 0 AfterSetUp ended.beginnings) / fromIntegral (sum ended.beginnings) :: Double)
+        [none, half, whole] <- mapM share [0, 0.5, 1]
+        whole @?= 1
+        assertBool (show (kind, none, half)) $ half >= 0.45 && half < 1 && none < half
   , testCase "an echidna-deep worker takes known addresses more often" $ do
       let own = AbiAddress 0x1234
           dict = emptyDict { constants = Map.singleton AbiAddressType (Set.singleton own), pKnownAddress = 0.4 }

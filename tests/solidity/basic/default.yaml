@@ -59,6 +59,9 @@ sourceNumbers: null
 #startsKept: at how many states echidna-deep and medusish-deep workers can begin. The one that
 #was left alone for the longest time goes first
 startsKept: 256
+#fromSetUp: the share of the sequences of those workers that begin after setUp all the same,
+#0 to 1
+fromSetUp: 0.5
 #smallSteps: when an echidna worker changes a number, it moves it by up to the number
 #itself. With true every second time only by a little, 1 to 2^32, mostly far less
 smallSteps: false

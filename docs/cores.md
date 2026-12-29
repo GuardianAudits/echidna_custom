@@ -26,6 +26,9 @@ begin at a state that a kept sequence left. All kinds of workers leave such stat
 one of their sequences goes into the corpus. The pool has 256 of them (`startsKept`), and the
 one at which nobody began for the longest time leaves first.
 
+- Half of the sequences begin after `setUp` and take what was found from there (`fromSetUp`,
+  0 to 1). States wear out: an earlier call can have broken for good what a function needs.
+  The next two points are about the other half.
 - A sequence that takes calls from the corpus begins where these calls did when they were
   kept. Elsewhere they would mostly not reach again what they found. If that state has left
   the pool, the sequence begins at the nearest state on the way there and makes the calls in
