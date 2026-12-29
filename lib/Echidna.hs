@@ -218,6 +218,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   otherCorpora <- Map.fromList <$> sequence [ (kind,) <$> newIORef mempty | kind <- [minBound ..], kind /= Echidna ]
   starts <- if any isDeep cfg.campaignConf.cores then Just <$> newIORef emptyPool else pure Nothing
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
+  replayedCalls <- newIORef mempty
   -- One coverage slot per agent (fuzz workers and the optional symbolic
   -- worker) plus a trailing one for deployment-time coverage.
   coverageSlots <- V.generateM (getNWorkers cfg.campaignConf + 1) newCovSlot
@@ -245,7 +246,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
       projectCode = mempty -- see 'prepareContract'
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, initialCorpusReplayRef, testRefs, foundryInvariants, medusishInvariants, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor

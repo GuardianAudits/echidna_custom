@@ -1,10 +1,12 @@
 module Tests.Encoding (encodingJSONTests) where
 
+import Control.Monad (zipWithM)
 import Data.Aeson (encode, decode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.List (sortOn)
 import Data.Map qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (pack)
 import Data.Text qualified as T
 import Data.Vector qualified as V
@@ -12,6 +14,7 @@ import Data.Vector.Unboxed qualified as VU
 import System.Directory (createDirectory, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Mem.StableName (makeStableName)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit ((@?=), assertBool, testCase)
 import Test.Tasty.QuickCheck (Arbitrary(..), Gen, (===), chooseInt, chooseInteger, conjoin, oneof, property, testProperty, resize)
@@ -21,6 +24,7 @@ import EVM.Solidity (SourceCache(..))
 import EVM.Types (Addr, W256)
 
 import Echidna.ABI (abiCalldata, calldataLengthOf)
+import Echidna.Execution (shareCalls)
 import Echidna.Foundry (decodeExact)
 import Echidna.Output.Corpus (findTxs, loadTxs)
 import Echidna.Output.Source (CoverageSnapshot(..), coverageLineHits, ppCoveredCode)
@@ -100,4 +104,12 @@ encodingJSONTests =
           found <- mapM (\(file, readTxs) -> (file,) <$> readTxs) listed
           sortOn fst found @?= [("a.txt", Just txs), ("b.txt", Nothing), ("c.txt", Nothing)]
           (map fst <$> loadTxs dir) >>= (@?= ["a.txt"])
+    , testCase "calls that were replayed before are not kept twice" $ do
+        let call n = basicTx "f" [AbiUInt 256 n] 1 2 100 (0, 0)
+            asRead ns = fromMaybe [] $ decode $ encode $ call <$> ns
+            first = asRead [1, 2]
+            again = shareCalls (Map.fromList [ (tx, tx) | tx <- first ]) $ asRead [1, 2, 3]
+        again @?= map call [1, 2, 3]
+        same <- zipWithM (\a b -> (==) <$> (makeStableName $! a) <*> (makeStableName $! b)) first again
+        same @?= [True, True]
     ]

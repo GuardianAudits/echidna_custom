@@ -60,7 +60,7 @@ import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (CoreNumbers(..), WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
-import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, markInitialCorpusReplayWorkerComplete)
+import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusReplayComplete, markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
@@ -147,7 +147,10 @@ instance Agent FuzzerAgent where
                forM_ foundry noteNumbers
                maybe (replayCorpus callback vm) (replayAsRuns callback vm) foundry corpus
                unless (null corpus) $
-                 liftIO $ markInitialCorpusReplayWorkerComplete env.initialCorpusReplayRef
+                 liftIO $ do
+                   markInitialCorpusReplayWorkerComplete env.initialCorpusReplayRef
+                   done <- initialCorpusReplayComplete env.initialCorpusReplayRef
+                   when done $ writeIORef env.replayedCalls mempty
                workerChan <- liftIO $ atomically $ dupTChan bus
                fuzzerLoop foundry callback vm limit workerChan
 

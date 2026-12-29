@@ -73,8 +73,18 @@ replayCorpus
   -> VM Concrete -- ^ VM to start replaying from
   -> [(FilePath, IO (Maybe [Tx]))] -- ^ corpus to replay
   -> m ()
-replayCorpus publishState vm = replayCorpusWith vm $ \txSeq ->
-  void $ callseqWithStateFlush publishState vm txSeq True
+replayCorpus publishState vm = replayCorpusWith vm $ \txSeq -> do
+  ref <- asks (.replayedCalls)
+  known <- liftIO $ readIORef ref
+  let !shared = shareCalls known txSeq
+  (_, kept) <- callseqWithStateFlush publishState vm shared True
+  when kept $ liftIO $ atomicModifyIORef' ref $ \calls -> (List.foldl' (\have tx -> MapStrict.insertWith (\_ old -> old) tx tx have) calls shared, ())
+
+-- | The same calls, but those that are known already as the objects that are there. Workers
+-- of deep kinds save their sequences with the whole way from setUp, so most calls of a
+-- corpus stand in many files, and each file that is read makes them anew.
+shareCalls :: Map Tx Tx -> [Tx] -> [Tx]
+shareCalls known txs = force [ Map.findWithDefault tx tx known | tx <- txs ]
 
 -- | 'replayCorpus' with another way to run a sequence
 replayCorpusWith

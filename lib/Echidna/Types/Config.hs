@@ -36,7 +36,7 @@ import Echidna.Types.HevmQueue (HevmQueue)
 import Echidna.Types.InterWorker (Bus)
 import Echidna.Types.Solidity (SolConf)
 import Echidna.Types.Test (TestConf, EchidnaTest)
-import Echidna.Types.Tx (TxConf)
+import Echidna.Types.Tx (Tx, TxConf)
 import Echidna.Types.Worker (CampaignEvent)
 import Echidna.Types.World (World)
 
@@ -226,6 +226,9 @@ data Env = Env
   , starts :: Maybe (IORef StartPool)
     -- ^ With workers of 'isDeep' kinds: states that kept sequences of all workers left
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
+  , replayedCalls :: IORef (Map Tx Tx)
+    -- ^ While the start corpus is replayed: the calls of what was kept, see
+    -- 'Echidna.Execution.shareCalls'
 
   -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated
   -- once in 'mkEnv'; see 'CovSlot'.
