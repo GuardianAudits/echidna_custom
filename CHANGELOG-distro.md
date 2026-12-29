@@ -5,7 +5,7 @@ plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
 Without a `cluster` section or a `--cluster-...` option it fuzzes like that
 Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
-## Unreleased
+## 4.5.2.3
 
 ### Added
 
@@ -27,6 +27,10 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * A sequence whose failure hevm does not confirm is no longer thrown away. It is kept in the folder `unconfirmed` of the corpus folder, with a note that names the test, what each engine says and the first call that ends differently. So is every sequence that `engineCheck` finds `DIFFERENT`, and a break that fails for another reason in hevm. The folder is never loaded. See "Failures that only one engine sees" in [docs/cluster.md](docs/cluster.md)
 * `foundryMaxFuzzDictionaryValues`, `foundryMaxFuzzDictionaryAddresses` and `foundryMaxFuzzDictionaryLiterals`: how much each foundry worker remembers. The defaults are those of Foundry
 * Foundry workers play most of their sequences in Rust from the first call to the last. Only one with new coverage or a possible failure, or that evm2 cannot run, is played again call by call, and that one decides. Suites with cheap calls run up to twice as many. The results are those of `foundryRuns: step`, which plays all sequences call by call; `foundryRuns: both` compares the two ways. The totals at the end of the log count which sequences were played again and why
+* `echidna-deep` and `medusish-deep` in `cores` are echidna and medusish workers whose sequences can begin at states that kept sequences of all workers left, so they get further than `seqLen` calls from `setUp`. For example `cores: [echidna-deep, medusish-deep, foundry]`. `fromSetUp` is the share of their sequences that begin after `setUp` all the same, half by default. In a cluster the ends of sequences from other shards are such states too. See [docs/cores.md](docs/cores.md)
+* With several kinds of workers (`cores`) and without Slither, echidna workers have the numbers and strings of the sources in their dictionary. `sourceNumbers: true` or `false` decides it for every campaign, see docs/cores.md
+* `smallSteps: true` lets echidna workers also change numbers by a little, 1 to 2^32, to meet checks that fail just above a known value. See docs/cores.md
+* With several kinds of workers (`cores`), the end of the log says for each failed test which kinds found it by themselves, and how many only one kind found
 
 ### Fixed
 
@@ -155,10 +159,6 @@ build is prepared while the old one goes on, and nothing changes if it fails.
 Linux and macOS, each for x86-64 and ARM64. The archives contain `echidna` and
 `echidna-hub`. The launcher and its hosts have to be x86-64 Linux; it has only
 been used there.
-* With several kinds of workers (`cores`) and without Slither, echidna workers have the numbers and strings of the sources in their dictionary. `sourceNumbers: true` or `false` decides it for every campaign, see docs/cores.md
-* `smallSteps: true` lets echidna workers also change numbers by a little, 1 to 2^32, to meet checks that fail just above a known value. See docs/cores.md
-* With several kinds of workers (`cores`), the end of the log says for each failed test which kinds found it by themselves, and how many only one kind found
-* `echidna-deep` in `cores` is a kind of echidna worker whose sequences begin at states that kept sequences of all workers left, so it gets further than `seqLen` calls from `setUp`. See docs/cores.md
 
 ### Known limits
 
