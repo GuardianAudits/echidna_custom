@@ -226,6 +226,7 @@ callseqWith coreRun origin publishState vm choices = do
   -- with 'UpToFinding' the calls up to the last one that found something
   keptRef <- liftIO $ newIORef []
   findStateRef <- liftIO $ newIORef Nothing
+  realNewRef <- liftIO $ newIORef False
   rules <- gets (.rules)
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
@@ -258,6 +259,7 @@ callseqWith coreRun origin publishState vm choices = do
       when (isJust env.starts) noteStored
       touchedNow <- if conf.activeContracts || conf.contractInteractions then noteTouched else pure []
       interacted <- if conf.contractInteractions && not isReplaying then checkInteraction tx touchedNow else pure False
+      when new $ liftIO $ writeIORef realNewRef True
       let new' = new || interacted
       when (new' && conf.activeContracts) $ do
         callsAt <- liftIO $ reverse <$> readIORef ranRef
@@ -325,8 +327,26 @@ callseqWith coreRun origin publishState vm choices = do
     savedAt <- if conf.activeContracts then liftIO (readIORef findStateRef) else pure Nothing
     let (startCalls, startVals, startVm) = fromMaybe (ran, values, vm') savedAt
     liftIO $ leaveStart env kind way startCalls startVals startVm
-    newSize <- liftIO $ totalCorpusSize env
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
+    realNew <- liftIO $ readIORef realNewRef
+    nseqs <- gets (.ncallseqs)
+    when (realNew && conf.contractInteractions && not isReplaying && nseqs > 200) $ do
+      isGlobalNew <- liftIO $ atomicModifyIORef' env.lastSharedPoints $ \prev ->
+        if points > prev then (points, True) else (prev, False)
+      when isGlobalNew $ do
+        let after = afterStart inCorpus
+            targets = [ k | k <- [EchidnaDeep, MedusishDeep], k /= kind, Map.member k env.otherCorpora || k == EchidnaDeep ]
+        unless (null after) $ forM_ targets $ \other -> do
+          let ref = corpusFor env other
+          curCorp <- liftIO $ readIORef ref
+          let w = case Set.lookupMax curCorp of
+                    Just (mx, _) -> mx + 1
+                    Nothing      -> 1
+              !entry = force (w, after)
+          unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
+            (pool { beginnings = MapStrict.insert (other, entry) way pool.beginnings } :: StartPool, ())
+          liftIO $ atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+    newSize <- liftIO $ totalCorpusSize env
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
     foundHow <- gets (.nowRunning)
     pushWorkerEvent NewCoverage { points
@@ -546,11 +566,24 @@ withStoredValue :: (MonadRandom m, MonadState WorkerState m) => Tx -> m Tx
 withStoredValue tx = do
   share <- gets (.rules.storedShare)
   values <- gets (.storedValues)
+  activeOn <- gets (.genDict.activeContracts)
   case tx.call of
     SolCall (name, arguments) | share > 0, not (null values) -> do
       now <- (< share) <$> getRandom
       if not now then pure tx else do
-        value <- (values !!) <$> getRandomR (0, length values - 1)
+        let n = length values
+        v1 <- (values !!) <$> getRandomR (0, n - 1)
+        value <- if activeOn && n >= 2
+          then getRandomR (0 :: Int, 9) >>= \case
+            0 -> do
+              v2 <- (values !!) <$> getRandomR (0, n - 1)
+              let tot = toInteger v1 + toInteger v2
+              pure $ if tot < 2 ^ (256 :: Int) then fromInteger tot else v1
+            1 -> do
+              v2 <- (values !!) <$> getRandomR (0, n - 1)
+              pure $ if v1 >= v2 then v1 - v2 else v2 - v1
+            _ -> pure v1
+          else pure v1
         let places = [ (place, size) | (place, AbiUInt size _) <- zip [0 ..] arguments, size == 256 || value < 2 ^ size ]
         if null places then pure tx else do
           (place, size) <- (places !!) <$> getRandomR (0, length places - 1)

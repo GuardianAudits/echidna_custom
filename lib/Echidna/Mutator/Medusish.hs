@@ -57,6 +57,27 @@ medusishBaseWith pick freshShare seqLen corpus = do
     Nothing -> pure (replicate seqLen Fresh, False)
     Just (strategy, changed) -> (, changed) <$> arrange strategy seqLen (pick corpus)
 
+strategiesActive :: [((Strategy, Bool), Rational)]
+strategiesActive =
+  [ ((Head,       False), 550)
+  , ((Tail,       False),  70)
+  , ((Splice,     False), 220)
+  , ((Interleave, False), 150)
+  , ((Head,       True),  180)
+  , ((Tail,       True),   20)
+  , ((Splice,     True),   80)
+  , ((Interleave, True),   50)
+  ]
+
+medusishBaseActive :: MonadRandom m => (Corpus -> m [Tx]) -> Double -> Int -> Corpus -> m ([Slot], Bool)
+medusishBaseActive pick freshShare seqLen corpus = do
+  picked <- if null corpus then pure Nothing else do
+    draw <- getRandom
+    if draw > freshShare then Just <$> weighted strategiesActive else pure Nothing
+  case picked of
+    Nothing -> pure (replicate seqLen Fresh, False)
+    Just (strategy, changed) -> (, changed) <$> arrange strategy seqLen (pick corpus)
+
 -- | The first call of a sequence, never in the block of the deployment: at least
 -- one second and one block later (fuzzing/calls/call_sequence_execution.go:90-110).
 -- Only where the configuration lets no time pass, or no block, it stays there.

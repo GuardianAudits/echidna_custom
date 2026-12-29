@@ -253,7 +253,9 @@ noteActiveAddrs addrs dict = dict { activeAddrs = take maxActiveAddrs $ fresh <>
 getRandomUintLog :: MonadRandom m => Int -> m Integer
 getRandomUintLog n | n <= 0 = pure 0
                    | otherwise = do
-                       k <- getRandomR (1, n)
+                       narrow <- getRandom :: MonadRandom m => m Bool
+                       let hi = if narrow then min 64 n else n
+                       k <- getRandomR (1, hi)
                        getRandomR (0, (2 ^ k) - 1)
 
 -- | Pick an address favoring recently storage-active contracts when enabled.
@@ -709,7 +711,7 @@ medusaValue dict = \case
 medusaInt :: MonadRandom m => GenDict -> Maybe Integer -> Bool -> Int -> m Integer
 medusaInt dict start signed bits = do
   random <- withChance 0.5 -- fuzzer.go:890
-  if random then (if dict.activeContracts && not signed then join (Random.weighted [(getRandomR (lowest, highest), 1), (getRandomUintLog bits, 1)]) else getRandomR (lowest, highest)) else do
+  if random then (if dict.activeContracts && not signed then join (Random.weighted [(getRandomR (lowest, highest), 1), (getRandomUintLog bits, 3)]) else getRandomR (lowest, highest)) else do
     value <- wrap <$> maybe known pure start
     steps <- if dict.arithmetic then getRandomR (0, 1 :: Int) else pure 0 -- fuzzer.go:887-888
     if steps == 0 then pure value else do

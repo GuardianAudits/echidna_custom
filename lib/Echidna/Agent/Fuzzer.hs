@@ -18,7 +18,7 @@ import Control.Monad.IO.Class (MonadIO)
 import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
-import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef', newIORef)
+import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
 import Data.Functor ((<&>))
 import Data.Map (Map)
 import Data.List.NonEmpty (NonEmpty(..))
@@ -49,7 +49,7 @@ import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, fromConsts)
-import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase, medusishBaseWith)
+import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase, medusishBaseActive, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
 import Echidna.Shrink (shrinkTest)
@@ -664,7 +664,7 @@ genMedusishSeq material deployedContracts = do
   (slots, changed) <- if env.cfg.campaignConf.fairCorpus
     then medusishBaseWith (fmap snd . selectEntryUniform) material.freshShare material.room material.corpus
     else if env.cfg.campaignConf.contractInteractions
-      then medusishBaseWith (fmap snd . selectEntryHybrid) material.freshShare material.room material.corpus
+      then medusishBaseActive (fmap snd . selectEntryHybrid) material.freshShare material.room material.corpus
       else medusishBase material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts >>= withStoredValue

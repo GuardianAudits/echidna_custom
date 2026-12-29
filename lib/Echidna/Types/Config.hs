@@ -230,6 +230,8 @@ data Env = Env
     -- ^ Seen (coreKind, function, active contract) storage-writing triples when contractInteractions is on
   , sharedWholeCalls :: IORef (Set SolCall)
     -- ^ Novel interaction calls shared across dictionary-filling workers
+  , lastSharedPoints :: IORef Int
+    -- ^ Highest global coverage points seen, for post-warmup frontier cross-pollination across deep cores
   , initialCorpusReplayRef :: IORef InitialCorpusReplayState
   , replayedCalls :: IORef (Map Tx Tx)
     -- ^ While the start corpus is replayed: the calls of what was kept, see
