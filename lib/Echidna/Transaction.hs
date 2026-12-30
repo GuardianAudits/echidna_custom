@@ -197,10 +197,20 @@ selectorOf :: SolCall -> FunctionSelector
 selectorOf = hashSig . encodeSig . signatureCall
 
 genDelay :: MonadRandom m => W256 -> Set W256 -> m W256
-genDelay mv ds =
-  join $ oftenUsually fromDict randValue
+genDelay mv ds
+  | mv > 604800 = do
+      longJump <- (== (0 :: Int)) <$> getRandomR (0, 3)
+      if longJump
+        then do
+          bits <- getRandomR (1 :: Int, 31)
+          let upper = min (toInteger mv) (2 ^ bits - 1)
+          fromIntegral <$> getRandomR (0 :: Integer, upper)
+        else join $ oftenUsually fromDictSmall randSmall
+  | otherwise = join $ oftenUsually fromDict randValue
   where randValue = fromIntegral <$> getRandomR (0 :: Integer, fromIntegral mv)
         fromDict = (`mod` (mv + 1)) <$> rElem' ds
+        randSmall = fromIntegral <$> getRandomR (0 :: Integer, 604800 :: Integer)
+        fromDictSmall = (`mod` (604800 + 1)) <$> rElem' ds
 
 genValue
   :: MonadRandom m

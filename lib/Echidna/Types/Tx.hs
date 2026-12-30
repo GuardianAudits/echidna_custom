@@ -44,7 +44,7 @@ unlimitedGasPerBlock :: Word64
 unlimitedGasPerBlock = 0xffffffff
 
 defaultTimeDelay :: W256
-defaultTimeDelay = 604800
+defaultTimeDelay = 2147483648
 
 defaultBlockDelay :: W256
 defaultBlockDelay = 60480
