@@ -15,8 +15,8 @@ import Data.Foldable (toList)
 import Data.List (intercalate, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
-import Data.Map (Map)
-import Data.Map qualified as Map
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, catMaybes, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -244,9 +244,22 @@ maxActiveAddrs :: Int
 maxActiveAddrs = 16
 
 -- | Prepend recently storage-active contract addresses to the small LRU list.
+-- | Strictly evaluate spine and address payloads so activeAddrs never accumulates thunks.
+forceActiveAddrs :: [AbiValue] -> [AbiValue]
+forceActiveAddrs = go
+  where
+    go [] = []
+    go (x : xs) =
+      let !xs' = go xs
+      in case x of
+           AbiAddress a -> let !_ = a == 0 in x : xs'
+           _            -> x `seq` (x : xs')
+
 noteActiveAddrs :: [AbiValue] -> GenDict -> GenDict
 noteActiveAddrs [] dict = dict
-noteActiveAddrs addrs dict = dict { activeAddrs = take maxActiveAddrs $ fresh <> filter (`notElem` fresh) dict.activeAddrs }
+noteActiveAddrs addrs dict =
+  let !updated = forceActiveAddrs $ take maxActiveAddrs $ fresh <> filter (`notElem` fresh) dict.activeAddrs
+  in dict { activeAddrs = updated }
   where fresh = nub addrs
 
 -- | Log-scale (bit-length uniform) unsigned integer in [0, 2^n - 1].

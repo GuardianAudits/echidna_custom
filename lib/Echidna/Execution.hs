@@ -646,17 +646,24 @@ checkStorageExtrema = asks (.evm2) >>= \case
         ref <- asks (.slotExtrema)
         hit <- liftIO $ atomicModifyIORef' ref $ \allMap ->
           let (tot, smap) = MapStrict.findWithDefault (0, MapStrict.empty) core allMap
-              step (t, m, found) (a, k, b) = case MapStrict.lookup (a, k) m of
+              step (!t, !m, !found) (a, k, !b) = case MapStrict.lookup (a, k) m of
                 Nothing
                   | MapStrict.size m < maxTrackedSlotsPerCore ->
-                      (t, MapStrict.insert (a, k) (b, b, 0) m, found)
+                      let !initTriple = (b, b, 0 :: Int)
+                      in (t, MapStrict.insert (a, k) initTriple m, found)
                   | otherwise -> (t, m, found)
                 Just (lo, hi, cnt)
                   | t < maxExtremaPerCore && cnt < maxExtremaPerSlot && (b < lo || b > hi) ->
-                      (t + 1, MapStrict.insert (a, k) (min lo b, max hi b, cnt + 1) m, True)
+                      let !t' = t + 1
+                          !lo' = min lo b
+                          !hi' = max hi b
+                          !cnt' = cnt + 1
+                          !triple = (lo', hi', cnt')
+                      in (t', MapStrict.insert (a, k) triple m, True)
                   | otherwise -> (t, m, found)
-              (tot', smap', foundAny) = List.foldl' step (tot, smap, False) clean
-          in (MapStrict.insert core (tot', smap') allMap, foundAny)
+              (!tot', !smap', !foundAny) = List.foldl' step (tot, smap, False) clean
+              !coreEntry = (tot', smap')
+          in (MapStrict.insert core coreEntry allMap, foundAny)
         when hit $ modify' $ \ws -> ws { newCoverage = True }
         pure hit
 

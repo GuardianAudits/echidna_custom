@@ -18,7 +18,7 @@ import Control.Monad.IO.Class (MonadIO)
 import System.Random (mkStdGen)
 import Data.Aeson (encode, object, (.=))
 import qualified Data.ByteString.Lazy.Char8 as BL8
-import Data.IORef (IORef, writeIORef, readIORef, atomicModifyIORef')
+import Data.IORef (IORef, newIORef, writeIORef, readIORef, atomicModifyIORef')
 import Data.Functor ((<&>))
 import Data.Map (Map)
 import Data.List.NonEmpty (NonEmpty(..))
@@ -37,7 +37,7 @@ import EVM.Types (VM(..), VMType(Concrete), Expr(..), EType(..), Contract)
 import qualified EVM.Types as EVM
 
 import EVM.ABI (AbiType(AbiAddressType), AbiValue(..))
-import Echidna.ABI (GenDict(..), dictFor, gaddCalls, maxActiveAddrs, noteActiveAddrs, withAddresses)
+import Echidna.ABI (GenDict(..), dictFor, forceActiveAddrs, gaddCalls, maxActiveAddrs, noteActiveAddrs, withAddresses)
 import Echidna.Cluster.Hooks (countShrink)
 import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
@@ -191,9 +191,10 @@ fuzzerLoop foundry callback vm testLimit bus = do
   -- We can peek the bus. But standard fuzzer might be busy.
   -- Maybe check bus every N iterations?
 
-  run
+  lastSyncedRef <- liftIO $ newIORef (0 :: Int)
+  run lastSyncedRef
   where
-  run = do
+  run lastSyncedRef = do
     checkMessages
 
     env <- ask
@@ -223,18 +224,18 @@ fuzzerLoop foundry callback vm testLimit bus = do
 
        -- we shrink first before going back to fuzzing
        | any (toShrink env workerId shrinkLimit) tests ->
-         shrinkTests vm >> callback >> run
+         shrinkTests vm >> callback >> run lastSyncedRef
 
        -- no shrinking work, fuzz
        | (null tests || any isOpen tests) && ncalls < testLimit ->
-         fuzz >> callback >> run
+         fuzz lastSyncedRef >> callback >> run lastSyncedRef
 
        -- NOTE: this is a hack which forces shrinking of optimization tests
        -- after test limit is reached
        | ncalls >= testLimit && any (\t -> isOpen t && isOptimizationTest t) tests -> do
          liftIO $ forM_ testRefs $ \testRef ->
             atomicModifyIORef' testRef (\test -> (closeOptimizationTest test, ()))
-         callback >> run
+         callback >> run lastSyncedRef
 
        -- no more work to do, means we reached the test limit, exit
        | otherwise -> do
@@ -242,30 +243,33 @@ fuzzerLoop foundry callback vm testLimit bus = do
          when (core /= Echidna) $ liftIO $ waitUntilDone env
          callback >> pure TestLimitReached
 
-  fuzz = case foundry of
-    Nothing -> fuzzAsEchidna
+  fuzz lastSyncedRef = case foundry of
+    Nothing -> fuzzAsEchidna lastSyncedRef
     Just core -> do
       ran <- foundryTurn callback vm core testLimit
-      unless ran fuzzAsEchidna
+      unless ran (fuzzAsEchidna lastSyncedRef)
 
   -- What other shards found is replayed by the echidna workers of a shard, see
   -- 'Echidna.Config.checkCores'. A medusish worker does the same there as elsewhere.
-  fuzzAsEchidna = ((,) <$> gets (.core) <*> asks (.cluster)) >>= \case
-    (kind, Just cluster) | not (isMedusish kind) -> clusterStep cluster callback vm ownSequence
-    _ -> ownSequence
+  fuzzAsEchidna lastSyncedRef = ((,) <$> gets (.core) <*> asks (.cluster)) >>= \case
+    (kind, Just cluster) | not (isMedusish kind) -> clusterStep cluster callback vm (ownSequence lastSyncedRef)
+    _ -> ownSequence lastSyncedRef
 
   setUpAddrs = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
 
-  syncSharedWholeCalls = do
+  syncSharedWholeCalls lastSyncedRef = do
     inter <- asks (.cfg.campaignConf.contractInteractions)
     fills <- gets fillsDictionary
     when (inter && fills) $ do
       shared <- asks (.sharedWholeCalls) >>= liftIO . readIORef
-      unless (Set.null shared) $
+      let sz = Set.size shared
+      prev <- liftIO $ readIORef lastSyncedRef
+      when (sz > prev) $ do
+        liftIO $ writeIORef lastSyncedRef sz
         modify' $ \worker -> (worker { genDict = gaddCalls shared worker.genDict } :: WorkerState)
 
-  ownSequence = do
-    syncSharedWholeCalls
+  ownSequence lastSyncedRef = do
+    syncSharedWholeCalls lastSyncedRef
     deep <- gets (isDeep . (.core))
     (start, between, material) <- if deep then chooseStart else (Nothing, [],) <$> ownMaterial
     known <- asks (.cfg.campaignConf.knownAddresses)
@@ -273,7 +277,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
       choices <- randseq material vm.env.contracts
       void $ callseqWith (Just $ beginningAt start) Generated callback vm $ map (fmap Just) $ map pure between <> choices
     modify' $ \worker ->
-      let live = filter (`Set.member` setUpAddrs) worker.genDict.activeAddrs
+      let !live = forceActiveAddrs $ filter (`Set.member` setUpAddrs) worker.genDict.activeAddrs
       in (worker { genDict = worker.genDict { activeAddrs = live } } :: WorkerState)
 
   -- A state of the pool can have contracts that came after setUp. Nobody told this worker their
@@ -288,13 +292,17 @@ fuzzerLoop foundry callback vm testLimit bus = do
     sequenceOf
     change $ \dict ->
       let kept = filter (`Set.member` setUpAddrs) dict.activeAddrs
-          merged = take maxActiveAddrs $ kept <> filter (`notElem` kept) beforeActive
-      in dict { constants = Map.alter (const before) AbiAddressType dict.constants, activeAddrs = merged }
+          !merged = forceActiveAddrs $ take maxActiveAddrs $ kept <> filter (`notElem` kept) beforeActive
+      in dict { constants = MapStrict.alter (const before) AbiAddressType dict.constants, activeAddrs = merged }
 
   checkMessages = do
-     -- Non-blocking read
+     -- Non-blocking drain of all pending messages so workerChan never retains old broadcasts
      msg <- liftIO $ atomically $ tryReadTChan bus
      case msg of
+       Nothing -> pure ()
+       Just m -> handleMessage m >> checkMessages
+
+  handleMessage msg = case Just msg of
        Just (WrappedMessage _ (ToFuzzer tid (SolutionFound _))) -> do
           workerId <- gets (.workerId)
           when (tid == workerId) $ do

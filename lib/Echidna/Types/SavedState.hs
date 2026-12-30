@@ -1,5 +1,6 @@
 module Echidna.Types.SavedState where
 
+import Control.DeepSeq (force)
 import Data.List (minimumBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -84,11 +85,13 @@ rootOfWay xs = (last xs).number
 
 addStateWith :: FrontierLane -> Int -> [Tx] -> SavedState -> StartPool -> StartPool
 addStateWith lane most since saved pool =
-  pool
+  let !f = force $ filter (`Map.member` states') frontier'
+      !df = force $ filter (`Map.member` states') diverse'
+  in pool
     { states = states'
     , clock = now
-    , frontier = filter (`Map.member` states') frontier'
-    , diverseFrontier = filter (`Map.member` states') diverse'
+    , frontier = f
+    , diverseFrontier = df
     }
   where
   now = pool.clock + 1
