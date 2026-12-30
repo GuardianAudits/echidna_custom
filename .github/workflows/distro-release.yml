@@ -13,6 +13,7 @@ permissions: {}
 jobs:
   nixBuild:
     name: Build ${{ matrix.name }} binaries
+    if: github.event_name != 'workflow_dispatch' || matrix.tuple == 'x86_64-linux'
     timeout-minutes: ${{ matrix.timeout || 30 }}
     runs-on: ${{ matrix.os }}
     permissions:
@@ -49,6 +50,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Add swap space on Linux to prevent GHC OOM
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
 
@@ -73,7 +83,7 @@ jobs:
 
       - name: Build redistributable binaries
         run: |
-          nix build ".#packages.${NIX_SYSTEM}.echidna-redistributable" --out-link redistributable
+          nix build --cores 2 ".#packages.${NIX_SYSTEM}.echidna-redistributable" --out-link redistributable
           for program in echidna echidna-hub; do
             out=$("./redistributable/bin/$program" --version)
             echo "$out"
@@ -92,6 +102,13 @@ jobs:
         with:
           name: distro-echidna-${{ matrix.tuple }}
           path: distro-echidna-${{ steps.version.outputs.version }}-${{ matrix.tuple }}.tar.gz
+
+      - name: Upload scfuzzbench Linux x86_64 artifact
+        if: matrix.tuple == 'x86_64-linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: echidna-redistributable-x86_64-linux
+          path: distro-echidna-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz
 
   release:
     name: Create release
