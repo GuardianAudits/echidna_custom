@@ -31,7 +31,7 @@ import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
 import Echidna.Types.SavedState (Beginning(..))
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), asProperty, didFail, isOptimizationTest)
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail, isOptimizationTest)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult)
 import Echidna.Types.Worker
 import Echidna.Utility (applyAnsiColor, timePrefix)
@@ -345,12 +345,12 @@ ppTests tests = do
       CallTest n _ -> do
         status <- ppTS t.state t.result (fromJust t.vm) t.reproducer
         pure $ Just (T.unpack n <> ": " <> status)
-      AssertionTest how s _ -> do
+      AssertionTest _ s _ -> do
         let vm = fromJust t.vm
         status <- ppTS t.state t.result vm t.reproducer
         env <- ask
         asserted <- if didFail t then liftIO $ runReaderT (failsAnAssertion t vm) env else pure True
-        pure $ Just (T.unpack (encodeSig s <> asProperty how) <> ": " <> status
+        pure $ Just (T.unpack (encodeSig s) <> ": " <> status
           <> if asserted then "" else "\n  No assertion failed, the invariant reverted: " <> T.unpack (lastOutcome vm) <> "\n")
       OptimizationTest n _ -> do
         status <- ppOPT t.state (fromJust t.vm) t.reproducer
@@ -362,7 +362,7 @@ ppTestName t =
   case t.testType of
     PropertyTest n _ -> T.unpack n
     CallTest n _ -> T.unpack n
-    AssertionTest how s _ -> T.unpack (encodeSig s <> asProperty how)
+    AssertionTest _ s _ -> T.unpack (encodeSig s)
     OptimizationTest n _ -> T.unpack n <> ": max value: " <> show t.value
     Exploration -> "<exploration>"
 

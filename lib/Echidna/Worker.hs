@@ -69,7 +69,7 @@ ppCampaignEvent = \case
 ppWorkerEvent :: WorkerEvent -> String
 ppWorkerEvent = \case
   TestFalsified test ->
-    "Test " <> unpack (showTest test) <> " falsified!" <> how test.foundHow
+    "Test " <> unpack (showTest test) <> " falsified!" <> propNote test <> how test.foundHow
   TestOptimized test ->
     let name = case test.testType of OptimizationTest n _ -> n; _ -> error "fixme"
     in "New maximum value of " <> unpack name <> ": " <> show test.value <> how test.foundHow
@@ -117,11 +117,14 @@ ppWorkerEvent = \case
   where
     -- at the end too, and not beside the worker's number, for the same reason
     how = maybe "" $ \text -> " (" <> unpack text <> ")"
+    propNote t = case t.testType of
+      AssertionTest OnRevertOrFalse _ _ -> " (as a property)"
+      _ -> ""
 
 -- | The name of a test that can fail, for the log
 showTest :: EchidnaTest -> Text
 showTest test = case test.testType of
   PropertyTest n _ -> n
-  AssertionTest how n _ -> encodeSig n <> asProperty how
+  AssertionTest _ n _ -> encodeSig n
   CallTest n _ -> n
   _ -> error "impossible"
