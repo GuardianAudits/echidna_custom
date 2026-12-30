@@ -35,7 +35,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           SWAP_PATH=/mnt/swapfile2
           if [ ! -d /mnt ]; then SWAP_PATH=/swapfile2; fi
-          sudo fallocate -l 12G "$SWAP_PATH"
+          sudo fallocate -l 20G "$SWAP_PATH" || sudo fallocate -l 12G "$SWAP_PATH"
           sudo chmod 600 "$SWAP_PATH"
           sudo mkswap "$SWAP_PATH"
           sudo swapon "$SWAP_PATH"
@@ -66,7 +66,7 @@ jobs:
 
       - name: Build redistributable binaries
         run: |
-          nix build --max-jobs 1 --cores 2 ".#packages.${NIX_SYSTEM}.echidna-redistributable" --out-link redistributable
+          nix build --max-jobs 1 --cores 1 ".#packages.${NIX_SYSTEM}.echidna-redistributable" --out-link redistributable
           for program in echidna echidna-hub; do
             out=$("./redistributable/bin/$program" --version)
             echo "$out"
