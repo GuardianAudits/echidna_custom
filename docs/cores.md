@@ -158,7 +158,7 @@ value has to be written by a handler. The log names the functions that can write
 
 | Key | Default | |
 |---|---|---|
-| `callTestFunctions` | `false` | `true` for a suite that has its handlers under names like `testDeposit` |
+| `callTestFunctions` | `true` | `true` for a suite that has its handlers under names like `testDeposit` |
 | `foundryCallsViews` | `null` | views are called only when there are no echidna workers. `false`: never, as in `forge` |
 | `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
