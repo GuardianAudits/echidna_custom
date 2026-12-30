@@ -1,0 +1,62 @@
+name: "scfuzzbench Echidna Linux Artifact"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x86_64:
+    name: Build echidna-redistributable-x86_64-linux
+    timeout-minutes: 180
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Add swap space to prevent GHC OOM
+        run: |
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+
+      - name: Configure Cachix
+        uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: trailofbits
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          pushFilter: "(-echidna-.+$)"
+
+      - name: Obtain version number
+        id: version
+        run: |
+          version=$(sed -n 's/^version: *//p' package.yaml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build redistributable echidna binary
+        run: |
+          nix build --cores 2 ".#packages.x86_64-linux.echidna-redistributable" --out-link redistributable
+          out=$("./redistributable/bin/echidna" --version)
+          echo "$out"
+          wanted="${VERSION} with evm2"
+          [[ "$out" == *" $wanted" ]] || { echo "not version $wanted" >&2; exit 1; }
+          file -L ./redistributable/bin/echidna
+          tar -czf "echidna-redistributable-x86_64-linux.tar.gz" -C ./redistributable/bin/ echidna
+          sha256sum "echidna-redistributable-x86_64-linux.tar.gz" ./redistributable/bin/echidna
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Upload scfuzzbench artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: echidna-redistributable-x86_64-linux
+          path: echidna-redistributable-x86_64-linux.tar.gz
+          if-no-files-found: error

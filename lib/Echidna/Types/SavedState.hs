@@ -51,10 +51,16 @@ data StartPool = StartPool
     -- ^ Break lane: up to 4 most recent first-failure state IDs
   , diverseFrontier :: ![Int]
     -- ^ Diverse lane: up to 4 recent extremum / global-new-code state IDs, deduplicated by root ancestor
+  , staleSeqs :: !Int
+    -- ^ Sequences run across all workers since last new test failure or >=32 new instructions
+  , milestonePts :: !Int
+    -- ^ Global instruction count at last progress reset
+  , epochCount :: !Int
+    -- ^ Number of stagnation basin refreshes performed
   }
 
 emptyPool :: StartPool
-emptyPool = StartPool Map.empty Map.empty 0 [] []
+emptyPool = StartPool Map.empty Map.empty 0 [] [] 0 0 0
 
 data FrontierLane = NoFrontier | BreakLane | DiverseLane
   deriving (Eq, Show)

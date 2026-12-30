@@ -5,3 +5,8 @@ corpusDir: "corpus-data"
 coverageDir: "coverage-reports"
 coverageFormats: ["txt", "html"]
 quiet: true
+cores: []
+activeContracts: false
+contractInteractions: false
+smallSteps: false
+knownAddresses: false

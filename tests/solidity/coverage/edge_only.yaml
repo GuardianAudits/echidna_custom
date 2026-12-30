@@ -3,3 +3,8 @@ workers: 1
 testLimit: 2000
 seqLen: 1
 coverageEdges: true
+cores: []
+activeContracts: false
+contractInteractions: false
+smallSteps: false
+knownAddresses: false

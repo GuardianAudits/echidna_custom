@@ -11,7 +11,7 @@ workers: 8
 
 Worker number w is of kind w modulo the length of the list, so here four are of
 each kind, and `[echidna, echidna, foundry]` makes every third one a foundry
-worker. Without the key all are echidna workers, as before. Every shard of a
+worker. Without the key, campaigns with `engine: evm2`, `coverage: true`, and `allEvents: false` default to `[echidna-deep, medusish-deep, foundry]` (pass `cores: []` for plain echidna workers). Every shard of a
 cluster follows its own config.
 
 ## Echidna workers that begin deeper
@@ -45,8 +45,9 @@ one at which nobody began for the longest time leaves first.
 - One new call in four gets a value that stands in the storage: some calls need a number
   that an earlier one worked out, and no event or returned value tells it. An unsigned
   argument that has room for the value gets it, right before the call runs. The worker
-  picks from the newest 100 values that the calls of its sequence wrote, those before its
-  start included. Calls from the corpus stay as they are, and so do parts of packed slots:
+  picks from the newest 200 values that the calls of its sequence wrote (half from the
+  newest 50, half from all 200), those before its start included, including exact values
+  and sum/difference combinations into scalar or small fixed-size unsigned array arguments. Calls from the corpus stay as they are, and so do parts of packed slots:
   only whole slots are remembered, and not those that a call in hevm wrote. The other kinds
   do without this, like the programs that they follow.
 - An `echidna-deep` worker takes a known address for three of four address arguments. For

@@ -65,7 +65,8 @@ instance FromJSON EConfigWithUsage where
     where
     parser v = do
       (primaryRpcUrl, fallbackRpcUrls) <- rpcEndpointsParser
-      EConfig <$> campaignConfParser
+      allEv <- v ..:? "allEvents" ..!= False
+      EConfig <$> campaignConfParser allEv
               <*> pure names
               <*> solConfParser
               <*> testConfParser
@@ -73,7 +74,7 @@ instance FromJSON EConfigWithUsage where
               <*> (UIConf <$> v ..:? "timeout" <*> formatParser)
               <*> mcpConfParser
               <*> v ..:? "cluster"
-              <*> v ..:? "allEvents" ..!= False
+              <*> pure allEv
               <*> pure primaryRpcUrl
               <*> pure fallbackRpcUrls
               <*> v ..:? "rpcBlock"
@@ -117,60 +118,68 @@ instance FromJSON EConfigWithUsage where
             classify fname vm = maybe ResOther classifyRes vm.result == goal fname
         pure $ TestConf classify (const psender)
 
-      campaignConfParser = CampaignConf
-        <$> v ..:? "testLimit" ..!= defaultTestLimit
-        <*> v ..:? "stopOnFail" ..!= False
-        <*> v ..:? "seqLen" ..!= defaultSequenceLength
-        <*> v ..:? "shrinkLimit" ..!= defaultShrinkLimit
-        <*> v ..:? "coverage" ..!= True
-        <*> v ..:? "coverageHitCounts" ..!= HitCountsAuto
-        <*> v ..:? "coverageEdges" ..!= True
-        <*> v ..:? "seed"
-        <*> v ..:? "dictFreq" ..!= 0.40
-        <*> v ..:? "corpusDir" ..!= Nothing
-        <*> v ..:? "coverageDir" ..!= Nothing
-        <*> v ..:? "mutConsts" ..!= defaultMutationConsts
-        <*> v ..:? "coverageFormats" ..!= [Txt,Html,Lcov]
-        <*> v ..:? "coverageExcludes" ..!= []
-        <*> v ..:? "coverageLineHits" ..!= True
-        <*> v ..:? "workers"
-        <*> v ..:? "server"
-        <*> v ..:? "symExec"            ..!= False
-        <*> smtSolver
-        <*> v ..:? "symExecTargets"     ..!= []
-        <*> v ..:? "symExecTimeout"     ..!= defaultSymExecTimeout
-        <*> v ..:? "symExecNSolvers"    ..!= defaultSymExecNWorkers
-        <*> v ..:? "symExecMaxIters"    ..!= defaultSymExecMaxIters
-        <*> v ..:? "symExecAskSMTIters" ..!= defaultSymExecAskSMTIters
-        <*> v ..:? "symExecMaxExplore"  ..!= defaultSymExecMaxExplore
-        <*> v ..:? "logicalCoverage" ..!= True
-        <*> v ..:? "logicalCoverageTopN" ..!= defaultLogicalCoverageTopN
-        <*> v ..:? "logicalCoverageMaxReasons" ..!= defaultLogicalCoverageMaxReasons
-        <*> v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
-        <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
-        <*> engine
-        <*> v ..:? "engineCheck" ..!= 1000
-        <*> v ..:? "cores" ..!= []
-        <*> medusishRules
-        <*> v ..:? "startsKept" ..!= 256
-        <*> v ..:? "fromSetUp" ..!= 0.5
-        <*> v ..:? "smallSteps" ..!= True
-        <*> v ..:? "knownAddresses" ..!= True
-        <*> v ..:? "fairCorpus" ..!= False
-        <*> v ..:? "activeContracts" ..!= True
-        <*> v ..:? "contractInteractions" ..!= True
-        <*> v ..:? "sourceNumbers"
-        <*> v ..:? "foundryCheckInterval" ..!= 1
-        <*> v ..:? "foundryInvariantReverts" ..!= False
-        <*> v ..:? "foundryCallsViews"
-        <*> v ..:? "callTestFunctions" ..!= False
-        <*> v ..:? "foundryLiteralsFrom" ..!= []
-        <*> savedStates
-        <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
-        <*> v ..:? "foundrySharesFinds" ..!= False
-        <*> v ..:? "foundryKeepsTimeOfReverts" ..!= True
-        <*> pure Nothing
-        <*> foundryRuns
+      campaignConfParser allEv = do
+        covEnabled <- v ..:? "coverage" ..!= True
+        eng <- engine
+        explicitCores <- v ..:? "cores"
+        let defaultSotaCores
+              | eng /= Hevm && covEnabled && not allEv = [EchidnaDeep, MedusishDeep, Foundry]
+              | otherwise = []
+            resolvedCores = fromMaybe defaultSotaCores explicitCores
+        CampaignConf
+          <$> v ..:? "testLimit" ..!= defaultTestLimit
+          <*> v ..:? "stopOnFail" ..!= False
+          <*> v ..:? "seqLen" ..!= defaultSequenceLength
+          <*> v ..:? "shrinkLimit" ..!= defaultShrinkLimit
+          <*> pure covEnabled
+          <*> v ..:? "coverageHitCounts" ..!= HitCountsAuto
+          <*> v ..:? "coverageEdges" ..!= True
+          <*> v ..:? "seed"
+          <*> v ..:? "dictFreq" ..!= 0.40
+          <*> v ..:? "corpusDir" ..!= Nothing
+          <*> v ..:? "coverageDir" ..!= Nothing
+          <*> v ..:? "mutConsts" ..!= defaultMutationConsts
+          <*> v ..:? "coverageFormats" ..!= [Txt,Html,Lcov]
+          <*> v ..:? "coverageExcludes" ..!= []
+          <*> v ..:? "coverageLineHits" ..!= True
+          <*> v ..:? "workers"
+          <*> v ..:? "server"
+          <*> v ..:? "symExec"            ..!= False
+          <*> smtSolver
+          <*> v ..:? "symExecTargets"     ..!= []
+          <*> v ..:? "symExecTimeout"     ..!= defaultSymExecTimeout
+          <*> v ..:? "symExecNSolvers"    ..!= defaultSymExecNWorkers
+          <*> v ..:? "symExecMaxIters"    ..!= defaultSymExecMaxIters
+          <*> v ..:? "symExecAskSMTIters" ..!= defaultSymExecAskSMTIters
+          <*> v ..:? "symExecMaxExplore"  ..!= defaultSymExecMaxExplore
+          <*> v ..:? "logicalCoverage" ..!= True
+          <*> v ..:? "logicalCoverageTopN" ..!= defaultLogicalCoverageTopN
+          <*> v ..:? "logicalCoverageMaxReasons" ..!= defaultLogicalCoverageMaxReasons
+          <*> v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
+          <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
+          <*> pure eng
+          <*> v ..:? "engineCheck" ..!= 1000
+          <*> pure resolvedCores
+          <*> medusishRules
+          <*> v ..:? "startsKept" ..!= 256
+          <*> v ..:? "fromSetUp" ..!= 0.5
+          <*> v ..:? "smallSteps" ..!= True
+          <*> v ..:? "knownAddresses" ..!= True
+          <*> v ..:? "fairCorpus" ..!= False
+          <*> v ..:? "activeContracts" ..!= True
+          <*> v ..:? "contractInteractions" ..!= True
+          <*> v ..:? "sourceNumbers"
+          <*> v ..:? "foundryCheckInterval" ..!= 1
+          <*> v ..:? "foundryInvariantReverts" ..!= False
+          <*> v ..:? "foundryCallsViews"
+          <*> v ..:? "callTestFunctions" ..!= False
+          <*> v ..:? "foundryLiteralsFrom" ..!= []
+          <*> savedStates
+          <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
+          <*> v ..:? "foundrySharesFinds" ..!= False
+          <*> v ..:? "foundryKeepsTimeOfReverts" ..!= True
+          <*> pure Nothing
+          <*> foundryRuns
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
@@ -183,7 +192,7 @@ instance FromJSON EConfigWithUsage where
             if n >= 1 then pure $ Just n else fail $ Key.toString key <> ": a number from 1, or max"
           where key = "foundryMaxFuzzDictionary" <> what
         savedStates = v ..:? "foundrySavedStates" >>= \case
-          Nothing -> pure $ ShareOfWorkers 1
+          Nothing -> pure $ ShareOfWorkers (1 / 2)
           Just (Bool on) -> pure $ if on then ShareOfWorkers 1 else SoManyWorkers 0
           Just (Number n) | n > 0 && n < 1 -> pure $ ShareOfWorkers $ toRational n
           Just other -> lift $ do

@@ -14,6 +14,9 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ## 4.5.2.3
 
+* Default `cores` to `[echidna-deep, medusish-deep, foundry]` when `engine: evm2`, `coverage: true`, and `allEvents: false` (set `cores: []` for single-core echidna), and default `foundrySavedStates` to `0.5`
+* Storage extremum feedback (per-slot log2 min/max buckets), in-place `RepeatCall` mutation (2-8x consecutive repeats), two-lane diverse frontier launchpad in `StartPool`, and 15-minute soft stagnation basin refresh (preserving corpus, coverage, and dictionaries)
+* Active contract & interaction tracking (`activeContracts: true`, `contractInteractions: true`, `smallSteps: true`, `knownAddresses: true` by default), 200-entry stored-value pool with scalar and small fixed-array injection, and automatic `~/.foundry/bin/forge` discovery for source literals when `forge` is not on `PATH`
 ### Added
 
 * `cores` in the config gives some fuzz workers another way to choose their calls. With `cores: [echidna, foundry]` every second one is a foundry worker: the code of Foundry's invariant fuzzer chooses its calls, and Echidna runs, checks, shrinks and saves them. It needs `engine: evm2`. See [docs/cores.md](docs/cores.md)

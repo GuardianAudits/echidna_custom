@@ -2,3 +2,8 @@ testMode: exploration
 seqLen: 10
 testLimit: 1500
 seed: 7
+cores: []
+activeContracts: false
+contractInteractions: false
+smallSteps: false
+knownAddresses: false

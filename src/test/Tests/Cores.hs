@@ -82,7 +82,8 @@ coreTests = testGroup "Kinds of workers"
         fingerprint Hevm >>= assertEqual "hevm" recorded
         when Evm2.available $ fingerprint FastEvm >>= assertEqual "evm2" recorded
   , testCase "cores and switchesOff in a config file" $ do
-      map (coreOf defaultConfig.campaignConf.cores) [0 .. 3] @?= [Echidna, Echidna, Echidna, Echidna]
+      map (coreOf []) [0 .. 3] @?= [Echidna, Echidna, Echidna, Echidna]
+      map (coreOf defaultConfig.campaignConf.cores) [0 .. 3] @?= [EchidnaDeep, MedusishDeep, Foundry, EchidnaDeep]
       both <- right "cores: [echidna, medusish]"
       map (coreOf both.campaignConf.cores) [0 .. 3] @?= [Echidna, Medusish, Echidna, Medusish]
       map (coreOf [Echidna, Echidna, Foundry]) [0 .. 5] @?= [Echidna, Echidna, Foundry, Echidna, Echidna, Foundry]
@@ -101,7 +102,7 @@ coreTests = testGroup "Kinds of workers"
       forM_ ["1.5", "-0.1"] $ \share ->
         (either id (const "nothing") . checkCores <$> right ("fromSetUp: " <> share)) >>= (@?= "fromSetUp: a number from 0 to 1")
   , testCase "how many foundry workers use saved states" $ do
-      forM_ [("", ShareOfWorkers 1), ("true", ShareOfWorkers 1), ("false", SoManyWorkers 0), ("3", SoManyWorkers 3), ("0.5", ShareOfWorkers 0.5), ("1", SoManyWorkers 1)] $ \(yaml, wanted) ->
+      forM_ [("", ShareOfWorkers 0.5), ("true", ShareOfWorkers 1), ("false", SoManyWorkers 0), ("3", SoManyWorkers 3), ("0.5", ShareOfWorkers 0.5), ("1", SoManyWorkers 1)] $ \(yaml, wanted) ->
         right ("foundrySavedStates: " <> yaml) >>= \conf -> conf.campaignConf.foundrySavedStates @?= wanted
       wrong "foundrySavedStates: -1" "a number of workers"
       wrong "foundrySavedStates: 1.5" "foundrySavedStates"

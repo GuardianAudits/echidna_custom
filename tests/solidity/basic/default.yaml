@@ -44,7 +44,7 @@ coverageEdges: true
 #echidna worker whose sequences begin at states that kept sequences left, see
 #docs/cores.md; it needs evm2 and coverage too. A medusish worker goes by the rules of
 #Medusa and needs evm2, see docs/cores.md; medusish-deep is to it as echidna-deep to echidna. mutConsts is for echidna workers only
-cores: []
+cores: [echidna-deep, medusish-deep, foundry]
 #switchesOff names rules of the medusish workers that go back to those of an
 #echidna worker, to measure what each is worth: callByCall, upToFinding, medusaNew,
 #oneSequence, noEvents, medusaValues, arithmetic, freshShare, medusaStrategies,
@@ -227,7 +227,7 @@ foundryLiteralsFrom: []
 #for all as in Foundry, false for none, a number, or a share like 0.5. They are spread
 #over the workers. A share of 0.5 is better in long and distributed runs, and when a check
 #stays without the failure that you expect: the two starts find different things
-foundrySavedStates: true
+foundrySavedStates: 0.5
 #how many values, addresses and literals of the source each foundry worker remembers. null
 #for the limits of Foundry, max for none. Lower ones save memory in a suite with a large state
 foundryMaxFuzzDictionaryValues: null

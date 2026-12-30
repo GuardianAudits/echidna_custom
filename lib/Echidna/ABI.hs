@@ -606,7 +606,13 @@ genAbiValueM' genDict funcName depth t =
                                         (getRandomR (1, 32)) getRandoms
         AbiArrayDynamicType t' -> fmap (AbiArrayDynamic t') $ getRandomR (1, 32)
                                  >>= flip V.replicateM (genAbiValueM' genDict funcName (depth + 1) t')
-        AbiArrayType n t'      -> AbiArray n t' <$> V.replicateM n (genAbiValueM' genDict funcName (depth + 1) t')
+        AbiArrayType n t'      -> AbiArray n t' <$> V.replicateM n (case t' of
+          AbiUIntType bits | n <= 8, genDict.activeContracts -> do
+            small <- getRandomR (0 :: Int, 3)
+            if small == 0
+              then AbiUInt bits . fromIntegral <$> getRandomR (0 :: Integer, min 15 (2 ^ bits - 1))
+              else genAbiValueM' genDict funcName (depth + 1) t'
+          _ -> genAbiValueM' genDict funcName (depth + 1) t')
         AbiTupleType v        -> AbiTuple <$> traverse (genAbiValueM' genDict funcName (depth + 1)) v
         AbiFunctionType       -> AbiFunction <$> rElem (NE.fromList pregenAdds)
                                              <*> (FunctionSelector <$> getRandom)

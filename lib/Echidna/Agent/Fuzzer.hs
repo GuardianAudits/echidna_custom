@@ -486,7 +486,9 @@ chooseStart = do
                   else getRandom :: MonadRandom m => m Bool
     let lane = if useDiverse then aliveDiverse else aliveBreak
     pickNewest <- getRandom :: MonadRandom m => m Bool
-    saved <- if pickNewest then pure (head lane) else rElem (NE.fromList lane)
+    saved <- case lane of
+      (first:_) | pickNewest -> pure first
+      _                      -> rElem (NE.fromList lane)
     let fromSaved entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 saved.way)
         material = Material { corpus = Set.filter fromSaved own.corpus, freshShare = 0.25, room = own.room }
     begin (Just saved) [] material OwnState

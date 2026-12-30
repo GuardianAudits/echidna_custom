@@ -41,7 +41,7 @@ import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import System.Directory (doesDirectoryExist, doesFileExist, listDirectory, makeAbsolute)
+import System.Directory (doesDirectoryExist, doesFileExist, listDirectory, makeAbsolute, findExecutable, getHomeDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath
@@ -229,7 +229,14 @@ askForge root = do
 runForgeConfig :: FilePath -> IO (Maybe ProjectFolders)
 runForgeConfig root = do
   profile <- maybe standardFolders.profile T.pack <$> lookupEnv "FOUNDRY_PROFILE"
-  result <- try (readCreateProcessWithExitCode (proc "forge" ["config", "--json"]) { cwd = Just root } "")
+  forgeExe <- findExecutable "forge" >>= \case
+    Just exe -> pure exe
+    Nothing -> do
+      home <- getHomeDirectory
+      let fallback = home </> ".foundry" </> "bin" </> "forge"
+      exists <- doesFileExist fallback
+      pure $ if exists then fallback else "forge"
+  result <- try (readCreateProcessWithExitCode (proc forgeExe ["config", "--json"]) { cwd = Just root } "")
   pure $ case result :: Either IOException (ExitCode, String, String) of
     Right (ExitSuccess, answer, _) | Right folders <- eitherDecode (BSL.pack answer) -> Just folders { profile }
     _ -> Nothing

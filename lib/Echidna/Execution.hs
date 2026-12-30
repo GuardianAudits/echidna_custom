@@ -14,6 +14,8 @@ import Control.Monad.State.Strict
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import System.IO (hPutStrLn, stderr)
 import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
@@ -53,7 +55,7 @@ import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), Values
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), addFrontierState, SavedState(..), StartPool(..), addState, addDiverseFrontierState)
+import Echidna.Types.SavedState (Link(..), addFrontierState, SavedState(..), StartPool(..), addState, addDiverseFrontierState, emptyPool)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
@@ -259,9 +261,11 @@ callseqWith coreRun origin publishState vm choices = do
       (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
       when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
       when (isJust env.starts) noteStored
-      touchedNow <- if conf.activeContracts || conf.contractInteractions then noteTouched else pure []
-      interacted <- if conf.contractInteractions && not isReplaying then checkInteraction tx touchedNow else pure False
-      extremumHit <- if conf.contractInteractions && not isReplaying && not (null touchedNow) then checkStorageExtrema else pure False
+      coreKind <- gets (.core)
+      let allowHooks = coreKind /= Foundry || isJust env.starts
+      touchedNow <- if allowHooks && (conf.activeContracts || conf.contractInteractions) then noteTouched else pure []
+      interacted <- if allowHooks && conf.contractInteractions && not isReplaying then checkInteraction tx touchedNow else pure False
+      extremumHit <- if allowHooks && conf.contractInteractions && not isReplaying && not (null touchedNow) then checkStorageExtrema else pure False
       when extremumHit $ liftIO $ writeIORef extremumRef True
       when new $ liftIO $ writeIORef realNewRef True
       let new' = new || interacted || extremumHit
@@ -369,12 +373,13 @@ callseqWith coreRun origin publishState vm choices = do
                                 }
 
     -- Broadcast new coverage to other agents (e.g. Symbolic)
-    workerId <- gets (.workerId)
     liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points inCorpus isReplaying)))
 
   -- Whenever a test fails for the first time, share that exact state & sequence across deep cores
   -- so all workers immediately swarm the bug-producing state for sibling bugs.
-  when (conf.contractInteractions && not isReplaying) $ liftIO (readIORef breakStateRef) >>= \case
+  coreAtEnd <- gets (.core)
+  brokeState <- liftIO $ readIORef breakStateRef
+  when ((coreAtEnd /= Foundry || isJust env.starts) && conf.contractInteractions && not isReplaying) $ case brokeState of
     Nothing -> pure ()
     Just (bCalls, bVals, bVm) -> do
       kind <- gets (.core)
@@ -391,6 +396,25 @@ callseqWith coreRun origin publishState vm choices = do
         unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
           (pool { beginnings = MapStrict.insert (target, entry) way pool.beginnings } :: StartPool, ())
         liftIO $ atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+
+  -- Soft stagnation epoch refresh: if 900s (15 min) pass with no new test failure and <500 new
+  -- instructions, refresh StartPool and slotExtrema to escape converged state basins while keeping
+  -- coverage bitmaps, found bugs, corpus, seenInteractions, and learned dictionaries intact.
+  when (conf.contractInteractions && not isReplaying) $ forM_ env.starts $ \starts -> do
+    nseqsNow <- gets (.ncallseqs)
+    let brokeNew = isJust brokeState
+    when (brokeNew || nseqsNow `mod` 128 == 0) $ do
+      ptsNow <- liftIO $ atomicReadInt env.coveragePoints
+      nowSec <- liftIO $ floor <$> getPOSIXTime
+      doRefresh <- liftIO $ atomicModifyIORef' starts $ \pool ->
+        if pool.staleSeqs == 0 || brokeNew || ptsNow >= pool.milestonePts + 500
+          then (pool { staleSeqs = nowSec, milestonePts = max pool.milestonePts ptsNow }, Nothing)
+          else if nowSec - pool.staleSeqs >= 900
+            then (emptyPool { staleSeqs = nowSec, milestonePts = ptsNow, epochCount = pool.epochCount + 1 }, Just (pool.epochCount + 1))
+            else (pool, Nothing)
+      forM_ doRefresh $ \epochN -> liftIO $ do
+        atomicModifyIORef' env.slotExtrema $ const (MapStrict.empty, ())
+        hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] 900s stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus kept)"
 
   -- Unless it was done after each call, we now try to parse the return values as
   -- solidity constants, and add them to 'GenDict', together with the new addresses
@@ -637,7 +661,7 @@ checkStorageExtrema = asks (.evm2) >>= \case
         pure hit
 
 maxStored :: Int
-maxStored = 100
+maxStored = 200
 
 -- | Put a value that stands in the storage into a new call right before it runs, now and
 -- then: some calls need a number that an earlier one worked out, and no event or returned
@@ -653,23 +677,39 @@ withStoredValue tx = do
       now <- (< share) <$> getRandom
       if not now then pure tx else do
         let n = length values
-        v1 <- (values !!) <$> getRandomR (0, n - 1)
-        value <- if activeOn && n >= 2
+        poolLen <- if n > 50 then (\recent -> if recent then 50 else n) <$> getRandom else pure n
+        v1 <- (values !!) <$> getRandomR (0, poolLen - 1)
+        value <- if activeOn && poolLen >= 2
           then getRandomR (0 :: Int, 9) >>= \case
             0 -> do
-              v2 <- (values !!) <$> getRandomR (0, n - 1)
+              v2 <- (values !!) <$> getRandomR (0, poolLen - 1)
               let tot = toInteger v1 + toInteger v2
               pure $ if tot < 2 ^ (256 :: Int) then fromInteger tot else v1
             1 -> do
-              v2 <- (values !!) <$> getRandomR (0, n - 1)
+              v2 <- (values !!) <$> getRandomR (0, poolLen - 1)
               pure $ if v1 >= v2 then v1 - v2 else v2 - v1
             _ -> pure v1
           else pure v1
         let places = [ (place, size) | (place, AbiUInt size _) <- zip [0 ..] arguments, size == 256 || value < 2 ^ size ]
-        if null places then pure tx else do
+        if not (null places) then do
           (place, size) <- (places !!) <$> getRandomR (0, length places - 1)
           let changed = [ if at == place then AbiUInt size (fromIntegral value) else argument | (at, argument) <- zip [0 :: Int ..] arguments ]
           pure (tx { call = SolCall (name, changed) } :: Tx)
+        else do
+          let arrPlaces =
+                [ (place, idx, size)
+                | (place, AbiArray len _ vs) <- zip [0 ..] arguments
+                , len <= 8
+                , (idx, AbiUInt size _) <- zip [0 ..] (V.toList vs)
+                , size == 256 || value < 2 ^ size
+                ]
+          if null arrPlaces then pure tx else do
+            (place, idx, size) <- (arrPlaces !!) <$> getRandomR (0, length arrPlaces - 1)
+            let upd (at, AbiArray len ty vs) | at == place =
+                  AbiArray len ty (vs V.// [(idx, AbiUInt size (fromIntegral value))])
+                upd (_, arg) = arg
+                changed = map upd (zip [0 :: Int ..] arguments)
+            pure (tx { call = SolCall (name, changed) } :: Tx)
     _ -> pure tx
 
 -- | Let the workers of 'isDeep' kinds begin at the state that these calls led to from setUp
