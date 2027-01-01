@@ -355,7 +355,7 @@ fn the_c_interface_makes_the_same_calls() {
 
     let info = evm2::evm::AccountInfo::default().with_nonce(1);
     let info = info.with_code(evm2::bytecode::Bytecode::new_legacy(code));
-    let mut base = Base { chain_id: 1, ..Default::default() };
+    let mut base = Base::new(1);
     let account = echidna_evm2::Account { info: Some(info), complete: true, ..Default::default() };
     base.accounts.insert(target.address, account);
     let base = Arc::into_raw(Arc::new(base));

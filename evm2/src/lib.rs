@@ -64,6 +64,17 @@ pub struct Base {
 }
 
 impl Base {
+    /// An empty state without a live chain. Other crates cannot write a `Base { .. }`: not all of it is theirs.
+    pub fn new(chain_id: u64) -> Self {
+        Self { chain_id, ..Self::default() }
+    }
+
+    /// Whether there is a live chain to ask for what is not here.
+    pub fn with_live(mut self, live: bool) -> Self {
+        self.live = live;
+        self
+    }
+
     pub fn history(&self, kind: u64) -> Arc<History> {
         self.histories.lock().unwrap().entry(kind).or_default().clone()
     }

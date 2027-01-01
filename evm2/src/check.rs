@@ -120,7 +120,7 @@ mod tests {
 
     fn base(live: bool) -> Arc<Base> {
         let info = AccountInfo::default().with_code(Bytecode::new_legacy(CODE.concat().into()));
-        let mut base = Base { live, ..Default::default() };
+        let mut base = Base::default().with_live(live);
         base.accounts.insert(TARGET, Account { info: Some(info), complete: !live, ..Default::default() });
         Arc::new(base)
     }

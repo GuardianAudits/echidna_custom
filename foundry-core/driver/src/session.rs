@@ -46,7 +46,7 @@ impl Session {
     /// `block` is the block after setUp, `gas` what each call gets.
     pub fn new(start: Start, chain_id: u64, block: Block, gas: u64) -> Result<Self, String> {
         check_settings(&start.settings)?;
-        let mut base = Base { chain_id, ..Default::default() };
+        let mut base = Base::new(chain_id);
         for account in &start.state.accounts {
             let info = AccountInfo::default()
                 .with_balance(account.balance)

@@ -82,7 +82,7 @@ pub(crate) unsafe fn reader<'a>(input: *const u64, len: usize) -> Reader<'a> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_base_new(input: *const u64, len: usize) -> *const Base {
     let mut input = unsafe { reader(input, len) };
-    let mut base = Base { chain_id: input.u64(), live: input.u64() != 0, ..Default::default() };
+    let mut base = Base::new(input.u64()).with_live(input.u64() != 0);
     for _ in 0..input.u64() {
         let address = input.address();
         let account = input.account(None);
