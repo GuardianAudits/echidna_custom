@@ -24,6 +24,7 @@ import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, isDeep, isMedusish, nameOf, rulesOf, startsLater, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
+import Echidna.Types.Feedback (feedbackFromLegacy, parseFeedbackWith)
 import Echidna.Types.Solidity
 import Echidna.Types.Stored (defaultStoredConf)
 import Echidna.Types.Test (TestConf(..))
@@ -120,70 +121,127 @@ instance FromJSON EConfigWithUsage where
         pure $ TestConf classify (const psender)
 
       campaignConfParser allEv = do
-        covEnabled <- v ..:? "coverage" ..!= True
-        eng <- engine
+        coverageEnabled <- v ..:? "coverage" ..!= True
+        engine <- engineParser
         explicitCores <- v ..:? "cores"
         let defaultSotaCores
-              | eng /= Hevm && covEnabled && not allEv = [EchidnaDeep, MedusishDeep, Foundry]
+              | engine /= Hevm && coverageEnabled && not allEv = [EchidnaDeep, MedusishDeep, Foundry]
               | otherwise = []
-            resolvedCores = fromMaybe defaultSotaCores explicitCores
-        CampaignConf
-          <$> v ..:? "testLimit" ..!= defaultTestLimit
-          <*> v ..:? "stopOnFail" ..!= False
-          <*> v ..:? "seqLen" ..!= defaultSequenceLength
-          <*> v ..:? "shrinkLimit" ..!= defaultShrinkLimit
-          <*> pure covEnabled
-          <*> v ..:? "coverageHitCounts" ..!= HitCountsAuto
-          <*> v ..:? "coverageEdges" ..!= True
-          <*> v ..:? "seed"
-          <*> v ..:? "dictFreq" ..!= 0.40
-          <*> v ..:? "corpusDir" ..!= Nothing
-          <*> v ..:? "coverageDir" ..!= Nothing
-          <*> v ..:? "mutConsts" ..!= defaultMutationConsts
-          <*> v ..:? "coverageFormats" ..!= [Txt,Html,Lcov]
-          <*> v ..:? "coverageExcludes" ..!= []
-          <*> v ..:? "coverageLineHits" ..!= True
-          <*> v ..:? "workers"
-          <*> v ..:? "server"
-          <*> v ..:? "symExec"            ..!= False
-          <*> smtSolver
-          <*> v ..:? "symExecTargets"     ..!= []
-          <*> v ..:? "symExecTimeout"     ..!= defaultSymExecTimeout
-          <*> v ..:? "symExecNSolvers"    ..!= defaultSymExecNWorkers
-          <*> v ..:? "symExecMaxIters"    ..!= defaultSymExecMaxIters
-          <*> v ..:? "symExecAskSMTIters" ..!= defaultSymExecAskSMTIters
-          <*> v ..:? "symExecMaxExplore"  ..!= defaultSymExecMaxExplore
-          <*> v ..:? "logicalCoverage" ..!= True
-          <*> v ..:? "logicalCoverageTopN" ..!= defaultLogicalCoverageTopN
-          <*> v ..:? "logicalCoverageMaxReasons" ..!= defaultLogicalCoverageMaxReasons
-          <*> v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
-          <*> v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
-          <*> pure eng
-          <*> v ..:? "engineCheck" ..!= 1000
-          <*> pure resolvedCores
-          <*> medusishRules
-          <*> v ..:? "startsKept" ..!= 256
-          <*> v ..:? "fromSetUp" ..!= 0.5
-          <*> v ..:? "smallSteps" ..!= True
-          <*> v ..:? "knownAddresses" ..!= True
-          <*> v ..:? "fairCorpus" ..!= False
-          <*> v ..:? "activeContracts" ..!= True
-          <*> v ..:? "contractInteractions" ..!= True
-          <*> v ..:? "sourceNumbers"
-          <*> v ..:? "foundryCheckInterval" ..!= 1
-          <*> v ..:? "foundryInvariantReverts" ..!= False
-          <*> v ..:? "foundryCallsViews"
-          <*> v ..:? "callTestFunctions" ..!= False
-          <*> v ..:? "foundryLiteralsFrom" ..!= []
-          <*> savedStates
-          <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
-          <*> v ..:? "foundrySharesFinds" ..!= False
-          <*> v ..:? "foundryKeepsTimeOfReverts" ..!= True
-          <*> pure Nothing
-          <*> foundryRuns
-          <*> v ..:? "stored" ..!= defaultStoredConf
+        testLimit <- v ..:? "testLimit" ..!= defaultTestLimit
+        stopOnFail <- v ..:? "stopOnFail" ..!= False
+        seqLen <- v ..:? "seqLen" ..!= defaultSequenceLength
+        shrinkLimit <- v ..:? "shrinkLimit" ..!= defaultShrinkLimit
+        hitCounts <- v ..:? "coverageHitCounts" ..!= HitCountsAuto
+        coverageEdges <- v ..:? "coverageEdges" ..!= True
+        seed <- v ..:? "seed"
+        dictFreq <- v ..:? "dictFreq" ..!= 0.40
+        corpusDir <- v ..:? "corpusDir" ..!= Nothing
+        coverageDir <- v ..:? "coverageDir" ..!= Nothing
+        givenMutConsts <- v ..:? "mutConsts"
+        coverageFormats <- v ..:? "coverageFormats" ..!= [Txt,Html,Lcov]
+        coverageExcludes <- v ..:? "coverageExcludes" ..!= []
+        coverageLineHits <- v ..:? "coverageLineHits" ..!= True
+        workers <- v ..:? "workers"
+        serverPort <- v ..:? "server"
+        symExec <- v ..:? "symExec" ..!= False
+        symExecSMTSolver <- smtSolverParser
+        symExecTargets <- v ..:? "symExecTargets" ..!= []
+        symExecTimeout <- v ..:? "symExecTimeout" ..!= defaultSymExecTimeout
+        symExecNSolvers <- v ..:? "symExecNSolvers" ..!= defaultSymExecNWorkers
+        symExecMaxIters <- v ..:? "symExecMaxIters" ..!= defaultSymExecMaxIters
+        symExecAskSMTIters <- v ..:? "symExecAskSMTIters" ..!= defaultSymExecAskSMTIters
+        symExecMaxExplore <- v ..:? "symExecMaxExplore" ..!= defaultSymExecMaxExplore
+        logicalCoverage <- v ..:? "logicalCoverage" ..!= True
+        logicalCoverageTopN <- v ..:? "logicalCoverageTopN" ..!= defaultLogicalCoverageTopN
+        logicalCoverageMaxReasons <- v ..:? "logicalCoverageMaxReasons" ..!= defaultLogicalCoverageMaxReasons
+        logicalCoverageMaxSamples <- v ..:? "logicalCoverageMaxSamples" ..!= defaultLogicalCoverageMaxSamples
+        logicalCoverageMaxDepth <- v ..:? "logicalCoverageMaxDepth" ..!= defaultLogicalCoverageMaxDepth
+        engineCheck <- v ..:? "engineCheck" ..!= 1000
+        medusishRules <- medusishRulesParser
+        startsKept <- v ..:? "startsKept" ..!= 256
+        fromSetUp <- v ..:? "fromSetUp" ..!= 0.5
+        smallSteps <- v ..:? "smallSteps" ..!= True
+        knownAddresses <- v ..:? "knownAddresses" ..!= True
+        fairCorpus <- v ..:? "fairCorpus" ..!= False
+        activeContracts <- v ..:? "activeContracts" ..!= True
+        contractInteractions <- v ..:? "contractInteractions" ..!= True
+        sourceNumbers <- v ..:? "sourceNumbers"
+        foundryCheckInterval <- v ..:? "foundryCheckInterval" ..!= 1
+        foundryInvariantReverts <- v ..:? "foundryInvariantReverts" ..!= False
+        foundryCallsViews <- v ..:? "foundryCallsViews"
+        callTestFunctions <- v ..:? "callTestFunctions" ..!= False
+        foundryLiteralsFrom <- v ..:? "foundryLiteralsFrom" ..!= []
+        foundrySavedStates <- savedStatesParser
+        foundryDictionary <- DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals"
+        foundrySharesFinds <- v ..:? "foundrySharesFinds" ..!= False
+        foundryKeepsTimeOfReverts <- v ..:? "foundryKeepsTimeOfReverts" ..!= True
+        foundryRuns <- foundryRunsParser
+        stored <- v ..:? "stored" ..!= defaultStoredConf
+        feedback <- v ..:? "feedback" >>= lift . maybe
+          (pure $ feedbackFromLegacy contractInteractions fairCorpus) (parseFeedbackWith contractInteractions fairCorpus)
+        shrinkTimeout <- shrinkTimeoutParser
+        -- by their names: the order of so many fields of the same types says nothing
+        pure CampaignConf
+          { testLimit = testLimit
+          , stopOnFail = stopOnFail
+          , seqLen = seqLen
+          , shrinkLimit = shrinkLimit
+          , coverageEnabled = coverageEnabled
+          , hitCounts = hitCounts
+          , coverageEdges = coverageEdges
+          , seed = seed
+          , dictFreq = dictFreq
+          , corpusDir = corpusDir
+          , coverageDir = coverageDir
+          , mutConsts = fromMaybe defaultMutationConsts givenMutConsts
+          , coverageFormats = coverageFormats
+          , coverageExcludes = coverageExcludes
+          , coverageLineHits = coverageLineHits
+          , workers = workers
+          , serverPort = serverPort
+          , symExec = symExec
+          , symExecSMTSolver = symExecSMTSolver
+          , symExecTargets = symExecTargets
+          , symExecTimeout = symExecTimeout
+          , symExecNSolvers = symExecNSolvers
+          , symExecMaxIters = symExecMaxIters
+          , symExecAskSMTIters = symExecAskSMTIters
+          , symExecMaxExplore = symExecMaxExplore
+          , logicalCoverage = logicalCoverage
+          , logicalCoverageTopN = logicalCoverageTopN
+          , logicalCoverageMaxReasons = logicalCoverageMaxReasons
+          , logicalCoverageMaxSamples = logicalCoverageMaxSamples
+          , logicalCoverageMaxDepth = logicalCoverageMaxDepth
+          , engine = engine
+          , engineCheck = engineCheck
+          , cores = fromMaybe defaultSotaCores explicitCores
+          , medusishRules = medusishRules
+          , startsKept = startsKept
+          , fromSetUp = fromSetUp
+          , smallSteps = smallSteps
+          , knownAddresses = knownAddresses
+          , fairCorpus = fairCorpus
+          , activeContracts = activeContracts
+          , contractInteractions = contractInteractions
+          , sourceNumbers = sourceNumbers
+          , foundryCheckInterval = foundryCheckInterval
+          , foundryInvariantReverts = foundryInvariantReverts
+          , foundryCallsViews = foundryCallsViews
+          , callTestFunctions = callTestFunctions
+          , foundryLiteralsFrom = foundryLiteralsFrom
+          , foundrySavedStates = foundrySavedStates
+          , foundryDictionary = foundryDictionary
+          , foundrySharesFinds = foundrySharesFinds
+          , foundryKeepsTimeOfReverts = foundryKeepsTimeOfReverts
+          , foundryBatch = Nothing
+          , foundryRuns = foundryRuns
+          , stored = stored
+          , feedback = feedback
+          , explicitMutConsts = isJust givenMutConsts
+          , shrinkTimeout = shrinkTimeout
+          }
         where
-        medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
+        medusishRulesParser = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)
         -- forge calls them max_fuzz_dictionary_values and so on, and knows "max" too
         limitOf what = v ..:? key >>= \case
@@ -193,20 +251,20 @@ instance FromJSON EConfigWithUsage where
             n <- parseJSON other <|> pure 0
             if n >= 1 then pure $ Just n else fail $ Key.toString key <> ": a number from 1, or max"
           where key = "foundryMaxFuzzDictionary" <> what
-        savedStates = v ..:? "foundrySavedStates" >>= \case
+        savedStatesParser = v ..:? "foundrySavedStates" >>= \case
           Nothing -> pure $ ShareOfWorkers (1 / 2)
           Just (Bool on) -> pure $ if on then ShareOfWorkers 1 else SoManyWorkers 0
           Just (Number n) | n > 0 && n < 1 -> pure $ ShareOfWorkers $ toRational n
           Just other -> lift $ do
             n <- parseJSON other <|> pure (-1)
             if n >= 0 then pure $ SoManyWorkers n else fail "foundrySavedStates: true, false, a number of workers, or a share of them like 0.5"
-        foundryRuns = v ..:? "foundryRuns" >>= \case
+        foundryRunsParser = v ..:? "foundryRuns" >>= \case
           Nothing                -> pure WholeRuns
           Just ("fast" :: Text)  -> pure WholeRuns
           Just "step"            -> pure StepByStep
           Just "both"            -> pure BothWays
           Just other             -> fail $ "foundryRuns: fast, step or both, not " <> show other
-        engine = v ..:? "engine" >>= \case
+        engineParser = v ..:? "engine" >>= \case
           Nothing                -> pure $ if Evm2.available then FastEvm else Hevm
           Just ("hevm" :: String) -> pure Hevm
           Just "evm2"            -> needsEvm2 FastEvm
@@ -215,7 +273,17 @@ instance FromJSON EConfigWithUsage where
         needsEvm2 e
           | Evm2.available = pure e
           | otherwise = fail "This Echidna was built without the evm2 engine (cabal flag evm2); use engine: hevm"
-        smtSolver = v ..:? "symExecSMTSolver" >>= \case
+        -- null is an answer here, not the same as no key
+        shrinkTimeoutParser = do
+          useKey "shrinkTimeout"
+          given <- lift $ v .:! "shrinkTimeout"
+          case given of
+            Nothing -> pure defaultShrinkTimeout
+            Just (Just seconds)
+              | seconds < 0 -> fail "shrinkTimeout: a number of seconds, or 0 or null for no limit"
+              | seconds > 0 -> pure $ Just seconds
+            Just _ -> pure Nothing
+        smtSolverParser = v ..:? "symExecSMTSolver" >>= \case
           Just ("z3" :: String)  -> pure Z3
           Just "cvc5"            -> pure CVC5
           Just "bitwuzla"        -> pure Bitwuzla

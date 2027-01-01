@@ -24,6 +24,9 @@ stopOnFail: false
 seqLen: 100
 #shrinkLimit determines how much effort is spent shrinking failing sequences
 shrinkLimit: 5000
+#shrinkTimeout: after how many seconds the shrinking of a test ends, 0 or null for no limit.
+#So far it is only read
+shrinkTimeout: 120
 #coverage controls coverage guided testing
 coverage: true
 #whether to save per-line coverage hit counts
@@ -73,8 +76,39 @@ knownAddresses: true
 fairCorpus: false
 #activeContracts: prioritize storage-active contracts as address args, add log-scale uints, and save pool state at the finding call
 activeContracts: true
-#contractInteractions: keep first storage-writing calls targeting active initial contracts (bounded) and boost splice/interleave
+#contractInteractions: keep first storage-writing calls targeting active initial contracts (bounded) and boost splice/interleave.
+#It sets all keys of feedback that are not given there
 contractInteractions: true
+#feedback: what counts as new besides coverage, and what is made of it, each rule by itself.
+#What is missing here follows from contractInteractions and fairCorpus, as in version 5.0
+feedback:
+  #a new lowest or highest order of magnitude of a storage slot counts as new
+  storageExtrema: true
+  #the first storage-writing call of a function with an active contract as argument counts as new
+  interactionNovelty: true
+  #sequences that found code which is new to all go to the other -deep kinds
+  crossShareCoverage: true
+  #sequence and state where a test failed for the first time go to all -deep kinds
+  swarmOnBreak: true
+  #one in five sequences of -deep workers begins where a test failed or something new was found
+  frontierStarts: true
+  #what leaves the pool of states when nothing was found for long: legacy (all, and the ways to
+  #where sequences of the corpus began), keepWays (all states), revive (the same, and states that
+  #are too far away are made again), partial (states that no sequence of the corpus needs), off
+  epochRefresh: legacy
+  #after how many sequences of all workers together that is; null: after 900 seconds
+  epochRefreshSeqs: null
+  #how entries of the corpus are chosen: hybrid (85% weighted, 15% uniform), weighted, rank, uniform
+  corpusSelection: hybrid
+  #mutators can repeat a call. Without mutConsts in the config they also splice and interleave more
+  repeatMutation: true
+  #the highest share of sequences without calls of the corpus, not for medusish kinds; null: no limit
+  freshShareCap: 0.10
+  #whether storageExtrema, interactionNovelty and swarmOnBreak look at calls of foundry workers:
+  #default (beside -deep workers), never, always
+  foundryHooks: default
+  #weight of a sequence in the corpus of another kind: maxPlusOne, or median
+  shareWeight: maxPlusOne
 #format can be "text" or "json" for different output (human or machine readable)
 #default is interactive if running on an interactive tty or text mode if not
 format: null
@@ -135,7 +169,8 @@ coverageFormats: ["txt","html","lcov"]
 # patterns are matched against relative paths from the common project root
 # examples: ["lib/**/*.sol", "test/mocks/**/*"]
 coverageExcludes: []
-# constants for corpus mutations (for experimentation only)
+# constants for corpus mutations (for experimentation only). If they are given, as here, nothing
+# changes them. Without them the last one is 75 with feedback.repeatMutation
 mutConsts: [1, 1, 1, 1]
 # maximum value to send to payable functions
 maxValue: 100000000000000000000 # 100 eth

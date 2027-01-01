@@ -16,6 +16,7 @@ import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany, Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
+import Echidna.Types.Feedback (FeedbackConf, Strategy, resolveStrategy)
 import Echidna.Types.SavedState (Beginning)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Stored (StoredConf(..), StoredPool, StoredStats, emptyStoredPool)
@@ -209,7 +210,7 @@ data CampaignConf = CampaignConf
   , activeContracts :: Bool
     -- ^ Prioritize contracts with recent storage writes, log-scale uints, and save pool state at find
   , contractInteractions :: Bool
-    -- ^ Keep first storage-writing calls targeting active initial contracts and increase corpus splicing
+    -- ^ What 'feedback' is where the config does not say it, see 'Echidna.Types.Feedback.feedbackFromLegacy'
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none
@@ -238,6 +239,13 @@ data CampaignConf = CampaignConf
     -- ^ Where the runs of 'Foundry' workers are played
   , stored :: !StoredConf
     -- ^ What is not a default yet of how 'isDeep' kinds use the numbers in the storage
+  , feedback :: !FeedbackConf
+    -- ^ What counts as new besides coverage, and what is made of it
+  , explicitMutConsts :: !Bool
+    -- ^ No key in the config: whether 'mutConsts' stands there. Then nothing changes them
+  , shrinkTimeout :: !(Maybe Int)
+    -- ^ After how many seconds the shrinking of a test ends. Nothing: only at 'shrinkLimit'.
+    -- So far it is only read from the config
   }
 
 -- | What the core of a foundry worker says about itself.
@@ -359,6 +367,9 @@ defaultSequenceLength = 100
 defaultShrinkLimit :: Int
 defaultShrinkLimit = 5000
 
+defaultShrinkTimeout :: Maybe Int
+defaultShrinkTimeout = Just 120
+
 defaultSymExecTimeout :: Int
 defaultSymExecTimeout = 30
 
@@ -405,6 +416,15 @@ rulesFor conf = \case
   own = rulesOf MedusishDeep
   -- the other kinds never get these, whatever the config says
   withStored rules = rules { storedInStructs = conf.stored.inStructs, storedByWriteKind = conf.stored.byWriteKind }
+
+-- | What the feedback of the campaign means for a kind of worker
+strategyFor
+  :: CampaignConf
+  -> Bool -- ^ Whether there is a pool of states
+  -> CoreKind
+  -> Strategy
+strategyFor conf = resolveStrategy conf.feedback conf.fairCorpus conf.explicitMutConsts (fromInteger <$> [c1, c2, c3, c4])
+  where (c1, c2, c3, c4) = conf.mutConsts
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,
