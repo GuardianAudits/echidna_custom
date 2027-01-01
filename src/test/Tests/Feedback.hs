@@ -1,0 +1,406 @@
+-- | The rules of the key @feedback@, see "Echidna.Types.Feedback". They are pure here: no
+-- contract runs.
+module Tests.Feedback (feedbackTests) where
+
+import Control.Monad (forM_)
+import Control.Monad.ST (stToIO)
+import Data.ByteString.Char8 qualified as BS8
+import Data.List (foldl', isInfixOf)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust, isNothing)
+import Data.Set qualified as Set
+import Data.Yaml qualified as Y
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
+
+import EVM.ABI (AbiValue(..))
+import EVM.Types (Addr)
+
+import Echidna.Config (defaultConfig, parseConfig)
+import Echidna.Exec (initialVM)
+import Echidna.Execution (computeShareWeight, maxInteractionsPerFn, maxSeenInteractions, stepInteraction)
+import Echidna.Types.Campaign (CampaignConf(..), strategyFor)
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..))
+import Echidna.Types.Core (CoreKind(..), isMedusish)
+import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Feedback
+  ( CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), FoundryHooksMode(..), ShareWeightMode(..), Strategy(..)
+  , allowHooksFor, defaultFeedbackConf, feedbackFromLegacy, ppFeedbackSummary, resolveStrategy )
+import Echidna.Types.SavedState
+  ( FrontierLane(..), Link(..), Revival(..), SavedState(..), StartPool(..), addStateWith, emptyPool, nearest, ofNoPool
+  , refreshPoolPartial, reviveState, reviveWithin, stepRefresh )
+import Echidna.Types.Tx (Tx, basicTx, maxGasPerBlock)
+
+feedbackTests :: TestTree
+feedbackTests = testGroup "Feedback"
+  [ configTests, strategyTests, weightTests, refreshTests, revivalTests, interactionTests ]
+
+-- * The config
+
+configTests :: TestTree
+configTests = testGroup "Config"
+  [ testCase "without the key it is that of 5.0" $ do
+      defaultFeedbackConf @?= FeedbackConf
+        { storageExtrema = True, interactionNovelty = True, crossShareCoverage = True, swarmOnBreak = True
+        , frontierStarts = True, epochRefresh = RefreshLegacy, epochRefreshSeqs = Nothing, corpusSelection = SelectHybrid
+        , repeatMutation = True, freshShareCap = Just 0.10, foundryHooks = FoundryHooksDefault, shareWeight = ShareMaxPlusOne }
+      defaultConfig.campaignConf.feedback @?= defaultFeedbackConf
+      forM_ ["feedback: null", "feedback: {}", "contractInteractions: true"] $ \yaml ->
+        feedbackOf yaml >>= (@?= defaultFeedbackConf)
+
+  , testCase "default.yaml has the defaults" $ do
+      file <- (.econfig.campaignConf) <$> parseConfig "basic/default.yaml"
+      file.feedback @?= defaultFeedbackConf
+      file.shrinkTimeout @?= defaultConfig.campaignConf.shrinkTimeout
+
+  , testCase "contractInteractions: false turns all of it off" $ do
+      off <- feedbackOf "contractInteractions: false"
+      off @?= FeedbackConf
+        { storageExtrema = False, interactionNovelty = False, crossShareCoverage = False, swarmOnBreak = False
+        , frontierStarts = False, epochRefresh = RefreshOff, epochRefreshSeqs = Nothing, corpusSelection = SelectWeighted
+        , repeatMutation = False, freshShareCap = Nothing, foundryHooks = FoundryHooksDefault, shareWeight = ShareMaxPlusOne }
+
+  , testCase "fairCorpus changes only how entries are chosen" $
+      forM_ [True, False] $ \inter -> do
+        fair <- feedbackOf $ "fairCorpus: true\ncontractInteractions: " <> if inter then "true" else "false"
+        fair @?= ((feedbackFromLegacy inter False) { corpusSelection = SelectByRank } :: FeedbackConf)
+
+  , testCase "a key changes one rule and leaves the others" $ do
+      some <- feedbackOf "feedback:\n  storageExtrema: false\n  epochRefresh: partial\n  epochRefreshSeqs: 5000\n  shareWeight: median"
+      some @?= (defaultFeedbackConf
+        { storageExtrema = False, epochRefresh = RefreshPartial, epochRefreshSeqs = Just 5000, shareWeight = ShareMedian } :: FeedbackConf)
+      -- also where the others are off
+      one <- feedbackOf "contractInteractions: false\nfeedback:\n  swarmOnBreak: true\n  foundryHooks: never"
+      one @?= ((feedbackFromLegacy False False) { swarmOnBreak = True, foundryHooks = FoundryHooksNever } :: FeedbackConf)
+
+  , testCase "the names of the values" $ do
+      forM_ [("legacy", RefreshLegacy), ("keepWays", RefreshKeepWays), ("revive", RefreshRevive), ("partial", RefreshPartial), ("off", RefreshOff), ("\"off\"", RefreshOff)] $ \(name, mode) ->
+        feedbackOf ("feedback:\n  epochRefresh: " <> name) >>= \conf -> conf.epochRefresh @?= mode
+      forM_ [("hybrid", SelectHybrid), ("weighted", SelectWeighted), ("rank", SelectByRank), ("uniform", SelectUniform)] $ \(name, mode) ->
+        feedbackOf ("feedback:\n  corpusSelection: " <> name) >>= \conf -> conf.corpusSelection @?= mode
+      forM_ [("default", FoundryHooksDefault), ("never", FoundryHooksNever), ("always", FoundryHooksAlways)] $ \(name, mode) ->
+        feedbackOf ("feedback:\n  foundryHooks: " <> name) >>= \conf -> conf.foundryHooks @?= mode
+
+  , testCase "null is no limit for the share of fresh sequences, and no key is the default" $ do
+      feedbackOf "feedback:\n  freshShareCap: null" >>= \conf -> conf.freshShareCap @?= Nothing
+      feedbackOf "feedback:\n  repeatMutation: true" >>= \conf -> conf.freshShareCap @?= Just 0.10
+      feedbackOf "contractInteractions: false\nfeedback:\n  freshShareCap: 0.3" >>= \conf -> conf.freshShareCap @?= Just 0.3
+
+  , testCase "mistakes are refused" $ do
+      wrong "feedback:\n  storageExtremas: true" "feedback: unknown key storageExtremas, known are storageExtrema,"
+      wrong "feedback:\n  epochRefresh: never" "feedback.epochRefresh: one of legacy, keepWays, revive, partial, off, not never"
+      wrong "feedback:\n  epochRefresh: true" "feedback.epochRefresh: one of"
+      wrong "feedback:\n  corpusSelection: 3" "feedback.corpusSelection: one of"
+      wrong "feedback:\n  epochRefreshSeqs: 0" "feedback.epochRefreshSeqs: a number from 1"
+      wrong "feedback:\n  freshShareCap: 1.5" "feedback.freshShareCap: a number from 0 to 1"
+      wrong "feedback: true" "feedback"
+
+  , testCase "shrinkTimeout in seconds, 0 and null for none" $ do
+      forM_ [("", Just 120), ("shrinkTimeout: 7", Just 7), ("shrinkTimeout: 0", Nothing), ("shrinkTimeout: null", Nothing)] $ \(yaml, wanted) ->
+        campaign yaml >>= \conf -> conf.shrinkTimeout @?= wanted
+      wrong "shrinkTimeout: -1" "shrinkTimeout: a number of seconds"
+
+  , testCase "the summary is one line and names what differs" $ do
+      let changed = defaultFeedbackConf { swarmOnBreak = False, epochRefresh = RefreshRevive, epochRefreshSeqs = Just 900 } :: FeedbackConf
+      forM_ [defaultFeedbackConf, changed] $ \conf -> length (lines $ ppFeedbackSummary conf) @?= 1
+      forM_ ["off none", "epochRefresh legacy after 900s", "corpusSelection hybrid"] $ has (ppFeedbackSummary defaultFeedbackConf)
+      forM_ ["off swarmOnBreak", "epochRefresh revive after 900 sequences"] $ has (ppFeedbackSummary changed)
+  ]
+  where
+  has :: String -> String -> Assertion
+  has text part = assertBool (part <> " is not in " <> text) $ part `isInfixOf` text
+
+-- * For each kind of worker
+
+strategyTests :: TestTree
+strategyTests = testGroup "Strategy"
+  [ testCase "without the key feedback it is what 5.0 did" $
+      forM_ [ (inter, fair, starts, kind) | inter <- [True, False], fair <- [True, False], starts <- [True, False], kind <- [minBound ..] ] $
+        \(inter, fair, starts, kind) ->
+          resolveStrategy (feedbackFromLegacy inter fair) fair False [1, 2, 3, 4] starts kind @?= asIn50 inter fair starts kind
+
+  , testCase "mutConsts that are given are never changed" $ do
+      let consts feedback explicit given = (resolveStrategy feedback False explicit given True EchidnaDeep).mutationConsts
+          without = defaultFeedbackConf { repeatMutation = False } :: FeedbackConf
+      consts defaultFeedbackConf True [1, 1, 1, 1] @?= [1, 1, 1, 1]
+      consts defaultFeedbackConf False [1, 1, 1, 1] @?= [1, 1, 1, 75]
+      consts defaultFeedbackConf False [1, 1, 1, 100] @?= [1, 1, 1, 100]
+      consts without False [1, 1, 1, 1] @?= [1, 1, 1, 1]
+
+  , testCase "the config knows whether mutConsts are given" $
+      forM_ [("", [1, 1, 1, 75]), ("mutConsts: null", [1, 1, 1, 75]), ("mutConsts: [1, 1, 1, 1]", [1, 1, 1, 1]), ("mutConsts: [5, 6, 7, 8]", [5, 6, 7, 8])] $
+        \(yaml, wanted) -> campaign yaml >>= \conf -> (strategyFor conf True EchidnaDeep).mutationConsts @?= wanted
+
+  , testCase "a selection that is given goes before fairCorpus" $
+      forM_ [EchidnaDeep, MedusishDeep] $ \kind -> do
+        let given = (feedbackFromLegacy True True) { corpusSelection = SelectWeighted } :: FeedbackConf
+        (resolveStrategy given True False [1, 1, 1, 1] True kind).selectMode @?= SelectWeighted
+
+  , testCase "hooks for foundry workers" $ do
+      let hooks mode starts = allowHooksFor (defaultFeedbackConf { foundryHooks = mode } :: FeedbackConf) starts
+      [ hooks FoundryHooksDefault starts Foundry | starts <- [True, False] ] @?= [True, False]
+      [ hooks FoundryHooksNever starts Foundry | starts <- [True, False] ] @?= [False, False]
+      [ hooks FoundryHooksAlways starts Foundry | starts <- [True, False] ] @?= [True, True]
+      -- the other kinds always have them
+      assertBool "a kind has none" $ and
+        [ hooks mode starts kind | mode <- [minBound ..], starts <- [True, False], kind <- [minBound ..], kind /= Foundry ]
+  ]
+
+-- | The conditions as they stood in 'Echidna.Agent.Fuzzer' and 'Echidna.Execution' in version
+-- 5.0, for the 'mutConsts' 1, 2, 3, 4
+asIn50 :: Bool -> Bool -> Bool -> CoreKind -> Strategy
+asIn50 inter fair starts kind = Strategy
+  { selectMode     = if fair && isMedusish kind then SelectUniform else if fair then SelectByRank else if inter then SelectHybrid else SelectWeighted
+  , mutatorSelect  = if fair then SelectByRank else if inter then SelectHybrid else SelectWeighted
+  , mutationConsts = if inter then [1, 2, 3, 75] else [1, 2, 3, 4]
+  , medusaRepeat   = not fair && inter
+  , freshShareCap  = if inter && not (isMedusish kind) then Just 0.10 else Nothing
+  , useFrontier    = inter
+  , allowHooks     = kind /= Foundry || starts
+  , refreshMode    = if inter then RefreshLegacy else RefreshOff
+  }
+
+-- * Weights of shared sequences
+
+weightTests :: TestTree
+weightTests = testGroup "Weight of a shared sequence"
+  [ testCase "an empty corpus" $
+      [ computeShareWeight mode broke Set.empty | mode <- [minBound ..], broke <- [True, False] ] @?= [1, 1, 1, 1]
+
+  , testCase "one more than all, as in 5.0" $
+      [ computeShareWeight ShareMaxPlusOne broke (corpusOf [3, 1, 40]) | broke <- [True, False] ] @?= [41, 41]
+
+  , testCase "the median" $ do
+      let median = computeShareWeight ShareMedian False . corpusOf
+      median [7] @?= 7
+      median [100, 1, 5] @?= 5
+      median [100, 9, 1, 5] @?= 7
+
+  , testCase "after a failure twice the median, but not more than the heaviest" $ do
+      let broke = computeShareWeight ShareMedian True . corpusOf
+      broke [10, 20, 30, 40, 1000] @?= 60
+      broke [10, 20, 30] @?= 30
+      broke [7] @?= 7
+
+  , testCase "many shared sequences do not drive the median up" $ do
+      let before = corpusOf [10, 20, 30, 40, 1000]
+          added mode broke = take 20 $ drop 1 $ shares mode broke before
+      map fst (added ShareMedian False) @?= replicate 20 30
+      -- this is what it is for
+      map fst (added ShareMaxPlusOne False) @?= [1001 .. 1020]
+
+  , testCase "nor do many failures raise the highest weight" $
+      forM_ [[1], [10, 20, 30], [10, 20, 30, 40, 1000]] $ \weights -> do
+        let given = map fst $ drop 1 $ take 21 $ shares ShareMedian True $ corpusOf weights
+        assertBool (show given) $ all (\weight -> weight >= 1 && weight <= maximum weights) given
+  ]
+  where
+  corpusOf :: [Int] -> Corpus
+  corpusOf weights = Set.fromList [ (weight, [call n]) | (n, weight) <- zip [1000 ..] weights ]
+  -- the weight that each of the shared sequences got, with the corpus after it
+  shares :: ShareWeightMode -> Bool -> Corpus -> [(Int, Corpus)]
+  shares mode broke before = scanl share (0, before) [1 ..]
+    where
+    share (_, corpus) n =
+      let weight = computeShareWeight mode broke corpus
+      in (weight, Set.insert (weight, [call n]) corpus)
+
+-- * Refresh of the pool
+
+refreshTests :: TestTree
+refreshTests = testGroup "Refresh"
+  [ poolCase "the partial one keeps the beginnings and the states on their ways" $ \pool -> do
+      let fresh = refreshPoolPartial 1000 900 pool { staleSeqCount = 7 }
+      (Map.keys pool.states, pool.frontier, pool.diverseFrontier) @?= ([1, 2, 3, 4], [1], [2])
+      Map.keys fresh.states @?= [1, 2, 3]
+      (fresh.frontier, fresh.diverseFrontier) @?= ([], [])
+      fresh.beginnings @?= pool.beginnings
+      fresh.clock @?= pool.clock + 1
+      (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount, fresh.staleSeqCount) @?= (1000, 900, pool.epochCount + 1, 0)
+      forM_ pool.beginnings $ \way -> found fresh way @?= (Just 3, [])
+
+  , poolCase "the partial one leaves nothing when no sequence began in the pool" $ \pool ->
+      Map.keys (refreshPoolPartial 1000 900 pool { beginnings = Map.empty }).states @?= []
+
+  , poolCase "by the clock it comes after 900 seconds without progress" $ \pool -> do
+      let step broke now points = stepRefresh RefreshLegacy Nothing broke now points pool { staleSinceSec = 100, milestonePts = 300 }
+          (same, notYet) = step False 999 799
+      notYet @?= Nothing
+      (same.staleSinceSec, same.milestonePts, same.staleSeqCount, Map.size same.states) @?= (100, 300, 0, 4)
+      let (fresh, epoch) = step False 1000 799
+      epoch @?= Just (pool.epochCount + 1)
+      (fresh.staleSinceSec, fresh.milestonePts, Map.size fresh.states, Map.size fresh.beginnings) @?= (1000, 799, 0, 0)
+      -- a failure and 500 instructions are progress
+      forM_ [(True, 300), (False, 800)] $ \(broke, points) -> do
+        let (later, none) = step broke 5000 points
+        none @?= Nothing
+        (later.staleSinceSec, later.milestonePts, Map.size later.states) @?= (5000, points, 4)
+
+  , testCase "the first look only notes where the campaign stands" $
+      forM_ [Nothing, Just 1] $ \afterSeqs -> do
+        let (pool, epoch) = stepRefresh RefreshLegacy afterSeqs False 5000 100 emptyPool
+        epoch @?= Nothing
+        (pool.staleSinceSec, pool.milestonePts, pool.staleSeqCount) @?= (5000, 100, 0)
+
+  , poolCase "by the number of sequences it does not look at the clock" $ \pool -> do
+      let begun = pool { staleSinceSec = 1, milestonePts = 300 }
+          epochs seconds = snd <$> drop 1 (scanl (\(now, _) at -> stepRefresh RefreshKeepWays (Just 3) False at 300 now) (begun, Nothing) seconds)
+          wanted = [Nothing, Nothing, Just 3, Nothing, Nothing, Just 4, Nothing]
+      epochs (replicate 7 1) @?= wanted
+      epochs [1000, 2000 .. 7000] @?= wanted
+      -- progress starts the count again
+      let counted = fst $ stepRefresh RefreshKeepWays (Just 3) False 1 300 begun
+      counted.staleSeqCount @?= 1
+      (fst $ stepRefresh RefreshKeepWays (Just 3) True 1 300 counted).staleSeqCount @?= 0
+
+  , poolCase "what stays of states and beginnings" $ \pool ->
+      forM_ [(RefreshLegacy, 0, 0), (RefreshKeepWays, 0, 1), (RefreshRevive, 0, 1), (RefreshPartial, 3, 1)] $ \(mode, states, ways) -> do
+        let (fresh, epoch) = stepRefresh mode Nothing False 5000 300 pool
+        assertBool (show mode <> ": no new epoch") $ isJust epoch
+        (Map.size fresh.states, Map.size fresh.beginnings) @?= (states, ways)
+
+  , poolCase "off is never" $ \pool -> forM_ [Nothing, Just 1] $ \afterSeqs -> do
+      let (same, epoch) = stepRefresh RefreshOff afterSeqs False 100000 300 pool
+      epoch @?= Nothing
+      (same.clock, same.staleSinceSec, same.staleSeqCount, Map.size same.states) @?= (pool.clock, pool.staleSinceSec, 0, 4)
+  ]
+
+-- | States that are made again after 'RefreshRevive'
+revivalTests :: TestTree
+revivalTests = testGroup "Revival"
+  [ poolCase "the last state that the calls reach, as far as there is room" $ \pool -> do
+      let (gone, _) = stepRefresh RefreshRevive Nothing False 5000 300 pool
+          way = wayOf 3 pool
+          revivalOf room = (\it -> (it.revived, it.reviveBy, map (.number) it.wayBefore)) <$> reviveWithin room gone way
+      revivalOf 10 @?= Just (3, call <$> [1, 2, 3, 4], [2, 1])
+      revivalOf 4 @?= Just (3, call <$> [1, 2, 3, 4], [2, 1])
+      revivalOf 3 @?= Just (2, call <$> [1, 2, 3], [1])
+      revivalOf 2 @?= Just (1, [call 1], [])
+      revivalOf 0 @?= Nothing
+
+  , poolCase "never one before a state that is still there" $ \pool -> do
+      let way = wayOf 3 pool
+          only kept = pool { states = Map.restrictKeys pool.states (Set.fromList kept) }
+      -- the calls from the second state on, and no room for them
+      (.revived) <$> reviveWithin 1 (only [2]) way @?= Just 3
+      assertBool "a state before the second one" $ isNothing (reviveWithin 0 (only [2]) way)
+      assertBool "the first state, for nothing" $ isNothing (reviveWithin 1 (only [1]) (wayOf 2 pool))
+      assertBool "there is nothing to do" $ isNothing (reviveWithin 10 pool way)
+
+  , poolCase "the old ways find it, and the next one goes on from there" $ \pool -> do
+      let (gone, _) = stepRefresh RefreshRevive Nothing False 5000 300 pool
+          way = wayOf 3 pool
+      found gone way @?= (Nothing, call <$> [1, 2, 3, 4])
+      second <- again 3 way gone
+      Map.keys second.states @?= [2]
+      found second way @?= (Just 2, [call 4])
+      wayOf 2 second @?= wayOf 2 pool
+      assertBool "the clock did not go forward" $ second.clock > gone.clock
+      third <- again 3 way second
+      found third way @?= (Just 3, [])
+      wayOf 3 third @?= way
+
+  , poolCase "a state that is there already stays as it is" $ \pool -> do
+      let more = reviveState 2 10 [call 9] (state pool) pool
+      (more.clock, wayOf 2 more) @?= (pool.clock, wayOf 2 pool)
+
+  , poolCase "the pool gets no bigger than it may be" $ \pool -> do
+      let without = pool { states = Map.delete 3 pool.states }
+          more = reviveState 3 3 [call 4] (state pool) { way = wayOf 2 pool } without
+      -- 1 and 2 are pinned
+      Map.keys more.states @?= [1, 2, 3]
+      (more.frontier, more.diverseFrontier) @?= ([1], [2])
+  ]
+  where
+  state :: StartPool -> SavedState
+  state pool = pool.states Map.! 1
+  -- as 'Echidna.Agent.Fuzzer.leaveAgain' does
+  again :: Int -> [Link] -> StartPool -> IO StartPool
+  again room way pool = case reviveWithin room pool way of
+    Nothing -> assertFailure "nothing to make again"
+    Just it -> do
+      vm <- stToIO $ initialVM False
+      let whole = foldMap (reverse . (.calls)) it.reviveFrom <> it.reviveBy
+          since = drop (sum $ length . (.callsTo) <$> it.wayBefore) whole
+      pure $ reviveState it.revived 10 since (ofNoPool vm (reverse whole)) { way = it.wayBefore } pool
+
+-- * Interactions
+
+interactionTests :: TestTree
+interactionTests = testGroup "Interactions"
+  [ testCase "a function with a contract counts once for each kind" $ do
+      let (one, first) = stepInteraction EchidnaDeep "deposit" [1, 1] Set.empty
+      (first, Set.toList one) @?= (True, [(EchidnaDeep, "deposit", 1)])
+      snd (stepInteraction EchidnaDeep "deposit" [1] one) @?= False
+      snd (stepInteraction EchidnaDeep "deposit" [1, 2] one) @?= True
+      snd (stepInteraction EchidnaDeep "withdraw" [1] one) @?= True
+      snd (stepInteraction MedusishDeep "deposit" [1] one) @?= True
+      snd (stepInteraction EchidnaDeep "deposit" [] one) @?= False
+
+  , testCase "a function has so many places" $ do
+      let (full, new) = stepInteraction EchidnaDeep "deposit" (addrs 1 20) Set.empty
+      (new, Set.size full) @?= (True, maxInteractionsPerFn)
+      stepInteraction EchidnaDeep "deposit" (addrs 100 1) full @?= (full, False)
+      snd (stepInteraction EchidnaDeep "withdraw" (addrs 100 1) full) @?= True
+
+  , testCase "a kind has so many places" $ do
+      let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"]
+          full = foldl' (\seen name -> fst $ stepInteraction EchidnaDeep name (addrs 1 20) seen) Set.empty names
+      Set.size full @?= maxSeenInteractions
+      stepInteraction EchidnaDeep "r" (addrs 1 1) full @?= (full, False)
+      snd (stepInteraction MedusishDeep "r" (addrs 1 1) full) @?= True
+  ]
+  where
+  addrs :: Int -> Int -> [Addr]
+  addrs from count = fromIntegral <$> take count [from ..]
+
+-- * Helpers
+
+campaign :: String -> IO CampaignConf
+campaign yaml = either assertFailure pure $ decoded yaml
+
+decoded :: String -> Either String CampaignConf
+decoded yaml = case Y.decodeEither' (BS8.pack yaml) of
+  Right (conf :: EConfigWithUsage) -> Right conf.econfig.campaignConf
+  Left e -> Left $ show e
+
+feedbackOf :: String -> IO FeedbackConf
+feedbackOf yaml = (.feedback) <$> campaign yaml
+
+-- | This config is refused, with these words.
+wrong :: String -> String -> Assertion
+wrong yaml part = case decoded yaml of
+  Left e -> assertBool e $ part `isInfixOf` e
+  Right _ -> assertFailure $ "not refused: " <> yaml
+
+-- | A test of a pool whose states 1, 2 and 3 follow each other, with 4 alone. A sequence of the
+-- corpus began at the third one. All have the same VM, which no pool looks at.
+poolCase :: String -> (StartPool -> Assertion) -> TestTree
+poolCase name check = testCase name $ do
+  vm <- stToIO $ initialVM False
+  let leave lane since way = addStateWith lane 10 (call <$> since) (ofNoPool vm []) { way }
+      one = leave BreakLane [1] [] emptyPool
+      two = leave DiverseLane [2, 3] (wayOf 1 one) one
+      three = leave NoFrontier [4] (wayOf 2 two) two
+      four = leave NoFrontier [5] [] three
+  check four
+    { beginnings = Map.singleton (EchidnaDeep, (1, [call 8])) (wayOf 3 four)
+    , staleSinceSec = 100
+    , milestonePts = 300
+    , epochCount = 2
+    }
+
+wayOf :: Int -> StartPool -> [Link]
+wayOf at pool = (pool.states Map.! at).way
+
+-- | 'nearest', with the number of the state in place of it
+found :: StartPool -> [Link] -> (Maybe Int, [Tx])
+found pool way = (start >>= number, between)
+  where
+  (start, between) = nearest pool way
+  number saved = case saved.way of
+    link : _ -> Just link.number
+    [] -> Nothing
+
+call :: Int -> Tx
+call n = basicTx "f" [AbiUInt 256 (fromIntegral n)] 0x10000 0x20000 maxGasPerBlock (0, 0)

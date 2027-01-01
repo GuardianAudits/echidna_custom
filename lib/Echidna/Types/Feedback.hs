@@ -76,8 +76,8 @@ data FeedbackConf = FeedbackConf
     -- ^ Whether one in five sequences of a deep worker begins in one of the two lanes
   , epochRefresh       :: !EpochRefreshMode
   , epochRefreshSeqs   :: !(Maybe Int)
-    -- ^ After so many sequences of all workers together that found nothing. Nothing: after
-    -- 900 seconds of the monotonic clock
+    -- ^ After so many sequences of all workers together that found nothing. Runs of foundry
+    -- workers that stay in Rust do not count. Nothing: after 900 seconds of the monotonic clock
   , corpusSelection    :: !CorpusSelectionMode
   , repeatMutation     :: !Bool
     -- ^ Whether the mutators can repeat a call, and splice and interleave more often

@@ -13,6 +13,7 @@ import Tests.Coverage (coverageTests)
 import Tests.Dictionary (dictionaryTests)
 import Tests.Encoding (encodingJSONTests)
 import Tests.Engines (engineTests)
+import Tests.Feedback (feedbackTests)
 import Tests.Foundry (foundryTests)
 import Tests.HitCounts (hitCountTests)
 import Tests.FoundryTestGen (foundryTestGenTests)
@@ -42,6 +43,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            [ atomicTests
            , hitCountTests
            , savedStateTests
+           , feedbackTests
            , storedNumbersTests
            , storedNumbersIntegrationTests
            , configTests

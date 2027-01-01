@@ -96,7 +96,8 @@ feedback:
   #where sequences of the corpus began), keepWays (all states), revive (the same, and states that
   #are too far away are made again), partial (states that no sequence of the corpus needs), off
   epochRefresh: legacy
-  #after how many sequences of all workers together that is; null: after 900 seconds
+  #after how many sequences of all workers together that is, without the runs of foundry workers
+  #that stay in Rust; null: after 900 seconds
   epochRefreshSeqs: null
   #how entries of the corpus are chosen: hybrid (85% weighted, 15% uniform), weighted, rank, uniform
   corpusSelection: hybrid

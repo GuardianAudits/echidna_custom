@@ -1,14 +1,17 @@
 module Echidna.Types.SavedState where
 
 import Control.DeepSeq (force)
-import Data.List (minimumBy)
+import Data.List (foldl', minimumBy, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Ord (comparing)
+import Data.Set qualified as Set
 
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Types.Core (CoreKind)
+import Echidna.Types.Feedback (EpochRefreshMode(..))
 import Echidna.Types.Stored (StoredPool, emptyStoredPool)
 import Echidna.Types.Tx (Tx)
 
@@ -62,10 +65,48 @@ data StartPool = StartPool
     -- ^ Global instruction count at last progress reset
   , epochCount :: !Int
     -- ^ Number of stagnation basin refreshes performed
+  , staleSeqCount :: !Int
+    -- ^ With @epochRefreshSeqs@: how many sequences of all workers ended since progress was
+    -- last reset
   }
 
 emptyPool :: StartPool
-emptyPool = StartPool Map.empty Map.empty 0 [] [] 0 0 0
+emptyPool = StartPool
+  { states = Map.empty
+  , beginnings = Map.empty
+  , clock = 0
+  , frontier = []
+  , diverseFrontier = []
+  , staleSinceSec = 0
+  , milestonePts = 0
+  , epochCount = 0
+  , staleSeqCount = 0
+  }
+
+-- | After a sequence, with the second of the monotonic clock (from 1 on) and the number of
+-- instructions covered: note progress, or begin a new epoch if there was none for too long,
+-- and say which one it is. Too long is 900 seconds, or so many sequences if a number is given.
+-- Only with the number every sequence has to come here.
+stepRefresh :: EpochRefreshMode -> Maybe Int -> Bool -> Int -> Int -> StartPool -> (StartPool, Maybe Int)
+stepRefresh mode afterSeqs brokeNew nowSec ptsNow pool
+  | mode == RefreshOff = (pool, Nothing)
+  | pool.staleSinceSec == 0 || brokeNew || ptsNow >= pool.milestonePts + 500 =
+      (pool { staleSinceSec = nowSec, milestonePts = max pool.milestonePts ptsNow, staleSeqCount = 0 }, Nothing)
+  | maybe (nowSec - pool.staleSinceSec >= 900) (ended >=) afterSeqs =
+      (refreshPoolBy mode nowSec ptsNow pool, Just (pool.epochCount + 1))
+  | isJust afterSeqs = (pool { staleSeqCount = ended }, Nothing)
+  | otherwise = (pool, Nothing)
+  where
+  ended = pool.staleSeqCount + 1
+
+refreshPoolBy :: EpochRefreshMode -> Int -> Int -> StartPool -> StartPool
+refreshPoolBy = \case
+  RefreshLegacy   -> refreshPool
+  RefreshKeepWays -> refreshPoolKeepingBeginnings
+  -- what it does more is in 'Echidna.Agent.Fuzzer.chooseStart'
+  RefreshRevive   -> refreshPoolKeepingBeginnings
+  RefreshPartial  -> refreshPoolPartial
+  RefreshOff      -> \_ _ -> id
 
 -- | Begin a new epoch at this second of the monotonic clock (from 1 on), with so many
 -- instructions covered: all states leave the pool, and sequences of the corpora count as begun
@@ -84,8 +125,8 @@ refreshPool :: Int -> Int -> StartPool -> StartPool
 refreshPool nowSec ptsNow pool = (refreshPoolKeepingBeginnings nowSec ptsNow pool) { beginnings = Map.empty }
 
 -- | 'refreshPool', but the ways to where the sequences of the corpora began stay. Their states
--- are gone, so 'nearest' gives all calls from setUp on for them. No campaign uses it yet: these
--- ways can be too long for a sequence, which changes what the workers run ('PassedOver').
+-- are gone, so 'nearest' gives all calls from setUp on for them. These ways can be too long for a
+-- sequence, which changes what the workers run ('PassedOver', or 'reviveWithin').
 refreshPoolKeepingBeginnings :: Int -> Int -> StartPool -> StartPool
 refreshPoolKeepingBeginnings nowSec ptsNow pool = pool
   { states = Map.empty
@@ -95,7 +136,15 @@ refreshPoolKeepingBeginnings nowSec ptsNow pool = pool
   , staleSinceSec = nowSec
   , milestonePts = ptsNow
   , epochCount = pool.epochCount + 1
+  , staleSeqCount = 0
   }
+
+-- | The same, but the states on the ways to where the sequences of the corpora began stay too.
+refreshPoolPartial :: Int -> Int -> StartPool -> StartPool
+refreshPoolPartial nowSec ptsNow pool = (refreshPoolKeepingBeginnings nowSec ptsNow pool)
+  { states = Map.restrictKeys pool.states needed }
+  where
+  needed = foldl' (foldl' $ \numbers link -> Set.insert link.number numbers) Set.empty pool.beginnings
 
 data FrontierLane = NoFrontier | BreakLane | DiverseLane
   deriving (Eq, Show)
@@ -141,11 +190,16 @@ addStateWith lane most since saved pool =
   diverse' = case lane of
     DiverseLane -> take 4 (now : filter (\k -> k /= now && not (sameRoot k)) pool.diverseFrontier)
     _           -> pool.diverseFrontier
-  pinned = frontier' ++ diverse'
+  states' = withoutUnused most (frontier' ++ diverse') states
+
+-- | If these are more than so many, these without the one that nobody has begun at for the longest
+-- time. Those with the given numbers stay while there are others.
+withoutUnused :: Int -> [Int] -> Map Int SavedState -> Map Int SavedState
+withoutUnused most pinned states = if Map.size states > most then Map.delete unused states else states
+  where
   evictable = [ entry | entry@(k, _) <- Map.toList states, k `notElem` pinned ]
   candidates = if null evictable then Map.toList states else evictable
   unused = fst $ minimumBy (comparing $ (.lastUse) . snd) candidates
-  states' = if Map.size states > most then Map.delete unused states else states
 
 -- | A sequence begins at this state.
 useState :: SavedState -> StartPool -> StartPool
@@ -164,6 +218,48 @@ nearest pool = go []
     link : before -> case Map.lookup link.number pool.states of
       Just saved -> (Just saved, between)
       Nothing -> go (link.callsTo <> between) before
+
+-- | How a state that left the pool is made again
+data Revival = Revival
+  { reviveFrom :: !(Maybe SavedState)
+    -- ^ The sequence begins there, or after setUp
+  , reviveBy :: ![Tx]
+    -- ^ and has just these calls
+  , revived :: !Int
+    -- ^ The number of the state where they lead
+  , wayBefore :: ![Link]
+    -- ^ The states that lead there from setUp, the last one first, without itself
+  }
+
+-- | On this way, the last state after the nearest one that is still there which at most so many
+-- calls reach again. Nothing: not even the first one.
+reviveWithin :: Int -> StartPool -> [Link] -> Maybe Revival
+reviveWithin room pool way = listToMaybe
+  [ Revival { reviveFrom, reviveBy, revived = link.number, wayBefore }
+  | link : wayBefore <- takeWhile isGone $ tails way
+  , let (reviveFrom, reviveBy) = nearest pool (link : wayBefore)
+  , not (null reviveBy), length reviveBy <= room
+  ]
+  where
+  isGone = \case
+    link : _ -> isNothing $ Map.lookup link.number pool.states
+    [] -> False
+
+-- | 'addState' for a state that was in the pool before, under its old number. Else the ways
+-- that lead there would not find it. Nothing else gets the number: the same calls from the
+-- same state lead to the same one.
+reviveState :: Int -> Int -> [Tx] -> SavedState -> StartPool -> StartPool
+reviveState number most since saved pool
+  -- another worker was faster
+  | number `Map.member` pool.states = pool
+  | otherwise =
+      let states = withoutUnused most (pool.frontier ++ pool.diverseFrontier) $
+            Map.insert number saved { way = Link number since : saved.way, lastUse = now } pool.states
+          !frontier = force $ filter (`Map.member` states) pool.frontier
+          !diverseFrontier = force $ filter (`Map.member` states) pool.diverseFrontier
+      in pool { states, clock = now, frontier, diverseFrontier }
+  where
+  now = pool.clock + 1
 
 -- | Where a sequence of a worker of a deep kind begins, for the count in the report
 data Beginning

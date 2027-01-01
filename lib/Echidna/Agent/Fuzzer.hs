@@ -43,13 +43,13 @@ import Echidna.Cluster.Worker (clusterStep)
 import Echidna.Events (extractEvents)
 import Echidna.Evm2 (handInCounts)
 import Echidna.Exec (execTx)
-import Echidna.Execution (replayCorpus, replayCorpusWith, beginningAt, callseqWith, callseqWithStateFlush, updateTests, withStoredValue)
+import Echidna.Execution (replayCorpus, replayCorpusWith, beginningAt, callseqWith, callseqWithStateFlush, leaveStartWith, updateTests, withStoredValue)
 import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
-import Echidna.Mutator.Corpus (getCorpusMutation, getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
-import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBase, medusishBaseActive, medusishBaseWith)
+import Echidna.Mutator.Corpus (getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
+import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBaseActive, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater)
 import Echidna.Shorten (waitUntilDone)
 import Echidna.Shrink (shrinkTest)
@@ -59,13 +59,14 @@ import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
-import Echidna.Types.Campaign (CoreNumbers(..), fillsDictionary, WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
+import Echidna.Types.Campaign (CoreNumbers(..), fillsDictionary, WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor, strategyFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusReplayComplete, markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Feedback (CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), Strategy(..))
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Beginning(..), Link(..), SavedState(..), StartPool(..), emptyPool, nearest, useState)
+import Echidna.Types.SavedState (Beginning(..), Link(..), Revival(..), SavedState(..), StartPool(..), emptyPool, nearest, reviveState, reviveWithin, useState)
 import Echidna.Types.Stored (emptyStoredPool)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
@@ -268,9 +269,9 @@ fuzzerLoop foundry callback vm testLimit bus = do
   setUpAddrs = Set.fromList $ AbiAddress . forceAddr <$> Map.keys vm.env.contracts
 
   syncSharedWholeCalls lastSyncedRef = do
-    inter <- asks (.cfg.campaignConf.contractInteractions)
+    novelty <- asks (.cfg.campaignConf.feedback.interactionNovelty)
     fills <- gets fillsDictionary
-    when (inter && fills) $ do
+    when (novelty && fills) $ do
       shared <- asks (.sharedWholeCalls) >>= liftIO . readIORef
       let sz = Set.size shared
       prev <- liftIO $ readIORef lastSyncedRef
@@ -281,11 +282,18 @@ fuzzerLoop foundry callback vm testLimit bus = do
   ownSequence lastSyncedRef = do
     syncSharedWholeCalls lastSyncedRef
     deep <- gets (isDeep . (.core))
-    (start, between, material) <- if deep then chooseStart else (Nothing, [],) <$> ownMaterial
+    (start, between, next) <- if deep then chooseStart else (Nothing, [],) . Make <$> ownMaterial
     known <- asks (.cfg.campaignConf.knownAddresses)
     knowingContractsOf (if known then start else Nothing) $ do
-      choices <- randseq material vm.env.contracts
-      void $ callseqWith (Just $ beginningAt start) Generated callback vm $ map (fmap Just) $ map pure between <> choices
+      let play choices = callseqWith (Just $ beginningAt start) Generated callback vm $ map (pure . Just) between <> choices
+      case next of
+        Make material -> randseq material vm.env.contracts >>= void . play . map (fmap Just)
+        LeaveAgain revival -> do
+          -- asked for a call after the last one: no failure ended the sequence before
+          arrivedRef <- liftIO $ newIORef False
+          (end, _) <- play [Nothing <$ liftIO (writeIORef arrivedRef True)]
+          arrived <- liftIO $ readIORef arrivedRef
+          when arrived $ leaveAgain revival end
     modify' $ \worker ->
       let !live = forceActiveAddrs $ filter (`Set.member` setUpAddrs) worker.genDict.activeAddrs
       in (worker { genDict = worker.genDict { activeAddrs = live } } :: WorkerState)
@@ -449,6 +457,35 @@ data Material = Material
     -- ^ The number of calls
   }
 
+-- | What comes after the calls that lead from the start to where the sequence wants to begin
+data Next
+  = Make Material
+  | LeaveAgain Revival
+    -- ^ Nothing: these calls make a state again that had left the pool, which gets it back
+
+-- | Put a state back into the pool where the last sequence ended.
+leaveAgain :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => Revival -> VM Concrete -> m ()
+leaveAgain revival end = do
+  env <- ask
+  kind <- gets (.core)
+  values <- gets (.storedValues)
+  let whole = foldMap (reverse . (.calls)) revival.reviveFrom <> revival.reviveBy
+  liftIO $ leaveStartWith (reviveState revival.revived) env kind revival.wayBefore whole values end
+
+-- | The rules of the campaign for the kind of this worker
+ownStrategy :: (MonadReader Env m, MonadState WorkerState m) => m Strategy
+ownStrategy = do
+  env <- ask
+  strategyFor env.cfg.campaignConf (isJust env.starts) <$> gets (.core)
+
+-- | One entry of a corpus, which must not be empty
+selectBy :: MonadRandom m => CorpusSelectionMode -> Corpus -> m (Int, [Tx])
+selectBy = \case
+  SelectHybrid   -> selectEntryHybrid
+  SelectWeighted -> selectEntry
+  SelectByRank   -> selectEntryByRank
+  SelectUniform  -> selectEntryUniform
+
 -- | What the rules give a worker for each sequence. Only 'chooseStart' takes something else.
 ownMaterial :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Material
 ownMaterial = Material <$> ownCorpus <*> gets (.rules.freshShare) <*> asks (.cfg.campaignConf.seqLen)
@@ -461,15 +498,17 @@ ownMaterial = Material <$> ownCorpus <*> gets (.rules.freshShare) <*> asks (.cfg
 -- it and all others that began there, so each is taken as often as from the whole corpus.
 -- When that state is gone, the calls from the nearest one before it that is still there come
 -- first. If they took more than half of the sequence, too little would be left to find
--- something new, so nothing is taken from the corpus then.
+-- something new, so nothing is taken from the corpus then. With 'RefreshRevive' the sequence
+-- makes only these calls, as far as it has room, and puts the state back where they lead.
 --
 -- Without the corpus it begins at any state of the pool or, all with the same chance, at
 -- one on the way there, and setUp is one of them.
 chooseStart
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
-  => m (Maybe SavedState, [Tx], Material)
+  => m (Maybe SavedState, [Tx], Next)
 chooseStart = do
   kind <- gets (.core)
+  strategy <- ownStrategy
   own <- ownMaterial
   poolRef <- asks (.starts)
   pool <- maybe (pure emptyPool) (liftIO . readIORef) poolRef
@@ -477,27 +516,26 @@ chooseStart = do
     wayTo entry = Map.findWithDefault [] (kind, entry) pool.beginnings
     count how = modify' $ \worker ->
       (worker { beginnings = MapStrict.insertWith (+) how 1 worker.beginnings } :: WorkerState)
-    begin start between material how = do
+    begin start between next how = do
       count how
       liftIO $ forM_ poolRef $ \ref -> forM_ start $ \saved -> atomicModifyIORef' ref $ \now -> (useState saved now, ())
-      pure (start, between, material)
+      pure (start, between, next)
     withoutCorpus = do
       let material = Material { corpus = mempty, freshShare = 0, room = own.room }
       start <- if null pool.states then pure Nothing else do
         saved <- snd . (`Map.elemAt` pool.states) <$> getRandomR (0, length pool.states - 1)
         let alive = mapMaybe ((`Map.lookup` pool.states) . (.number)) saved.way
         rElem $ Nothing :| map Just alive
-      begin start [] material $ if isJust start then OnTheWay else AfterSetUp
+      begin start [] (Make material) $ if isJust start then OnTheWay else AfterSetUp
   share <- asks (.cfg.campaignConf.fromSetUp)
   -- without the setting no dice are thrown
   atSetUp <- if share > 0 then (< share) <$> getRandom else pure False
-  interOn <- asks (.cfg.campaignConf.contractInteractions)
   let aliveBreak = mapMaybe (`Map.lookup` pool.states) pool.frontier
       aliveDiverse = mapMaybe (`Map.lookup` pool.states) pool.diverseFrontier
       hasFrontier = not (null aliveBreak) || not (null aliveDiverse)
-  useFrontier <- if interOn && hasFrontier then (< (0.20 :: Float)) <$> getRandom else pure False
+  useFrontier <- if strategy.useFrontier && hasFrontier then (< (0.20 :: Float)) <$> getRandom else pure False
   onlyFresh <- (<= own.freshShare) <$> getRandom
-  if atSetUp then begin Nothing [] own { corpus = Set.filter (null . wayTo) own.corpus } AfterSetUp
+  if atSetUp then begin Nothing [] (Make own { corpus = Set.filter (null . wayTo) own.corpus }) AfterSetUp
   else if useFrontier then do
     useDiverse <- if null aliveBreak then pure True
                   else if null aliveDiverse then pure False
@@ -509,23 +547,19 @@ chooseStart = do
       _                      -> rElem (NE.fromList lane)
     let fromSaved entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 saved.way)
         material = Material { corpus = Set.filter fromSaved own.corpus, freshShare = 0.25, room = own.room }
-    begin (Just saved) [] material OwnState
+    begin (Just saved) [] (Make material) OwnState
   else if onlyFresh || null own.corpus then withoutCorpus else do
-    fair <- asks (.cfg.campaignConf.fairCorpus)
-    inter <- asks (.cfg.campaignConf.contractInteractions)
-    let pickStart | fair && isMedusish kind = selectEntryUniform
-                  | fair = selectEntryByRank
-                  | inter = selectEntryHybrid
-                  | otherwise = selectEntry
-    way <- wayTo <$> pickStart own.corpus
+    way <- wayTo <$> selectBy strategy.selectMode own.corpus
     let (start, between) = nearest pool way
         fromThere entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 way)
         material = Material { corpus = Set.filter fromThere own.corpus, freshShare = 0, room = own.room - length between }
-    if 2 * length between > own.room then count PassedOver >> withoutCorpus else
-      begin start between material $ if
-        | not (null between) -> BeforeIt
-        | isJust start -> OwnState
-        | otherwise -> AfterSetUp
+        revival = if strategy.refreshMode == RefreshRevive then reviveWithin own.room pool way else Nothing
+        how | not (null between) = BeforeIt
+            | isJust start = OwnState
+            | otherwise = AfterSetUp
+    if | 2 * length between <= own.room -> begin start between (Make material) how
+       | Just again <- revival -> begin again.reviveFrom again.reviveBy (LeaveAgain again) BeforeIt
+       | otherwise -> count PassedOver >> withoutCorpus
 
 -- | Generate a new sequences of transactions, either using the corpus or with
 -- randomly created transactions. Each action gives one transaction, see 'callseqDeciding'.
@@ -659,9 +693,12 @@ genStandardSeq
 genStandardSeq material deployedContracts = do
        env <- ask
        rules <- gets (.rules)
+       strategy <- ownStrategy
        let world = env.world
-           (mc1, mc2, mc3, mc4) = env.cfg.campaignConf.mutConsts
-           mutConsts = if env.cfg.campaignConf.contractInteractions then (mc1, mc2, mc3, max 75 mc4) else (mc1, mc2, mc3, mc4)
+           mutConsts = case fromIntegral <$> strategy.mutationConsts of
+             [c1, c2, c3, c4] -> (c1, c2, c3, c4)
+             -- never so: 'strategyFor' gives four
+             _ -> fromConsts env.cfg.campaignConf.mutConsts
            seqLen = material.room
 
        -- 3. Standard fuzzing behavior (no prioritized sequence selected)
@@ -673,17 +710,12 @@ genStandardSeq material deployedContracts = do
        -- the values of the storage come in when the call runs, and only into new calls
        randTxs <- map (>>= withStoredValue) <$> decideBy decide (replicate seqLen $ genTx world deployedContracts)
        -- Generate a random mutator
-       cmut <- if seqLen == 1 then seqMutatorsStateless (fromConsts mutConsts)
-                              else if env.cfg.campaignConf.contractInteractions
-                                then seqMutatorsStatefulActive (fromConsts mutConsts)
-                                else seqMutatorsStateful (fromConsts mutConsts)
+       cmut <- if | seqLen == 1 -> seqMutatorsStateless mutConsts
+                  | env.cfg.campaignConf.feedback.repeatMutation -> seqMutatorsStatefulActive mutConsts
+                  | otherwise -> seqMutatorsStateful mutConsts
        -- Fetch the mutator
-       let mut = if env.cfg.campaignConf.fairCorpus
-                   then getCorpusMutationWith (fmap snd . selectEntryByRank) env.cfg.campaignConf.smallSteps cmut
-                   else if env.cfg.campaignConf.contractInteractions
-                     then getCorpusMutationWith (fmap snd . selectEntryHybrid) env.cfg.campaignConf.smallSteps cmut
-                     else getCorpusMutation env.cfg.campaignConf.smallSteps cmut
-       let effFresh = if env.cfg.campaignConf.contractInteractions && not (isMedusish core) then min material.freshShare 0.10 else material.freshShare
+       let mut = getCorpusMutationWith (fmap snd . selectBy strategy.mutatorSelect) env.cfg.campaignConf.smallSteps cmut
+           effFresh = maybe id min strategy.freshShareCap material.freshShare
        onlyFresh <- if effFresh > 0 then (<= effFresh) <$> getRandom else pure False
        if null material.corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
@@ -698,11 +730,9 @@ genMedusishSeq
 genMedusishSeq material deployedContracts = do
   env <- ask
   rules <- gets (.rules)
-  (slots, changed) <- if env.cfg.campaignConf.fairCorpus
-    then medusishBaseWith (fmap snd . selectEntryUniform) material.freshShare material.room material.corpus
-    else if env.cfg.campaignConf.contractInteractions
-      then medusishBaseActive (fmap snd . selectEntryHybrid) material.freshShare material.room material.corpus
-      else medusishBase material.freshShare material.room material.corpus
+  strategy <- ownStrategy
+  (slots, changed) <- (if strategy.medusaRepeat then medusishBaseActive else medusishBaseWith)
+    (fmap snd . selectBy strategy.selectMode) material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts >>= withStoredValue
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx

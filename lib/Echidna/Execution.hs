@@ -52,10 +52,12 @@ import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..), isMedusish, nameOf)
+import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.Coverage (coverageStats)
+import Echidna.Types.Feedback (EpochRefreshMode(..), FeedbackConf(..), ShareWeightMode(..), allowHooksFor)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addDiverseFrontierState, addFrontierState, addState, refreshPool)
+import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addDiverseFrontierState, addFrontierState, addState, stepRefresh)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Stored
   ( StoredConf(..), StoredPool, StoredStats(..), countDraw, countWrites, drawStoredValueWith, emptyStoredPool, isEmptyPool
@@ -195,6 +197,7 @@ callseqWith coreRun origin publishState vm choices = do
   -- optimization and gas info, and pick our execution function appropriately
   let
     conf = env.cfg.campaignConf
+    feedback = conf.feedback
     coverageEnabled = conf.coverageEnabled
   -- the logs of the last call from before its revert was undone, which have the
   -- reason of a failed assertion
@@ -238,7 +241,9 @@ callseqWith coreRun origin publishState vm choices = do
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
+  coreKind <- gets (.core)
   let
+    allowHooks = allowHooksFor feedback (isJust env.starts) coreKind
     watched vmi tx = do
       (r, new) <- foundNew $ execFunc vmi tx
       (ix, _) <- liftIO $ readIORef foundRef
@@ -264,11 +269,9 @@ callseqWith coreRun origin publishState vm choices = do
       (r, new) <- foundNew $ maybe execFunc (const watched) env.breakCollector vmi tx
       when (rules.decide == CallByCall) $ learn $ valuesOfCall env rules dictBefore vmi tx r
       when (isJust env.starts) noteStored
-      coreKind <- gets (.core)
-      let allowHooks = coreKind /= Foundry || isJust env.starts
-      touchedNow <- if allowHooks && (conf.activeContracts || conf.contractInteractions) then noteTouched else pure []
-      interacted <- if allowHooks && conf.contractInteractions && not isReplaying then checkInteraction tx touchedNow else pure False
-      extremumHit <- if allowHooks && conf.contractInteractions && not isReplaying && not (null touchedNow) then checkStorageExtrema else pure False
+      touchedNow <- if allowHooks && (conf.activeContracts || feedback.interactionNovelty || feedback.storageExtrema) then noteTouched else pure []
+      interacted <- if allowHooks && feedback.interactionNovelty && not isReplaying then checkInteraction tx touchedNow else pure False
+      extremumHit <- if allowHooks && feedback.storageExtrema && not isReplaying && not (null touchedNow) then checkStorageExtrema else pure False
       when extremumHit $ liftIO $ writeIORef extremumRef True
       when new $ liftIO $ writeIORef realNewRef True
       let new' = new || interacted || extremumHit
@@ -290,7 +293,8 @@ callseqWith coreRun origin publishState vm choices = do
   let ownDisputes e = e { evm2 = (\evm2 -> evm2 { disputed }) <$> e.evm2 } :: Env
   -- a sequence of the corpus runs whole: what it reached before, it has to reach again
   let endAtFailure = rules.endAtFailure && not isReplaying
-  let onNewBreak callsAt vmAt = when (conf.contractInteractions && not isReplaying && not (null callsAt)) $ do
+  -- a new failure is also progress for the refresh of the pool
+  let onNewBreak callsAt vmAt = when ((feedback.swarmOnBreak || feedback.epochRefresh /= RefreshOff) && not isReplaying && not (null callsAt)) $ do
         valsAt <- gets (.storedValues)
         liftIO $ writeIORef breakStateRef $ Just (callsAt, valsAt, vmAt)
   (results, vm', eventDiffs) <- local ownDisputes $ evalSeqWithBreak onNewBreak publishState endAtFailure vm0 (start, before)
@@ -347,23 +351,12 @@ callseqWith coreRun origin publishState vm choices = do
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
     realNew <- liftIO $ readIORef realNewRef
     nseqs <- gets (.ncallseqs)
-    when (realNew && conf.contractInteractions && not isReplaying && nseqs > 500) $ do
+    when (realNew && feedback.crossShareCoverage && not isReplaying && nseqs > 500) $ do
       isGlobalNew <- liftIO $ atomicModifyIORef' env.lastSharedPoints $ \prev ->
         if points > prev then (points, True) else (prev, False)
       when isGlobalNew $ do
         liftIO $ leaveDiverseFrontierStart env kind way startCalls startVals startVm
-        let after = afterStart inCorpus
-            targets = [ k | k <- [EchidnaDeep, MedusishDeep], k /= kind, Map.member k env.otherCorpora || k == EchidnaDeep ]
-        unless (null after) $ forM_ targets $ \other -> do
-          let ref = corpusFor env other
-          curCorp <- liftIO $ readIORef ref
-          let w = case Set.lookupMax curCorp of
-                    Just (mx, _) -> mx + 1
-                    Nothing      -> 1
-              !entry = force (w, after)
-          unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
-            (pool { beginnings = MapStrict.insert (other, entry) way pool.beginnings } :: StartPool, ())
-          liftIO $ atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+        liftIO $ shareWith env False (filter (/= kind) deepKinds) way $ afterStart inCorpus
     newSize <- liftIO $ totalCorpusSize env
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
     foundHow <- gets (.nowRunning)
@@ -380,46 +373,29 @@ callseqWith coreRun origin publishState vm choices = do
 
   -- Whenever a test fails for the first time, share that exact state & sequence across deep cores
   -- so all workers immediately swarm the bug-producing state for sibling bugs.
-  coreAtEnd <- gets (.core)
   brokeState <- liftIO $ readIORef breakStateRef
-  when ((coreAtEnd /= Foundry || isJust env.starts) && conf.contractInteractions && not isReplaying) $ case brokeState of
-    Nothing -> pure ()
-    Just (bCalls, bVals, bVm) -> do
-      kind <- gets (.core)
-      liftIO $ leaveFrontierStart env kind way bCalls bVals bVm
-      let after = afterStart bCalls
-          targets = [ k | k <- [EchidnaDeep, MedusishDeep], Map.member k env.otherCorpora || k == EchidnaDeep ]
-      unless (null after) $ forM_ targets $ \target -> do
-        let ref = corpusFor env target
-        curCorp <- liftIO $ readIORef ref
-        let w = case Set.lookupMax curCorp of
-                  Just (mx, _) -> mx + 1
-                  Nothing      -> 1
-            !entry = force (w, after)
-        unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
-          (pool { beginnings = MapStrict.insert (target, entry) way pool.beginnings } :: StartPool, ())
-        liftIO $ atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+  when (allowHooks && feedback.swarmOnBreak) $ forM_ brokeState $ \(bCalls, bVals, bVm) -> liftIO $ do
+    leaveFrontierStart env coreKind way bCalls bVals bVm
+    shareWith env True deepKinds way $ afterStart bCalls
 
-  -- Soft stagnation epoch refresh: if 900s (15 min) pass with no new test failure and <500 new
-  -- instructions, refresh StartPool and slotExtrema to escape converged state basins while keeping
-  -- coverage bitmaps, found bugs, corpus, seenInteractions, and learned dictionaries intact. Only
-  -- the ways to where the sequences of the corpus began are cleared, see 'refreshPool'.
-  when (conf.contractInteractions && not isReplaying) $ forM_ env.starts $ \starts -> do
+  -- Soft stagnation epoch refresh: if 900s (15 min) pass, or epochRefreshSeqs sequences, with no
+  -- new test failure and <500 new instructions, refresh StartPool and slotExtrema to escape
+  -- converged state basins while keeping coverage bitmaps, found bugs, corpus, seenInteractions,
+  -- and learned dictionaries intact. What of the pool stays says 'epochRefresh'.
+  when (feedback.epochRefresh /= RefreshOff && not isReplaying) $ forM_ env.starts $ \starts -> do
     nseqsNow <- gets (.ncallseqs)
     let brokeNew = isJust brokeState
-    when (brokeNew || nseqsNow `mod` 128 == 0) $ do
+    -- a number of sequences has to count each one, for the clock a look now and then is enough
+    when (brokeNew || isJust feedback.epochRefreshSeqs || nseqsNow `mod` 128 == 0) $ do
       ptsNow <- liftIO $ atomicReadInt env.coveragePoints
       -- at least 1: a 0 in 'staleSinceSec' means that it was never set, and the clock can start at boot
       nowSec <- liftIO $ max 1 . fromIntegral . (`div` 1_000_000_000) <$> getMonotonicTimeNSec
-      doRefresh <- liftIO $ atomicModifyIORef' starts $ \pool ->
-        if pool.staleSinceSec == 0 || brokeNew || ptsNow >= pool.milestonePts + 500
-          then (pool { staleSinceSec = nowSec, milestonePts = max pool.milestonePts ptsNow }, Nothing)
-          else if nowSec - pool.staleSinceSec >= 900
-            then (refreshPool nowSec ptsNow pool, Just (pool.epochCount + 1))
-            else (pool, Nothing)
+      doRefresh <- liftIO $ atomicModifyIORef' starts $
+        stepRefresh feedback.epochRefresh feedback.epochRefreshSeqs brokeNew nowSec ptsNow
       forM_ doRefresh $ \epochN -> liftIO $ do
         atomicModifyIORef' env.slotExtrema $ const (MapStrict.empty, ())
-        hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] 900s stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus ways cleared)"
+        hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] " <> maybe "900s" (\n -> show n <> " sequences") feedback.epochRefreshSeqs
+          <> " stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus ways " <> waysAfter feedback.epochRefresh <> ")"
 
   -- Unless it was done after each call, we now try to parse the return values as
   -- solidity constants, and add them to 'GenDict', together with the new addresses
@@ -444,6 +420,49 @@ callseqWith coreRun origin publishState vm choices = do
       }
 
   pure (resetTxTransientState vm', newCoverage)
+  where
+  waysAfter :: EpochRefreshMode -> String
+  waysAfter = \case
+    RefreshLegacy  -> "cleared"
+    RefreshPartial -> "kept, with their states"
+    _              -> "kept"
+
+-- | The kinds that get what others found, whether the campaign has workers of them or not
+deepKinds :: [CoreKind]
+deepKinds = [EchidnaDeep, MedusishDeep]
+
+-- | Put calls into the corpora of other kinds, with the way to the state where they begin.
+shareWith
+  :: Env
+  -> Bool -- ^ Whether a test failed after them for the first time
+  -> [CoreKind] -> [Link] -> [Tx] -> IO ()
+shareWith env isBreakSwarm kinds way calls = unless (null calls) $ forM_ kinds $ \kind -> do
+  let ref = corpusFor env kind
+  corpus <- readIORef ref
+  let !entry = force (computeShareWeight env.cfg.campaignConf.feedback.shareWeight isBreakSwarm corpus, calls)
+  -- first, or another worker could take the calls for some after setUp
+  unless (null way) $ forM_ env.starts $ \starts -> atomicModifyIORef' starts $ \pool ->
+    (pool { beginnings = MapStrict.insert (kind, entry) way pool.beginnings } :: StartPool, ())
+  atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+
+-- | The weight of a sequence that comes into this corpus from another kind of worker, which
+-- counts its sequences by itself. With 'ShareMedian' it is never more than the highest one
+-- there, so many shared sequences cannot drive the weights up, whatever they are.
+computeShareWeight
+  :: ShareWeightMode
+  -> Bool -- ^ Whether a test failed after it for the first time
+  -> Corpus -> Int
+computeShareWeight mode isBreakSwarm corpus = case fst <$> Set.lookupMax corpus of
+  Nothing -> 1
+  Just highest -> case mode of
+    ShareMaxPlusOne -> highest + 1
+    ShareMedian | isBreakSwarm -> max 1 $ min highest (2 * median)
+                | otherwise -> max 1 median
+  where
+  -- the corpus is in the order of the weights. Of an even number the mean of both in the middle
+  size = Set.size corpus
+  weightAt at = fst $ Set.elemAt at corpus
+  median = (weightAt ((size - 1) `div` 2) + weightAt (size `div` 2)) `div` 2
 
 -- | Append values to the dictionary of the worker, if it makes calls with it
 learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
@@ -581,9 +600,7 @@ maxSeenInteractions = 256
 maxInteractionsPerFn :: Int
 maxInteractionsPerFn = 16
 
--- | Treat the first storage-writing call of a function targeting a live, initial deployed
--- contract as a novel interaction (bounded globally and per function), recording it in
--- wholeCalls and marking newCoverage so the sequence and state are kept.
+-- | The addresses in an argument, also inside of arrays and structs
 extractCallAddrs :: AbiValue -> [Addr]
 extractCallAddrs = \case
   AbiAddress a        -> [a]
@@ -592,6 +609,23 @@ extractCallAddrs = \case
   AbiTuple vs         -> concatMap extractCallAddrs vs
   _                   -> []
 
+-- | What of these calls of a function with active contracts as arguments was not seen yet for
+-- this kind of worker, added to what was seen as far as there is room, and whether that is any.
+stepInteraction
+  :: CoreKind -> FunctionName -> [Addr]
+  -> Set (CoreKind, FunctionName, Addr) -> (Set (CoreKind, FunctionName, Addr), Bool)
+stepInteraction core name targets seen
+  | forCore >= maxSeenInteractions || null picked = (seen, False)
+  | otherwise = (Set.union seen (Set.fromList picked), True)
+  where
+  forCore = Set.size $ Set.filter (\(k, _, _) -> k == core) seen
+  forFn = Set.size $ Set.filter (\(k, n, _) -> k == core && n == name) seen
+  fresh = [ (core, name, a) | a <- List.nub targets, (core, name, a) `Set.notMember` seen ]
+  picked = take (max 0 $ min (maxSeenInteractions - forCore) (maxInteractionsPerFn - forFn)) fresh
+
+-- | Treat the first storage-writing call of a function targeting a live, initial deployed
+-- contract as a novel interaction (bounded globally and per function), recording it in
+-- wholeCalls and marking newCoverage so the sequence and state are kept.
 checkInteraction :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => Tx -> [Addr] -> m Bool
 checkInteraction _ [] = pure False
 checkInteraction tx _ = case tx.call of
@@ -602,14 +636,7 @@ checkInteraction tx _ = case tx.call of
         targets = [ a | a <- concatMap extractCallAddrs args, AbiAddress a `elem` active ]
     if null targets then pure False else do
       ref <- asks (.seenInteractions)
-      added <- liftIO $ atomicModifyIORef' ref $ \seen ->
-        let forCore = Set.size $ Set.filter (\(k, _, _) -> k == core) seen
-        in if forCore >= maxSeenInteractions then (seen, False) else
-          let forFn = Set.size $ Set.filter (\(k, n, _) -> k == core && n == name) seen
-              fresh = [ (core, name, a) | a <- List.nub targets, (core, name, a) `Set.notMember` seen ]
-              takeN = max 0 $ min (maxSeenInteractions - forCore) (maxInteractionsPerFn - forFn)
-              picked = take takeN fresh
-          in if null picked then (seen, False) else (Set.union seen (Set.fromList picked), True)
+      added <- liftIO $ atomicModifyIORef' ref $ stepInteraction core name targets
       when added $ do
         sharedRef <- asks (.sharedWholeCalls)
         liftIO $ atomicModifyIORef' sharedRef $ \s ->
