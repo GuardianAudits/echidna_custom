@@ -30,6 +30,7 @@ import Tests.Sample (sampleTests)
 import Tests.SavedState (savedStateTests)
 import Tests.Seed (seedTests)
 import Tests.SourceMapping (sourceMappingTests)
+import Tests.Supervision (supervisionTests)
 import Tests.Symbolic (symbolicTests)
 import Tests.Values (valuesTests)
 
@@ -67,5 +68,6 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , engineTests
            , clusterTests
            , launchTests
+           , supervisionTests
            , symbolicTests
            ]

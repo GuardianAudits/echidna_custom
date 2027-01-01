@@ -8,6 +8,7 @@ module Echidna.Evm2
   ( Evm2
   , newEvm2
   , startWorker
+  , resetWorkerMachine
   , callEvm2
   , writtenBy
   , touchedBy

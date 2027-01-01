@@ -12,11 +12,14 @@ import Control.Monad.Catch
 import Control.Monad.Reader
 import Control.Monad.State.Strict hiding (state)
 import Data.ByteString.Lazy qualified as BS
+import Data.Functor ((<&>))
 import Data.Map (Map)
-import Data.Maybe (mapMaybe)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust, mapMaybe)
 import Data.Sequence ((|>))
 import Data.Text (Text, unpack)
 import Data.Time
+import GHC.Clock (getMonotonicTimeNSec)
 import Graphics.Vty qualified as Vty
 import Graphics.Vty.Config (VtyUserConfig, defaultConfig, configInputMap)
 import Graphics.Vty.CrossPlatform (mkVty)
@@ -24,7 +27,7 @@ import Graphics.Vty.Input.Events
 import System.Console.ANSI (hNowSupportsANSI)
 import System.Signal
 import UnliftIO
-  ( atomically, MonadUnliftIO, IORef, newIORef, modifyIORef', readIORef, hFlush, stdout , writeIORef, timeout)
+  ( atomically, MonadUnliftIO, IORef, newIORef, atomicModifyIORef', modifyIORef', readIORef, hFlush, stdout , writeIORef, timeout, tryAny)
 import UnliftIO.Concurrent hiding (killThread, threadDelay)
 
 import EVM.Fetch qualified
@@ -34,6 +37,7 @@ import Echidna.ABI
 import Echidna.Campaign (spawnListener)
 import Echidna.Cluster.Breaks (breakSummary)
 import Echidna.Cluster.Setup (clusterStatus)
+import Echidna.Evm2 (resetWorkerMachine)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalStatus)
 import Echidna.Output.Corpus (saveCorpusEvent)
 import Echidna.Output.JSON qualified
@@ -48,7 +52,7 @@ import Echidna.Prune (startPruning)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (coreOf, splitAmong)
+import Echidna.Types.Core (CoreKind(Foundry), coreOf, placeOf, splitAmong)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail, isOptimizationTest, needsShrinking)
 import Echidna.Types.Tx (Tx)
@@ -68,6 +72,52 @@ data UIEvent =
 data GasTracker = GasTracker
   { lastUpdateTime :: LocalTime
   , totalGasConsumed :: Int
+  }
+
+-- | How often a worker that crashed is started again before it stays dead.
+maxWorkerRestarts :: Int
+maxWorkerRestarts = 3
+
+-- | Run an action and, when it crashes, run it again, at most so many times. The
+-- action gets how many restarts there were before it, the handler the number of the
+-- restart that comes now and the reason. 'Left' is the crash after which none was left.
+--
+-- Asynchronous exceptions are no crashes: somebody wants the thread to end. They
+-- go through at once, and so does whatever the handler throws.
+runSupervised :: Int -> (Int -> IO a) -> (Int -> SomeException -> IO ()) -> IO (Either SomeException a)
+runSupervised restarts act beforeRestart = go 0
+  where
+  go done = tryAny (act done) >>= \case
+    Left e | done < restarts -> do
+      beforeRestart (done + 1) e
+      go (done + 1)
+    result -> pure result
+
+-- | The state of a worker with what it did before its crashes. The first argument
+-- is 'logicalCoverageMaxReasons', the second one what it did then.
+withEarlier :: Int -> WorkerState -> WorkerState -> WorkerState
+withEarlier maxReasons earlier worker = worker
+  { ncallseqs = earlier.ncallseqs + worker.ncallseqs
+  , ncalls = earlier.ncalls + worker.ncalls
+  , totalGas = earlier.totalGas + worker.totalGas
+  , usedStarts = Map.unionWith (\(began, found) (began', found') -> (began + began', found + found')) earlier.usedStarts worker.usedStarts
+  , beginnings = Map.unionWith (+) earlier.beginnings worker.beginnings
+  , sampledFunctions = Map.unionWith mergeSampleStats earlier.sampledFunctions worker.sampledFunctions
+  , logicalCoverage = mergeLogicalCoverage maxReasons [earlier.logicalCoverage, worker.logicalCoverage]
+    -- the reports name the seed of the campaign, not the one it went on with
+  , genDict = worker.genDict { defSeed = earlier.genDict.defSeed }
+  }
+
+-- | The same worker, but all that 'withEarlier' adds is still to be done.
+withoutCounts :: WorkerState -> WorkerState
+withoutCounts worker = worker
+  { ncallseqs = 0
+  , ncalls = 0
+  , totalGas = 0
+  , usedStarts = mempty
+  , beginnings = mempty
+  , sampledFunctions = mempty
+  , logicalCoverage = initialWorkerState.logicalCoverage
   }
 
 -- | Set up and run an Echidna 'Campaign' and display interactive UI or
@@ -120,10 +170,12 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
   liftIO $
     resetInitialCorpusReplayState env.initialCorpusReplayRef initialCorpusReplayWorkers
   corpusSaverStopVar <- spawnListener (saveCorpusEvent env)
+  -- what workers did before they crashed, by their number
+  earlierRef <- liftIO $ newIORef Map.empty
 
   let spawnWorkers =
         forM (zip corpusChunks [0..(nworkers-1)]) $
-          liftIO . uncurry (spawnWorker perWorkerTestLimit)
+          liftIO . uncurry (spawnWorker earlierRef perWorkerTestLimit)
 
   pruners <- liftIO $ startPruning env vm dict.defSeed
 
@@ -149,7 +201,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
 
         now <- getTimestamp
         tests <- traverse readIORef env.testRefs
-        states <- workerStates workers
+        states <- workerStates earlierRef workers
         writeBChan uiChannel (CampaignUpdated now tests states)
 
         -- TODO: remove and use events for this
@@ -207,7 +259,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
 
       liftIO $ mapM_ killThread (ticker : pruners)
 
-      states <- workerStates workers
+      states <- workerStates earlierRef workers
       liftIO . putStrLn =<< ppCampaign states
 
       pure states
@@ -238,7 +290,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       lastUpdateRef <- liftIO $ newIORef $ GasTracker startTime 0
 
       let printStatus = do
-            states <- liftIO $ workerStates workers
+            states <- liftIO $ workerStates earlierRef workers
             time <- timePrefix <$> getTimestamp
             line <- statusLine env states lastUpdateRef
             let statusMsg = time <> "[status] " <> line
@@ -262,7 +314,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       -- print final status regardless of the last scheduled update
       liftIO printStatus
 
-      states <- liftIO $ workerStates workers
+      states <- liftIO $ workerStates earlierRef workers
 
       case outputFormat of
         JSON ->
@@ -275,28 +327,80 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
 
   where
 
-  spawnWorker testLimit corpusChunk workerId = do
+  spawnWorker earlierRef testLimit corpusChunk workerId = do
     stateRef <- newIORef initialWorkerState
-    let bus = env.bus
+    restartsRef <- newIORef (0 :: Int)
+    -- the start files that this worker has not begun yet
+    unreadRef <- newIORef corpusChunk
+    -- whether the campaign waits for this worker to replay its start files
+    awaitedRef <- newIORef $ not $ null corpusChunk
+    let
+      bus = env.bus
+      conf = env.cfg.campaignConf
+      workerType = workerIDToType conf workerId
+      isFoundry = workerType == FuzzWorker && coreOf conf.cores workerId == Foundry
+
+      -- Microseconds until the time limit, the same one for all restarts. Negative: there is none
+      timeLeft began = case env.cfg.uiConf.maxTime of
+        Just seconds | seconds >= 0 -> do
+          now <- getMonotonicTimeNSec
+          pure $ max 0 $ seconds * 1_000_000 - fromIntegral ((now - began) `div` 1_000)
+        _ -> pure (-1)
+
+      runWorker began restarts = do
+        earlier <- Map.lookup workerId <$> readIORef earlierRef
+        -- The core of a foundry worker is a new one that knows no file. The others
+        -- find in the corpus what they have replayed, and a file that crashed them
+        -- would only do it again.
+        unread <- if isFoundry then pure corpusChunk else readIORef unreadRef
+        let
+          -- the same choices could lead to the same crash. No other worker has this seed
+          dict' = dict { defSeed = dict.defSeed + restarts * getNWorkers conf }
+          limit = maybe testLimit (\before -> max 0 $ testLimit - before.ncalls) earlier
+          corpus = [ (file, modifyIORef' unreadRef (drop 1) >> readTxs) | (file, readTxs) <- unread ]
+        timeoutUsecs <- timeLeft began
+        timeout timeoutUsecs $ case workerType of
+          FuzzWorker -> do
+            let agent = FuzzerAgent workerId workerId vm dict' corpus limit stateRef True
+            runAgent agent bus env
+          SymbolicWorker -> do
+            let agent = SymbolicAgent workerId vm dict' initialCorpus cliSelectedContract stateRef
+            runAgent agent bus env
+
+      beforeRestart restart e = do
+        writeIORef restartsRef restart
+        resetWorkerMachine env workerId
+        crashed <- readIORef stateRef
+        mapM_ killThread crashed.runningThreads
+        writeIORef stateRef (withoutCounts crashed) { workerId, runningThreads = [], startFile = Nothing }
+        -- without its dictionary, which can be large
+        let own = crashed { genDict = emptyDict { defSeed = dict.defSeed + placeOf conf.cores workerId } } :: WorkerState
+        atomicModifyIORef' earlierRef $ \earlier ->
+          (Map.insertWith (\new old -> withEarlier conf.logicalCoverageMaxReasons old new) workerId own earlier, ())
+        countReplay crashed
+        pushCampaignEvent env $ Failure $ "worker " <> show workerId <> " crashed (" <> firstLine (showError env e)
+          <> "); restarting (" <> show restart <> "/" <> show maxWorkerRestarts <> ")"
+
+      -- An agent that gets start files says itself when they are done. After a crash in
+      -- the last one there are none for the next agent, so it is said here. The state is
+      -- that before the last call, so this can come once too often: then coverage is
+      -- shown a little early. Once too few and it would never be shown.
+      countReplay crashed = do
+        awaited <- readIORef awaitedRef
+        unread <- readIORef unreadRef
+        when (awaited && null unread && not isFoundry) $ do
+          writeIORef awaitedRef False
+          when (isJust crashed.startFile || crashed.ncalls == 0) $
+            markInitialCorpusReplayWorkerComplete env.initialCorpusReplayRef
 
     threadId <- forkIO $ do
       -- TODO: maybe figure this out with forkFinally?
-      let workerType = workerIDToType env.cfg.campaignConf workerId
       maybeStopReason <- catches (do
-          let timeoutUsecs = maybe (-1) (*1_000_000) env.cfg.uiConf.maxTime
-              corpus = if workerType == SymbolicWorker then initialCorpus else corpusChunk
-
-          maybeResult <- timeout timeoutUsecs $ case workerType of
-            FuzzWorker -> do
-              let agent = FuzzerAgent workerId workerId vm dict corpus testLimit stateRef True
-              runAgent agent bus env
-            SymbolicWorker -> do
-              let agent = SymbolicAgent workerId vm dict corpus cliSelectedContract stateRef
-              runAgent agent bus env
-
-          pure $ case maybeResult of
-            Just () -> Nothing -- Agent finished and pushed event
-            Nothing -> Just TimeLimitReached
+          began <- getMonotonicTimeNSec
+          runSupervised maxWorkerRestarts (runWorker began) beforeRestart <&> \case
+            Right (Just ()) -> Nothing -- Agent finished and pushed event
+            Right Nothing -> Just TimeLimitReached
+            Left e -> Just $ Crashed (showError env e)
         )
         [ Handler $ \(e :: AsyncException) -> pure $ Just (Killed (show e))
         , Handler $ \(e :: SomeException)  -> pure $ Just (Crashed (showError env e))
@@ -305,7 +409,11 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       case maybeStopReason of
         Just stopReason -> do
           case stopReason of
-            Crashed why -> modifyIORef' stateRef $ \worker -> worker { workerId, diedOf = Just $ firstLine why }
+            Crashed why -> do
+              modifyIORef' stateRef $ \worker -> worker { workerId, diedOf = Just $ firstLine why }
+              restarts <- readIORef restartsRef
+              pushCampaignEvent env $ Failure $ "WARNING: worker " <> show workerId <> " is dead and stays so, it crashed ("
+                <> firstLine why <> ") after " <> show restarts <> " of " <> show maxWorkerRestarts <> " restarts"
             _ -> pure ()
           -- When a fuzz worker is interrupted by timeout, tests may not have
           -- finished shrinking. Run a shrink-only pass outside the timeout
@@ -328,8 +436,10 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
     pure (threadId, stateRef)
 
   -- | Get a snapshot of all worker states
-  workerStates workers =
-    forM workers $ \(_, stateRef) -> readIORef stateRef
+  workerStates earlierRef workers = do
+    earlier <- readIORef earlierRef
+    forM (zip [0..] workers) $ \(workerId, (_, stateRef)) ->
+      maybe id (withEarlier env.cfg.campaignConf.logicalCoverageMaxReasons) (Map.lookup workerId earlier) <$> readIORef stateRef
 
 -- | When the program is stopped: say where the failures are that hevm has not seen.
 noteWaiting :: Env -> IO ()
