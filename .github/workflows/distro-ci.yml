@@ -1,7 +1,7 @@
 name: "distro-evm2 CI"
 # The fast checks of the Rust side: the evm2 engine, the Foundry core, and that
-# the files copied from Foundry are still Foundry's plus our patches. The job
-# rustChecks of distro-release.yml has the same steps: change both together.
+# the files copied from Foundry are still Foundry's plus our patches.
+# distro-release.yml calls this workflow before its builds.
 on:
   push:
     branches:
@@ -10,49 +10,57 @@ on:
     branches:
       - "distro-evm2"
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # a new push to a pull request ends its old run; runs of the branch finish
-  cancel-in-progress: ${{ github.ref != 'refs/heads/distro-evm2' }}
+  # A new push to a pull request ends its old run. Any other run that has begun
+  # finishes, also that of a release, whose name and event stand here when it calls.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust-tests:
     name: Rust tests & Foundry vendor check
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35 # a run without a cache compiles everything
     permissions:
       contents: read
     env:
       CARGO_INCREMENTAL: "0" # of no use in CI, and large in the cache
       CARGO_TERM_COLOR: always
+      # one for both folders, so that the crates they share are compiled once
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
 
-      - name: Install Rust stable
+      # The compiler of the release builds. Its version stands only in flake.nix.
+      - name: Install the Rust of flake.nix
         id: rust
         run: |
-          rustup set profile minimal
-          rustup update stable --no-self-update
-          rustup default stable
+          version=$(sed -n 's/.*rust-bin\.stable\."\([^"]*\)".*/\1/p' flake.nix | head -n 1)
+          test -n "$version" || { echo "no Rust version found in flake.nix" >&2; exit 1; }
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          rustup default "$version"
           rustc --version
           cargo --version
-          echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Not for a tag: a release starts from nothing, and no other run could use
+      # what it saves.
       - name: Cache Cargo registry and build
+        if: github.ref_type != 'tag'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            evm2/target
-            foundry-core/target
+            target-ci
           key: ${{ runner.os }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('evm2/Cargo.lock', 'foundry-core/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ steps.rust.outputs.version }}-
