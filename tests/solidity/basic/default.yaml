@@ -24,8 +24,7 @@ stopOnFail: false
 seqLen: 100
 #shrinkLimit determines how much effort is spent shrinking failing sequences
 shrinkLimit: 5000
-#shrinkTimeout: after how many seconds the shrinking of a test ends, 0 or null for no limit.
-#So far it is only read
+#shrinkTimeout: after how many seconds the shrinking of a test ends, 0 or null for no limit
 shrinkTimeout: 120
 #coverage controls coverage guided testing
 coverage: true

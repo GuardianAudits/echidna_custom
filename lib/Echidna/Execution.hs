@@ -436,14 +436,15 @@ shareWith
   :: Env
   -> Bool -- ^ Whether a test failed after them for the first time
   -> [CoreKind] -> [Link] -> [Tx] -> IO ()
-shareWith env isBreakSwarm kinds way calls = unless (null calls) $ forM_ kinds $ \kind -> do
-  let ref = corpusFor env kind
-  corpus <- readIORef ref
-  let !entry = force (computeShareWeight env.cfg.campaignConf.feedback.shareWeight isBreakSwarm corpus, calls)
-  -- first, or another worker could take the calls for some after setUp
-  unless (null way) $ forM_ env.starts $ \starts -> atomicModifyIORef' starts $ \pool ->
-    (pool { beginnings = MapStrict.insert (kind, entry) way pool.beginnings } :: StartPool, ())
-  atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+shareWith env isBreakSwarm kinds way calls = unless (null calls) $ forM_ kinds $ \kind ->
+  when (kind == Echidna || Map.member kind env.otherCorpora) $ do
+    let ref = corpusFor env kind
+    corpus <- readIORef ref
+    let !entry = force (computeShareWeight env.cfg.campaignConf.feedback.shareWeight isBreakSwarm corpus, calls)
+    -- first, or another worker could take the calls for some after setUp
+    unless (null way) $ forM_ env.starts $ \starts -> atomicModifyIORef' starts $ \pool ->
+      (pool { beginnings = MapStrict.insert (kind, entry) way pool.beginnings } :: StartPool, ())
+    atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
 
 -- | The weight of a sequence that comes into this corpus from another kind of worker, which
 -- counts its sequences by itself. With 'ShareMedian' it is never more than the highest one

@@ -51,13 +51,14 @@ import Echidna.Agent.Symbolic (SymbolicAgent(..))
 import Echidna.MCP (runStreamableMCPServer)
 import Echidna.Onchain (showError)
 import Echidna.HevmQueue (isShortenedLater, unsureTests, waitingFolder)
-import Echidna.Shorten (beforeDeadline, deadlineIn, defaultShrinkTimeoutSec, waitUntilDoneBy, withThreads)
+import Echidna.Shorten (beforeDeadline, deadlineIn, waitUntilDoneBy, withThreads)
 import Echidna.Prune (startPruning)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(Foundry), coreOf, nameOf, placeOf, splitAmong)
 import Echidna.Types.Coverage (coverageStats)
+import Echidna.Types.Feedback (ppFeedbackSummary)
 import Echidna.Types.HevmQueue (ShrinkSummary(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail, isOpen, isOptimizationTest, needsShrinking)
 import Echidna.Types.Tx (Tx)
@@ -455,6 +456,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       -- Attach the log/event forwarder before workers start so early worker
       -- events (like startup logs) are not lost by dupTChan.
       uiEventsForwarderStopVar <- spawnListener forwardEvent
+      liftIO $ pushCampaignEvent env $ ServerLog $ ppFeedbackSummary conf.campaignConf.feedback
       workers <- spawnWorkers
 
       when conf.mcpConf.enabled $ do
@@ -538,6 +540,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       -- Attach the log/event forwarder before workers start so early worker
       -- events (like startup logs) are not lost by dupTChan.
       uiEventsForwarderStopVar <- spawnListener forwardEvent
+      liftIO $ pushCampaignEvent env $ ServerLog $ ppFeedbackSummary conf.campaignConf.feedback
       workers <- spawnWorkers
 
       -- Handles ctrl-c
@@ -618,7 +621,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
                 runAgent (SymbolicAgent workerId vm dict' initialCorpus cliSelectedContract stateRef) bus env
         , shrink = do
             tests <- traverse readIORef env.testRefs
-            deadline <- deadlineIn $ Just defaultShrinkTimeoutSec
+            deadline <- deadlineIn env.cfg.campaignConf.shrinkTimeout
             let
               -- the same agent loop: testLimit=0 means no fuzzing, only shrink
               shrinkAsAgent = void $ beforeDeadline deadline $ do

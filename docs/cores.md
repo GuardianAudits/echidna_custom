@@ -185,8 +185,12 @@ So the numbers of a kind in a mixed campaign do not say what it would find alone
 kinds, give each a campaign of its own. `contractInteractions: false` ends this exchange, but
 it also switches off other rules, such as the one for lowest and highest values, and `-deep`
 workers still begin at states that other kinds left. Without `-deep` kinds a worker then
-makes the same calls beside other kinds as alone. Single rules for feedback have switches
-under `feedback:`.
+makes the same calls beside other kinds as alone. Single rules for feedback have switches under `feedback:`: `storageExtrema`,
+`interactionNovelty`, `crossShareCoverage`, `swarmOnBreak`, `frontierStarts`, `epochRefresh`
+(`legacy`, `keepWays`, `revive`, `partial`, `off`), `epochRefreshSeqs`, `corpusSelection`
+(`hybrid`, `weighted`, `rank`, `uniform`), `repeatMutation`, `freshShareCap`, `foundryHooks`
+(`default`, `never`, `always`), and `shareWeight` (`maxPlusOne`, `median`). Keys omitted
+under `feedback:` inherit the version 5.0 defaults from `contractInteractions` and `fairCorpus`.
 
 What all kinds share with every setting:
 
@@ -218,14 +222,14 @@ So all but echidna workers go on, and two threads beside them do this work:
    result that fails there replaces the sequence before.
 
 `hevm has to confirm: 2` in the status line says how many failures wait. When the
-time is up, the workers stop fuzzing and help with both, each with another failure, until none
-waits and all are short, for `shrinkTimeout` seconds at most (120, and 0 is no limit). After
-that each failed test keeps the last sequence that hevm confirmed, and the report says
-`Shortening deadline reached: partially shortened (3/5)`: three of five were done. What still
-waits for hevm then, or when the campaign is stopped by hand, stays in `waiting`, and the next
-start runs it again. Without a time limit there is no such deadline. Echidna workers shorten their
-own failures, within the same time; in a campaign with only such workers a test that was not done
-says `shrinking 37/5000`.
+time or test limit is up, the workers stop fuzzing and help with both, each with another
+failure, until none waits and all are short, for `shrinkTimeout` seconds at most (120, and 0
+or null is no limit). After that each failed test keeps the last sequence that hevm confirmed,
+and the report says `Shortening deadline reached: partially shortened (3/5)`: three of five
+were done. What still waits for hevm then, or when the campaign is stopped by hand, stays in
+`waiting`, and the next start runs it again. Echidna workers shorten their own failures, within
+the same time after the time limit; in a campaign with only such workers a test that was not
+done says `shrinking 37/5000`.
 
 `Unconfirmed engine disagreements: 7` in the report, and `unconfirmed` in the JSON output, count
 how often hevm did not confirm what evm2 found, or a call or sequence ended differently. One

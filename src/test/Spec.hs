@@ -30,6 +30,7 @@ import Tests.Research (researchTests)
 import Tests.Sample (sampleTests)
 import Tests.SavedState (savedStateTests)
 import Tests.Seed (seedTests)
+import Tests.Shorten (shortenTests)
 import Tests.SourceMapping (sourceMappingTests)
 import Tests.StoredNumbers (storedNumbersTests)
 import Tests.StoredNumbersIntegration (storedNumbersIntegrationTests)
@@ -49,6 +50,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , configTests
            , compilationTests
            , seedTests
+           , shortenTests
            , integrationTests
            , valuesTests
            , coreTests

@@ -27,10 +27,11 @@ import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
 import Echidna.SymExec.Symbolic (forceWord)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
-import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
+import Echidna.Types.Core (CoreKind(..), coreOf, isDeep, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
 import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.Feedback (FeedbackConf(..), FoundryHooksMode(..))
 import Echidna.Types.HevmQueue (HevmQueue(..), ShrinkSummary(..))
 import Echidna.Types.SavedState (Beginning(..))
 import Echidna.Types.Stored (StoredStats(..))
@@ -160,9 +161,15 @@ ppFoundBy env = forM env.foundBy readIORef >>= \case
         tests = [ (test, kindsOf (ref, test)) | (ref, test) <- failed, not $ isOptimizationTest test ]
         only kind = length [ () | (_, [(kind', _)]) <- tests, kind' == kind ]
         several = length [ () | (_, _ : _ : _) <- tests ]
-        sharing = if conf.contractInteractions then " (cross-sharing active)" else ""
+        kinds = kindsIn conf.cores
+        hasDeep = any isDeep kinds
+        fb = conf.feedback
+        crossSharing = (hasDeep && (fb.crossShareCoverage || fb.swarmOnBreak))
+          || (fb.interactionNovelty && (length (filter (/= Foundry) kinds) > 1
+              || (Foundry `elem` kinds && (hasDeep || fb.foundryHooks == FoundryHooksAlways))))
+        sharing = if crossSharing then " (cross-sharing active)" else ""
     pure $ map line tests
-      <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kindsIn conf.cores ] <> ["several " <> show several]) <> sharing ]
+      <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kinds ] <> ["several " <> show several]) <> sharing ]
   _ -> pure []
 
 -- | How often each kind began at states that each kind left, when there was a pool of them.

@@ -51,7 +51,7 @@ import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBaseActive, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater)
-import Echidna.Shorten (waitUntilDone)
+import Echidna.Shorten (waitUntilDoneWith)
 import Echidna.Shrink (shrinkTest)
 import Echidna.Transaction (changeTx, genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
@@ -251,7 +251,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
        -- no more work to do, means we reached the test limit, exit
        | otherwise -> do
          core <- gets (.core)
-         when (core /= Echidna) $ liftIO $ waitUntilDone env
+         when (core /= Echidna) $ void $ liftIO $ waitUntilDoneWith env.cfg.campaignConf.shrinkTimeout env vm
          callback >> pure TestLimitReached
 
   fuzz lastSyncedRef = case foundry of
