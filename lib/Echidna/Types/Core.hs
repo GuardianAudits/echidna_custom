@@ -30,7 +30,9 @@ instance FromJSON CoreKind where
 -- | The kind of a fuzz worker: the list of the config file, again and again.
 coreOf :: [CoreKind] -> Int -> CoreKind
 coreOf [] _ = Echidna
-coreOf kinds worker = kinds !! (worker `mod` length kinds)
+coreOf kinds worker = case drop (worker `mod` length kinds) kinds of
+  kind : _ -> kind
+  [] -> Echidna
 
 -- | The number of a worker among those of its kind. With one kind it is that among all.
 placeOf :: [CoreKind] -> Int -> Int
