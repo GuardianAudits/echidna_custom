@@ -59,18 +59,20 @@ import Echidna.Unconfirmed (Dispute(..), askHevm, keepFirst)
 import Echidna.Worker (pushCampaignEvent)
 
 -- | The environment for a campaign with these threads, and what ends them. It is
--- the same as before without other cores or evm2. Two threads: a failure
+-- the same as before without other cores or evm2, and in a 'deterministic' campaign: the worker
+-- confirms and shortens its failures itself then, always at the same place. Two threads: a failure
 -- that hevm looks at for a minute does not hold up the others. More would take
 -- more memory. Only one of them shortens, until the workers help, see 'waitUntilDoneFor'.
 withThreads :: Env -> VM Concrete -> IO (Env, IO ())
 withThreads env0 vm
-  | isNothing env0.evm2 || all (== Echidna) env0.cfg.campaignConf.cores = pure (env0, pure ())
+  | conf.deterministic || isNothing env0.evm2 || all (== Echidna) conf.cores = pure (env0, pure ())
   | otherwise = do
       queue <- newHevmQueue
       let env = env0 { hevmQueue = Just queue }
       threads <- forM [False, True] $ forkIO . work env queue
       pure (env, mapM_ killThread threads)
   where
+  conf = env0.cfg.campaignConf
   work env queue shortens = forever $ do
     seen <- readTVarIO queue.wake
     did <- workOnce shortens env vm queue

@@ -249,6 +249,9 @@ data CampaignConf = CampaignConf
   , shrinkTimeout :: !(Maybe Int)
     -- ^ How many seconds the shortening can take once no worker fuzzes any more, see
     -- 'Echidna.Shorten.waitUntilDoneFor'. Nothing: until 'shrinkLimit'
+  , deterministic      :: !Bool
+    -- ^ Whether the same seed has to give the same campaign again: one worker, nothing beside
+    -- it, and no rule that looks at a clock. The config reader sets what else follows from it
   }
 
 -- | What the core of a foundry worker says about itself.
@@ -377,6 +380,10 @@ defaultShrinkLimit = 5000
 defaultShrinkTimeout :: Maybe Int
 defaultShrinkTimeout = Just 120
 
+-- | For 'deterministic' campaigns, in place of the 900 seconds of the others
+defaultDeterministicRefreshSeqs :: Int
+defaultDeterministicRefreshSeqs = 2000
+
 defaultSymExecTimeout :: Int
 defaultSymExecTimeout = 30
 
@@ -434,9 +441,10 @@ strategyFor conf = resolveStrategy conf.feedback conf.fairCorpus conf.explicitMu
   where (c1, c2, c3, c4) = conf.mutConsts
 
 -- | The feedback of the campaign in one line, for its start, with the 'mutConsts' that the
--- workers use and where they come from
+-- workers use and where they come from, and whether the campaign is 'deterministic'
 ppCampaignFeedback :: CampaignConf -> String
 ppCampaignFeedback conf = ppFeedbackSummary conf.feedback <> "; mutConsts " <> show used <> " (" <> how <> ")"
+  <> if conf.deterministic then "; deterministic" else ""
   where
   (c1, c2, c3, c4) = conf.mutConsts
   -- they are the same for all kinds, with and without a pool

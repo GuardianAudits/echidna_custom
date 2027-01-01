@@ -380,6 +380,29 @@ counted together) it was 57 without saved states, 62 with them in all workers an
 with them in half of the workers. One check that needs a time far ahead fell only to
 workers that begin after `setUp`, another only to workers that begin at saved states.
 
+## The same campaign again
+
+```yaml
+deterministic: true
+seed: 42
+```
+
+With several workers the same `seed` does not give the same campaign twice: what one worker finds
+changes what the others do, and when that happens depends on the machine. `deterministic: true`
+(default `false`) makes two runs with the same seed, config and contracts the same, to follow up a
+find or to compare two settings. It is slower, and meant for that and not for long campaigns:
+
+- One worker. Another number of `workers`, or `symExec: true`, is an error. So only the first kind
+  in `cores` runs; name another one with `cores: [medusish-deep]`.
+- hevm confirms failures, and the worker shortens them, before it goes on. No threads run beside it.
+- No rule goes by the clock. The pool of states is refreshed after `epochRefreshSeqs` sequences that
+  found nothing, 2000 if the key is not given, the corpus of a medusish worker is not pruned, and
+  `foundryRuns: fast` becomes `step`.
+
+What comes from outside still counts: end the campaign with `testLimit` and not with `timeout`, set
+`rpcBlock` for a fork, and begin with the same corpus folder. In a cluster, and when somebody
+changes the campaign over MCP, no two runs are the same.
+
 ## Memory
 
 What the Rust library and hevm take from the C library is not part of the Haskell

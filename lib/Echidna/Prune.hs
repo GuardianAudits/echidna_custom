@@ -29,7 +29,8 @@ import Echidna.Types.Worker (CampaignEvent(ServerLog))
 import Echidna.Worker (pushCampaignEvent)
 
 -- | A thread for each kind of worker with such a corpus, as long as the campaign
--- runs. Without coverage there is no corpus to prune (fuzzing/fuzzer.go:210).
+-- runs. Without coverage there is no corpus to prune (fuzzing/fuzzer.go:210). A 'deterministic'
+-- campaign does without: it would depend on the clock what the worker finds in the corpus.
 startPruning :: Env -> VM Concrete -> Int -> IO [ThreadId]
 startPruning env vm seed = sequence
   [ forkIO $ do
@@ -37,7 +38,8 @@ startPruning env vm seed = sequence
       -- a machine of its own: the thread that shortens would send it another state for every call
       replayer <- newMVar =<< newIORef Nothing
       pruneAgain (evm2 { replayer } :: Evm2) kind minutes seed judging
-  | conf.coverageEnabled
+  | not conf.deterministic
+  , conf.coverageEnabled
   , Just evm2 <- [env.evm2]
   , kind <- kindsIn conf.cores
   , Just minutes <- [(rulesFor conf kind).pruneEvery] ]

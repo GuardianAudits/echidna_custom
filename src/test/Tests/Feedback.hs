@@ -2,14 +2,16 @@
 -- them are pure here: no contract runs.
 module Tests.Feedback (feedbackTests) where
 
+import Control.Concurrent (killThread)
 import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Control.Monad.ST (stToIO)
 import Data.ByteString.Char8 qualified as BS8
 import Data.IORef (newIORef, readIORef)
 import Data.List (foldl', isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
+import Data.Primitive.PrimVar (readPrimVar)
 import Data.Set qualified as Set
 import Data.Yaml qualified as Y
 import Test.Tasty (TestTree, testGroup)
@@ -18,16 +20,20 @@ import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import EVM.ABI (AbiValue(..))
 import EVM.Types (Addr)
 
+import Common (overrideQuiet, runContract)
 import Echidna.Agent.Fuzzer (FuzzerAgent(..))
-import Echidna.Config (defaultConfig, parseConfig)
+import Echidna.Config (checkCores, defaultConfig, parseConfig)
+import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Exec (initialVM)
 import Echidna.Execution (computeShareWeight, maxInteractionsPerFn, maxSeenInteractions, stepInteraction)
 import Echidna.Feedback (ShareChannel(..), shareTargetsFor)
+import Echidna.Prune (startPruning)
+import Echidna.Shorten (withThreads)
 import Echidna.Types.Agent (runAgent)
-import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState, ppCampaignFeedback, strategyFor)
-import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
-import Echidna.Types.Core (CoreKind(..), isMedusish)
-import Echidna.Types.Corpus (Corpus, clearWays, corpusAtSetUp, corpusFromList, corpusFromState, corpusNeededStates, corpusSize, emptyCorpus, insertCorpus)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), defaultDeterministicRefreshSeqs, initialWorkerState, ppCampaignFeedback, strategyFor)
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
+import Echidna.Types.Core (CoreKind(..), FoundryRuns(..), isMedusish)
+import Echidna.Types.Corpus (Corpus, clearWays, corpusAtSetUp, corpusEntries, corpusFromList, corpusFromState, corpusNeededStates, corpusSize, emptyCorpus, insertCorpus)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Feedback
   ( CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), FoundryHooksMode(..), ShareWeightMode(..), Strategy(..)
@@ -35,13 +41,16 @@ import Echidna.Types.Feedback
 import Echidna.Types.SavedState
   ( Beginning(..), FrontierLane(..), Link(..), Revival(..), SavedState(..), StartPool(..), addStateWith, emptyPool, nearest, ofNoPool
   , refreshPoolPartial, reviveState, reviveWithin, stepRefresh )
+import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Test (EchidnaTest(..), didFail)
 import Echidna.Types.Tx (Tx, basicTx, maxGasPerBlock)
+import Echidna.Types.Worker (WorkerType(..))
 import Echidna.UI.Report (crossShares, ppUsedStarts)
 import Tests.Cores (prepare)
 
 feedbackTests :: TestTree
 feedbackTests = testGroup "Feedback"
-  [ configTests, strategyTests, shareTests, weightTests, refreshTests, revivalTests, interactionTests, reportTests ]
+  [ configTests, strategyTests, shareTests, weightTests, refreshTests, revivalTests, interactionTests, reportTests, deterministicTests ]
 
 -- * The config
 
@@ -60,6 +69,7 @@ configTests = testGroup "Config"
       file <- (.econfig.campaignConf) <$> parseConfig "basic/default.yaml"
       file.feedback @?= defaultFeedbackConf
       file.shrinkTimeout @?= defaultConfig.campaignConf.shrinkTimeout
+      file.deterministic @?= defaultConfig.campaignConf.deterministic
       -- what the workers make of it, with the mutConsts of the file
       forM_ [ (starts, kind) | starts <- [False, True], kind <- [minBound .. maxBound] ] $ \(starts, kind) ->
         strategyFor file starts kind @?= strategyFor defaultConfig.campaignConf starts kind
@@ -449,6 +459,76 @@ reportTests = testGroup "Report"
       forM_ ["before that with the calls in between 3", "reviving a state 2"] $ \part ->
         assertBool (part <> " is not in " <> text) $ part `isInfixOf` text
   ]
+
+-- * The same campaign again
+
+deterministicTests :: TestTree
+deterministicTests = testGroup "Deterministic"
+  [ testCase "it is off without the key, and changes nothing then" $
+      forM_ ["", "deterministic: false"] $ \yaml -> do
+        conf <- campaign yaml
+        (conf.deterministic, conf.workers, conf.feedback, conf.foundryRuns) @?= (False, Nothing, defaultFeedbackConf, WholeRuns)
+        assertBool "the line at the start" $ not $ "deterministic" `isInfixOf` ppCampaignFeedback conf
+
+  , testCase "one worker, and no rule by the clock" $ do
+      defaultDeterministicRefreshSeqs @?= 2000
+      forM_ [ ("", Just 2000), ("workers: 1", Just 2000), ("workers: null", Just 2000)
+            , ("feedback:\n  epochRefreshSeqs: null", Just 2000), ("feedback:\n  epochRefreshSeqs: 7", Just 7)
+            , ("feedback:\n  epochRefresh: partial", Just 2000), ("feedback:\n  epochRefresh: off", Nothing)
+            , ("contractInteractions: false", Nothing) ] $ \(yaml, seqs) -> do
+        conf <- campaign $ "deterministic: true\n" <> yaml
+        (yaml, conf.deterministic, conf.workers, conf.feedback.epochRefreshSeqs) @?= (yaml, True, Just 1, seqs)
+        conf.foundryRuns @?= StepByStep
+        assertBool "the line at the start" $ "; deterministic" `isInfixOf` ppCampaignFeedback conf
+
+  , testCase "more workers are refused, also those of the command line" $ do
+      forM_ ["0", "2"] $ \workers ->
+        wrong ("deterministic: true\nworkers: " <> workers) "deterministic: true requires workers: 1 (or unset)"
+      conf <- campaign "deterministic: true\nengine: hevm\ncores: []"
+      let refused changed = either id (const "nothing") $ checkCores defaultConfig { campaignConf = changed }
+      refused conf @?= "nothing"
+      forM_ [conf { workers = Just 4 }, conf { symExec = True }] $ \changed ->
+        assertBool (refused changed) $ "deterministic: true requires" `isInfixOf` refused changed
+
+  , testCase "nothing runs beside the worker" $ when Evm2.available $ do
+      let beside deterministic = do
+            (env, vm, _) <- prepare "cores/Cores.sol" "Steps" FastEvm $ \conf ->
+              conf { cores = [Medusish], workers = Just 1, deterministic }
+            (withQueue, stop) <- withThreads env vm
+            stop
+            pruners <- startPruning env vm 1
+            mapM_ killThread pruners
+            pure (isJust withQueue.hevmQueue, length pruners)
+      beside True >>= (@?= (False, 0))
+      beside False >>= (@?= (True, 1))
+
+  , testCase "two campaigns with the same seed are the same, in hevm" $ sameTwice "hevm"
+  , testCase "two campaigns with the same seed are the same, in evm2" $ when Evm2.available $ sameTwice "evm2"
+  ]
+  where
+  sameTwice :: String -> Assertion
+  sameTwice engine = do
+    first@(corpus, _, _, _, epochs, _) <- outcomeOf engine
+    assertBool "no sequence was kept" $ not (null corpus)
+    assertBool "the pool was never refreshed" $ epochs > 0
+    outcomeOf engine >>= (@?= first)
+
+  -- the corpus, instructions, jumps, failed tests with their calls, refreshes of the pool, calls
+  outcomeOf :: String -> IO ([(Int, [Tx])], Int, Int, [(String, [Tx])], Int, Int)
+  outcomeOf engine = do
+    campaignConf <- campaign $ unlines
+      [ "deterministic: true", "seed: 42", "testLimit: 400", "shrinkLimit: 0", "seqLen: 10"
+      , "cores: [echidna-deep]", "engine: " <> engine
+      -- so few that it happens in a short campaign
+      , "feedback:", "  epochRefreshSeqs: 5" ]
+    (env, worker) <- runContract "cores/Cores.sol" (Just "Steps") (overrideQuiet defaultConfig
+      { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }, campaignConf }) FuzzWorker
+    corpus <- corpusEntries <$> readIORef (corpusFor env EchidnaDeep)
+    points <- readPrimVar env.coveragePoints
+    edges <- readPrimVar env.coverageEdgePoints
+    failed <- filter didFail <$> traverse readIORef env.testRefs
+    epochs <- maybe (pure 0) (fmap (.epochCount) . readIORef) env.starts
+    pure (corpus, points, edges, [ (show test.testType, test.reproducer) | test <- failed ], epochs, worker.ncalls)
 
 -- * Helpers
 

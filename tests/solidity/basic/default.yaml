@@ -193,6 +193,10 @@ etherscanApiKey: null
 disableOnchainSources: false
 # number of workers. By default (unset) its value is the clamp of the number cores between 1 and 4
 workers: null
+# deterministic: the same seed gives the same campaign again. One worker, which confirms and shortens
+# its failures itself, and no rule goes by the clock: epochRefreshSeqs is 2000 where it is null,
+# foundryRuns: fast becomes step, and the medusish corpus is not pruned. See docs/cores.md
+deterministic: false
 # show all events from all the transactions, not just the last one
 allEvents: false
 # events server port

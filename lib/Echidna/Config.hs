@@ -1,6 +1,7 @@
 module Echidna.Config where
 
 import Control.Applicative ((<|>))
+import Control.Monad (when)
 import Control.Monad.State (StateT(..), runStateT, modify')
 import Control.Monad.Trans (lift)
 import Data.Aeson
@@ -8,7 +9,7 @@ import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap (keys)
 import Data.Bool (bool)
 import Data.ByteString qualified as BS
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text, isPrefixOf)
 import Data.Yaml qualified as Y
@@ -24,7 +25,7 @@ import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, isDeep, isMedusish, nameOf, rulesOf, startsLater, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
-import Echidna.Types.Feedback (feedbackFromLegacy, parseFeedbackWith)
+import Echidna.Types.Feedback (EpochRefreshMode(..), FeedbackConf(..), feedbackFromLegacy, parseFeedbackWith)
 import Echidna.Types.Solidity
 import Echidna.Types.Stored (defaultStoredConf)
 import Echidna.Types.Test (TestConf(..))
@@ -141,7 +142,9 @@ instance FromJSON EConfigWithUsage where
         coverageFormats <- v ..:? "coverageFormats" ..!= [Txt,Html,Lcov]
         coverageExcludes <- v ..:? "coverageExcludes" ..!= []
         coverageLineHits <- v ..:? "coverageLineHits" ..!= True
-        workers <- v ..:? "workers"
+        deterministic <- v ..:? "deterministic" ..!= False
+        givenWorkers <- v ..:? "workers"
+        when (deterministic && any (/= 1) givenWorkers) $ fail "deterministic: true requires workers: 1 (or unset)"
         serverPort <- v ..:? "server"
         symExec <- v ..:? "symExec" ..!= False
         symExecSMTSolver <- smtSolverParser
@@ -175,11 +178,17 @@ instance FromJSON EConfigWithUsage where
         foundryDictionary <- DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals"
         foundrySharesFinds <- v ..:? "foundrySharesFinds" ..!= False
         foundryKeepsTimeOfReverts <- v ..:? "foundryKeepsTimeOfReverts" ..!= True
-        foundryRuns <- foundryRunsParser
+        givenFoundryRuns <- foundryRunsParser
         stored <- v ..:? "stored" ..!= defaultStoredConf
-        feedback <- v ..:? "feedback" >>= lift . maybe
+        givenFeedback <- v ..:? "feedback" >>= lift . maybe
           (pure $ feedbackFromLegacy contractInteractions fairCorpus) (parseFeedbackWith contractInteractions fairCorpus)
         shrinkTimeout <- shrinkTimeoutParser
+        let -- whole runs in Rust are taken when they are faster, which is measured with a clock
+            foundryRuns = if deterministic && givenFoundryRuns == WholeRuns then StepByStep else givenFoundryRuns
+            feedback
+              | deterministic && givenFeedback.epochRefresh /= RefreshOff && isNothing givenFeedback.epochRefreshSeqs =
+                  givenFeedback { epochRefreshSeqs = Just defaultDeterministicRefreshSeqs }
+              | otherwise = givenFeedback
         -- by their names: the order of so many fields of the same types says nothing
         pure CampaignConf
           { testLimit = testLimit
@@ -197,7 +206,7 @@ instance FromJSON EConfigWithUsage where
           , coverageFormats = coverageFormats
           , coverageExcludes = coverageExcludes
           , coverageLineHits = coverageLineHits
-          , workers = workers
+          , workers = if deterministic then Just 1 else givenWorkers
           , serverPort = serverPort
           , symExec = symExec
           , symExecSMTSolver = symExecSMTSolver
@@ -239,6 +248,7 @@ instance FromJSON EConfigWithUsage where
           , feedback = feedback
           , explicitMutConsts = isJust givenMutConsts
           , shrinkTimeout = shrinkTimeout
+          , deterministic = deterministic
           }
         where
         medusishRulesParser = v ..:? "switchesOff" ..!= [] >>= \off ->
@@ -358,6 +368,8 @@ instance FromJSON EConfigWithUsage where
 -- | What the kinds of workers of a campaign do not work with, if it has it.
 checkCores :: EConfig -> Either String ()
 checkCores cfg
+  -- the command line can change both after the config was read
+  | conf.deterministic, getNFuzzWorkers conf + fromEnum conf.symExec > 1 = Left "deterministic: true requires workers: 1 (or unset) and symExec: false"
   -- hevm would take too long for their sequences, and says nothing of the steps of Medusa
   | kind : _ <- filter (/= Echidna) conf.cores, conf.engine == Hevm = Left $ nameOf kind <> " workers need engine: evm2"
   -- Without coverage nothing is kept. A core also learns from what evm2 sees
