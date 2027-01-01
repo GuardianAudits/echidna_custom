@@ -61,7 +61,7 @@ savedStateTests = testGroup "Saved states"
           (Map.size pool.states, Map.size pool.beginnings, pool.frontier, pool.diverseFrontier) @?= (4, 1, [1], [2])
           assertNoStates fresh
           fresh.beginnings @?= Map.empty
-          (fresh.staleSeqs, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
+          (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
           (refreshPool 2000 950 fresh).epochCount @?= pool.epochCount + 2
 
       , poolCase "the other refresh differs only in the beginnings, which stay" $ \leave -> do
@@ -70,7 +70,7 @@ savedStateTests = testGroup "Saved states"
           fresh.beginnings @?= pool.beginnings
           assertNoStates fresh
           assertBool "the clock did not go forward" $ fresh.clock > pool.clock
-          (fresh.staleSeqs, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
+          (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
       ]
 
   , testGroup "Lanes"
@@ -148,7 +148,7 @@ refreshes = [("refreshPool", refreshPool), ("refreshPoolKeepingBeginnings", refr
 usedPool :: Leave -> StartPool
 usedPool leave = (useState (four.states Map.! 2) four)
   { beginnings = Map.singleton (EchidnaDeep, (1, [call 8])) (wayOf 3 four)
-  , staleSeqs = 100
+  , staleSinceSec = 100
   , milestonePts = 300
   , epochCount = 2
   }

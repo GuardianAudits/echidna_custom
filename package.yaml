@@ -212,7 +212,7 @@ flags:
   evm2:
     description: >-
       Link the evm2 engine and use it by default. It needs libechidna_evm2.a:
-      run `cargo build --release` in evm2/ and pass
+      run `cargo rustc --release --lib --crate-type staticlib` in evm2/ and pass
       --extra-lib-dirs=evm2/target/release (as an absolute path) to cabal.
     manual: true
     default: false

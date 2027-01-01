@@ -5,6 +5,21 @@ plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
 Without a `cluster` section or a `--cluster-...` option it fuzzes like that
 Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
+## Unreleased
+
+### Added
+
+* A fuzz worker that crashes starts again, with what it had counted so far. **It goes on with a new seed**, because the same choices could lead to the same crash: after a restart the same `seed` does not repeat the campaign. Each worker has a budget of restarts that fills again with time, so a long campaign does not use it up. The campaign stops with an error when half of the fuzz workers are dead, or all of one kind in `cores`. The status line and the JSON output have the number of restarts
+* `echidna --evm2-selftest` shows that a panic of the evm2 engine is caught in this very program. The release workflow runs it on the program of every platform before the upload
+* A workflow, `distro-ci.yml`, runs the Rust tests and compares the copied files with Foundry, for pull requests and before every release, with the Rust version of the release builds
+
+### Fixed
+
+* A panic in the evm2 engine outside of a call no longer ends the process. Every C function of the library catches it now, not only the one that runs calls, and `panic = "unwind"` stands explicitly in the release profile. Echidna is told apart whether a machine panicked and was replaced, is dead, or is used by two threads at once, and functions that gave no answer before say whether they worked
+* States in the pool of the `-deep` workers never get a number twice. Before, the numbers began again at each refresh after 15 minutes without progress, and a sequence could go on from an unrelated state
+* The 15 minutes until that refresh no longer depend on the clock of the system being set. The log line says now that the ways to where the sequences of the corpus began are cleared
+* The driver of `foundry-core` builds again, with `Base::new`, so its tests run
+
 ## 5.0
 
 Released as Echidna 5.0, see [CHANGELOG.md](CHANGELOG.md).

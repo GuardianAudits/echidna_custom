@@ -14,7 +14,6 @@ import Control.Monad.State.Strict
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
-import Data.Time.Clock.POSIX (getPOSIXTime)
 import System.IO (hPutStrLn, stderr)
 import Data.List qualified as List
 import Data.Map (Map, (\\))
@@ -28,6 +27,7 @@ import Data.Vector qualified as V
 
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Clock (getMonotonicTimeNSec)
 import System.FilePath (takeFileName)
 import UnliftIO.Exception (tryAny)
 
@@ -399,22 +399,24 @@ callseqWith coreRun origin publishState vm choices = do
 
   -- Soft stagnation epoch refresh: if 900s (15 min) pass with no new test failure and <500 new
   -- instructions, refresh StartPool and slotExtrema to escape converged state basins while keeping
-  -- coverage bitmaps, found bugs, corpus, seenInteractions, and learned dictionaries intact.
+  -- coverage bitmaps, found bugs, corpus, seenInteractions, and learned dictionaries intact. Only
+  -- the ways to where the sequences of the corpus began are cleared, see 'refreshPool'.
   when (conf.contractInteractions && not isReplaying) $ forM_ env.starts $ \starts -> do
     nseqsNow <- gets (.ncallseqs)
     let brokeNew = isJust brokeState
     when (brokeNew || nseqsNow `mod` 128 == 0) $ do
       ptsNow <- liftIO $ atomicReadInt env.coveragePoints
-      nowSec <- liftIO $ floor <$> getPOSIXTime
+      -- at least 1: a 0 in 'staleSinceSec' means that it was never set, and the clock can start at boot
+      nowSec <- liftIO $ max 1 . fromIntegral . (`div` 1_000_000_000) <$> getMonotonicTimeNSec
       doRefresh <- liftIO $ atomicModifyIORef' starts $ \pool ->
-        if pool.staleSeqs == 0 || brokeNew || ptsNow >= pool.milestonePts + 500
-          then (pool { staleSeqs = nowSec, milestonePts = max pool.milestonePts ptsNow }, Nothing)
-          else if nowSec - pool.staleSeqs >= 900
+        if pool.staleSinceSec == 0 || brokeNew || ptsNow >= pool.milestonePts + 500
+          then (pool { staleSinceSec = nowSec, milestonePts = max pool.milestonePts ptsNow }, Nothing)
+          else if nowSec - pool.staleSinceSec >= 900
             then (refreshPool nowSec ptsNow pool, Just (pool.epochCount + 1))
             else (pool, Nothing)
       forM_ doRefresh $ \epochN -> liftIO $ do
         atomicModifyIORef' env.slotExtrema $ const (MapStrict.empty, ())
-        hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] 900s stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus kept)"
+        hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] 900s stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus ways cleared)"
 
   -- Unless it was done after each call, we now try to parse the return values as
   -- solidity constants, and add them to 'GenDict', together with the new addresses

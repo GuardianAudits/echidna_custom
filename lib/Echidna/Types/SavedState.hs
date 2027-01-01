@@ -53,10 +53,10 @@ data StartPool = StartPool
     -- ^ Break lane: up to 4 most recent first-failure state IDs
   , diverseFrontier :: ![Int]
     -- ^ Diverse lane: up to 4 recent extremum / global-new-code state IDs, deduplicated by root ancestor
-  , staleSeqs :: !Int
-    -- ^ POSIX time in seconds of the last progress reset: a new test failure, enough new
-    -- instructions since 'milestonePts', or a refresh. 0 before the first one. In spite of the
-    -- name no sequences are counted: a trigger that counts them is planned, behind a flag
+  , staleSinceSec :: !Int
+    -- ^ When progress was last reset, in seconds of the monotonic clock: by a new test failure,
+    -- enough new instructions since 'milestonePts', or a refresh. 0 before the first one, so
+    -- times given here are from 1 on
   , milestonePts :: !Int
     -- ^ Global instruction count at last progress reset
   , epochCount :: !Int
@@ -66,8 +66,13 @@ data StartPool = StartPool
 emptyPool :: StartPool
 emptyPool = StartPool Map.empty Map.empty 0 [] [] 0 0 0
 
--- | Begin a new epoch at this POSIX time in seconds, with so many instructions covered: all
--- states leave the pool, and sequences of the corpora count as begun after setUp.
+-- | Begin a new epoch at this second of the monotonic clock (from 1 on), with so many
+-- instructions covered: all states leave the pool, and sequences of the corpora count as begun
+-- after setUp.
+--
+-- The sequences themselves stay in the corpora, but without the ways to where they began. Most
+-- of them do not reach again from setUp what they found (finding A3 of the hardening review). This
+-- stays until an A/B run has measured 'refreshPoolKeepingBeginnings' against it.
 --
 -- The 'clock' goes on and must never start again. Links outlive their states: a worker that
 -- runs a sequence during the refresh still holds the 'way' to where it began, and leaves new
@@ -86,7 +91,7 @@ refreshPoolKeepingBeginnings nowSec ptsNow pool = pool
   , clock = pool.clock + 1
   , frontier = []
   , diverseFrontier = []
-  , staleSeqs = nowSec
+  , staleSinceSec = nowSec
   , milestonePts = ptsNow
   , epochCount = pool.epochCount + 1
   }

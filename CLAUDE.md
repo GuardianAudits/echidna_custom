@@ -97,14 +97,14 @@ Programs: `src/Main.hs` (`echidna`) and `src/hub/Main.hs` (`echidna-hub`).
 - `src/test/Spec.hs` lists all groups, `src/test/Tests/` has them. They run inside `tests/solidity/`, so
   paths of contracts are relative to it.
 - Rust tests stand beside the code, for example `evm2/src/cores/tests.rs`, `foundry-core/driver/src/tests.rs`.
-- `.github/workflows/distro-ci.yml` runs the Rust tests and the vendor check, and `distro-release.yml` runs
-  them before its builds. Neither runs the Haskell tests: run those yourself.
+- `.github/workflows/distro-ci.yml` runs the Rust tests and the vendor check, and `distro-release.yml` calls
+  it before its builds. Neither runs the Haskell tests: run those yourself.
 
 ## Build and test
 
 ### Rust
 
-Needs Rust 1.85 or newer (edition 2024). `flake.nix` pins the version of release builds.
+Needs Rust 1.101.0, the version that `flake.nix` pins for release builds. CI reads it from there.
 
 ```bash
 (cd evm2 && cargo test --locked)
@@ -176,5 +176,25 @@ Campaigns run for days: keep long-lived state strict, or its thunks fill the hea
 - No panic may reach the edge of an `extern "C"` function, where it aborts the process. Every C entry point
   wraps its body in `ffi_guard`, `ffi_guard_with`, or `answer_of` (`evm2/src/ffi.rs`) and answers with a safe
   sentinel or error code that Haskell understands.
+- The guards catch panics and nothing else. A stack overflow, an abort for lack of memory, and an abort inside
+  a C dependency still end the process. Whether a panic unwinds also depends on the final link, which GHC
+  makes: `echidna --evm2-selftest` shows it for a linked program, and the release workflow runs it on each one.
 - A change to the words of the C interface needs the same change in `evm2/src/` and in `lib/Echidna/`, in one
   commit. Nothing checks the format at compile time.
+
+The first word of an answer of `evm2_machine_call` and `evm2_core_call` says how it went:
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | an account of the live chain is missing: learn it and call again |
+| 2 | a slot of the live chain is missing: the same |
+| 3 | refused: evm2 cannot do this call as hevm does, so hevm runs it |
+| 4 | evm2 panicked, and a new machine in the starting state took the place of the old one |
+| 5 | the Foundry core failed, and a text says why |
+| 6 | the machine is dead: it could not be replaced |
+| 7 | two threads use one machine or core at once, a mistake of the caller |
+
+Functions that only report a status answer 0 for ok and 1 for failed. In all functions of a machine or a core
+0, 5, 6 and 7 mean the same, but some give 1 to 4 a meaning of their own, for example `evm2_core_runs`: read
+the comment above the function.

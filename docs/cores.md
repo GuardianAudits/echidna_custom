@@ -163,7 +163,7 @@ value has to be written by a handler. The log names the functions that can write
 | `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |
 | `foundryLiteralsFrom` | `[]` | more folders or files whose numbers, strings and constants become arguments, see below |
-| `foundrySavedStates` | `true` | begin sequences at saved states. They can be five times `seqLen` long then. `false`: always after `setUp`. A number: only so many of the foundry workers do it. A share like `0.5`: that part of them, rounded up, whatever the number of workers |
+| `foundrySavedStates` | `0.5` | begin sequences at saved states. They can be five times `seqLen` long then. `true`: all foundry workers do it, as in `forge`. `false`: always after `setUp`. A number: only so many of the foundry workers do it. A share like `0.5`: that part of them, rounded up, whatever the number of workers |
 | `foundryMaxFuzzDictionaryValues` | `null` | how many values each foundry worker remembers. `null`: the 9,830,400 of `forge`, which it calls `max_fuzz_dictionary_values`. `max`: no limit |
 | `foundryMaxFuzzDictionaryAddresses` | `null` | how many addresses, in `forge` 15,728,640 |
 | `foundryMaxFuzzDictionaryLiterals` | `null` | how many literals of the source, in `forge` 6,553,600 |
@@ -253,14 +253,14 @@ constant `X` where it is declared.
 One number in ten that an echidna worker uses is changed first, by anything from 0 to
 the number itself. A check that fails only just above a balance is hardly ever met that
 way: the worker has the balance in its dictionary, but not the balance plus 9. With
-`smallSteps: true` every second change is a small one, by 1 to 2^k for a random k up to
-32. It is `false` by default, and works without a `cores` line too.
+`smallSteps: true`, the default, every second change is a small one, by 1 to 2^k for a
+random k up to 32. `false` switches it off. It works without a `cores` line too.
 
 ## Which start for the sequences
 
-`foundrySavedStates: true` is what `forge` does. For long runs, for clusters, and when
-a check stays without a failure that you expect, `0.5` is better: the two starts find
-different things. On two suites (six workers, ten minutes, three seeds, failed checks
+`foundrySavedStates: true` is what `forge` does. The default is `0.5`, half of the
+foundry workers, which is better for long runs, for clusters, and when a check stays
+without a failure that you expect: the two starts find different things. On two suites (six workers, ten minutes, three seeds, failed checks
 counted together) it was 57 without saved states, 62 with them in all workers and 63
 with them in half of the workers. One check that needs a time far ahead fell only to
 workers that begin after `setUp`, another only to workers that begin at saved states.
