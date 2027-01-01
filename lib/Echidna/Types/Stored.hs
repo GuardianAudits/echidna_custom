@@ -6,14 +6,17 @@ import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR)
 import Data.Aeson (FromJSON(..), withObject, (.:?), (.!=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Bits (countLeadingZeros)
+import Data.DoubleWord (Word128(..), Word256(..))
 import Data.List (foldl')
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
 import Data.Set qualified as Set
 import GHC.Generics (Generic)
 
 import EVM (cheatCode)
-import EVM.Types (Addr, Expr(LitAddr), W256)
+import EVM.Types (Addr, Expr(LitAddr), W256(..))
 
 import Echidna.Types.Tx ()
 
@@ -63,34 +66,44 @@ isEmptyPool pool = null pool.updated && null pool.fresh
 -- overwritten and one fifth for new entries. What one of them does not use the other gets.
 noteStoredPool :: Bool -> Int -> [(W256, W256)] -> StoredPool -> StoredPool
 noteStoredPool byWriteKind cap writes pool
-  | null wrote = pool
-  | not byWriteKind =
-      -- Legacy v5.0 cuts at cap before deduplicating within one call
-      let new = distinct (take cap (snd <$> wrote))
-      in StoredPool { updated = force $ take cap $ new <> (pool.updated `without` new), fresh = [] }
+  | all ((== 0) . snd) writes = pool
+  | not byWriteKind = StoredPool { updated = force $ oneList cap cap Set.empty writes, fresh = [] }
   | otherwise =
-      let newUpdated = distinct [ new | (old, new) <- wrote, old /= 0 ]
-          newFresh = distinct [ new | (old, new) <- wrote, old == 0 ]
-          allUpdated = newUpdated <> (pool.updated `without` newUpdated)
-          allFresh = newFresh <> (pool.fresh `without` newFresh)
+      let !(newUpdated, seenUpdated, newFresh, seenFresh) = byKind [] Set.empty [] Set.empty writes
           uGuar = (cap * 4) `div` 5
-          uTake = take cap allUpdated
-          -- exclude values guaranteed to stay in 'updated' before computing elastic room
-          freshUnique = allFresh `without` take uGuar uTake
-          !updated = force $ take (max uGuar (cap - length freshUnique)) uTake
+          uTake = take cap $ newUpdated <> (pool.updated `without` seenUpdated)
+          allFresh = newFresh <> (pool.fresh `without` seenFresh)
+          -- the values guaranteed to stay in 'updated', made from the set that is there
+          guaranteed = take (uGuar - length newUpdated) (drop (length newUpdated) uTake)
+            `addedTo` foldl' (flip Set.delete) seenUpdated (drop uGuar newUpdated)
+          -- exclude them before computing elastic room. More than the fifth changes nothing
+          freshRoom = length $ take (cap - uGuar) $ allFresh `without` guaranteed
+          !updated = force $ take (max uGuar (cap - freshRoom)) uTake
           -- compared only with what stays there: a value that is cut there can stay here
-          !fresh = force $ take (cap - length updated) $ allFresh `without` updated
+          !fresh = force $ take (cap - length updated) $ allFresh `without` (drop uGuar updated `addedTo` guaranteed)
       in StoredPool { updated, fresh }
   where
-  wrote = filter ((/= 0) . snd) writes
-  distinct = go 0 Set.empty
-    where
-    go _ _ [] = []
-    go n seen (x : xs)
-      | n >= cap = []
-      | x `Set.member` seen = go n seen xs
-      | otherwise = x : go (n + 1) (Set.insert x seen) xs
-  values `without` others = let known = Set.fromList others in filter (`Set.notMember` known) values
+  values `without` known = filter (`Set.notMember` known) values
+  values `addedTo` known = foldl' (flip Set.insert) known values
+  -- Legacy v5.0 cuts at cap before deduplicating within one call: so many writes are still
+  -- looked at, and so many places are free
+  oneList :: Int -> Int -> Set W256 -> [(W256, W256)] -> [W256]
+  oneList !left !room !seen = \case
+    (_, new) : more
+      | new == 0 -> oneList left room seen more
+      | left > 0 -> if new `Set.member` seen
+          then oneList (left - 1) room seen more
+          else new : oneList (left - 1) (room - 1) (Set.insert new seen) more
+    _ -> take room $ pool.updated `without` seen
+  -- what was overwritten and what is new, each value once and at most cap of each kind, with their sets
+  byKind :: [W256] -> Set W256 -> [W256] -> Set W256 -> [(W256, W256)] -> ([W256], Set W256, [W256], Set W256)
+  byKind us !seenU fs !seenF = \case
+    [] -> (reverse us, seenU, reverse fs, seenF)
+    (old, new) : more
+      | new /= 0 && old /= 0 && new `hasPlaceIn` seenU -> byKind (new : us) (Set.insert new seenU) fs seenF more
+      | new /= 0 && old == 0 && new `hasPlaceIn` seenF -> byKind us seenU (new : fs) (Set.insert new seenF) more
+      | otherwise -> byKind us seenU fs seenF more
+  value `hasPlaceIn` seen = Set.size seen < cap && value `Set.notMember` seen
 
 -- | A value of the pool, and whether it is one of 'updated'.
 --
@@ -181,13 +194,11 @@ stepSlotExtrema byWriteKind maxSlots maxPerSlot maxTotal before@(slotsBefore, to
 
 -- | The order of magnitude of a value: 0 for zero, else how many bits it has, 1 to 256.
 bitBucket :: W256 -> Int
-bitBucket 0 = 0
-bitBucket w = go (toInteger w) 0 128
-  where
-    go x acc 0 = acc + if x > 0 then 1 else 0
-    go x acc step =
-      let shifted = x `div` (2 ^ step)
-      in if shifted > 0 then go shifted (acc + step) (step `div` 2) else go x acc (step `div` 2)
+bitBucket (W256 (Word256 (Word128 a b) (Word128 c d))) -- the highest 64 bits first
+  | a /= 0 = 256 - countLeadingZeros a
+  | b /= 0 = 192 - countLeadingZeros b
+  | c /= 0 = 128 - countLeadingZeros c
+  | otherwise = 64 - countLeadingZeros d -- 64 of them in a zero
 
 maxTrackedSlotsPerCore :: Int
 maxTrackedSlotsPerCore = 512

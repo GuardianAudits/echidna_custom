@@ -11,11 +11,12 @@ import Data.List (foldl')
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
+import Data.Set qualified as Set
 import Data.Vector qualified as V
 import Data.Yaml qualified as Y
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
-import Test.Tasty.QuickCheck (Gen, chooseInt, conjoin, counterexample, elements, forAll, listOf, oneof, testProperty, vectorOf, (===))
+import Test.Tasty.QuickCheck (Gen, chooseInt, chooseInteger, conjoin, counterexample, elements, forAll, listOf, oneof, testProperty, vectorOf, (===))
 
 import EVM (cheatCode)
 import EVM.ABI (AbiType(..), AbiValue(..), abiValueType)
@@ -81,6 +82,18 @@ storedNumbersTests = testGroup "Stored numbers"
             in conjoin [ counterexample (show values) $ length values <= 10 && 0 `notElem` values && Map.size (Map.fromList $ (, ()) <$> values) == length values | values <- every ]
       ]
 
+  , testProperty "with and without stored.byWriteKind the same is remembered as by the plain rules" $
+      -- few values, so that they are written twice, in both ways, and are in the pool already
+      let call = listOf $ (,) <$> (fromIntegral <$> chooseInt (0, 2)) <*> (fromIntegral <$> chooseInt (0, 40)) :: Gen [(W256, W256)]
+          size = chooseInt (0, 25)
+      in forAll ((,) <$> elements [False, True] <*> size) $ \(kindBefore, capBefore) -> forAll (listOf call) $ \earlier ->
+        forAll (vectorOf 10 $ (,) <$> size <*> call) $ \next ->
+          let pool = foldl' (flip $ plainStoredPool kindBefore capBefore) emptyStoredPool earlier
+          in conjoin
+            [ counterexample (show (byWriteKind, cap, writes, pool)) $
+                noteStoredPool byWriteKind cap writes pool === plainStoredPool byWriteKind cap writes pool
+            | byWriteKind <- [False, True], (cap, writes) <- next ]
+
   , testGroup "What is drawn"
       [ testCase "one overwritten value is not most of what is drawn beside 40 new ones" $ do
           let shares pool = length $ filter (== Just True) $ fmap snd <$> many 2000 (drawStoredValue pool)
@@ -143,6 +156,13 @@ storedNumbersTests = testGroup "Stored numbers"
           step noSlotExtrema (5, 0) @?= (noSlotExtrema, False)
       , testCase "orders of magnitude" $
           map bitBucket [0, 1, 2, 3, 4, 255, 256, maxBound] @?= [0, 1, 2, 2, 3, 8, 9, 256]
+      , testCase "orders of magnitude around every power of two, as by division" $
+          forM_ (0 : maxBound : concat [ [2 ^ k - 1, 2 ^ k, 2 ^ k + 1] | k <- [0 .. 255 :: Int] ]) $ \n ->
+            (n, bitBucket n) @?= (n, bitBucket50 n)
+      , testProperty "orders of magnitude of any values, as by division" $
+          -- of every size: nearly all numbers below 2^256 have more than 240 bits
+          forAll (vectorOf 5 $ chooseInt (0, 256) >>= \bits -> chooseInteger (0, 2 ^ bits - 1)) $ \ns ->
+            map (bitBucket . fromInteger) ns === map (bitBucket50 . fromInteger) ns
       , testCase "what a slot held: in the contract, else on the live chain, else zero" $ do
           let contract = emptyAccount { storage = ConcreteStore $ Map.fromList [(1, 11), (2, 0)] } :: Contract
               live slot = Map.lookup slot $ Map.fromList [(1, 21), (2, 22), (3, 23)]
@@ -387,6 +407,47 @@ txOf arguments = basicTx "f" arguments 0x10000 0x20000 1000000 (0, 0)
 rememberStored :: [W256] -> [W256] -> [W256]
 rememberStored wrote before = pool.updated
   where pool = noteStoredPool False maxStored ((0,) <$> wrote) StoredPool { updated = before, fresh = [] }
+
+-- | What 'noteStoredPool' has to give, written with a new set for each comparison. Kept here to
+-- compare with. Do not change it.
+plainStoredPool :: Bool -> Int -> [(W256, W256)] -> StoredPool -> StoredPool
+plainStoredPool byWriteKind cap writes pool
+  | null wrote = pool
+  | not byWriteKind =
+      let new = distinct (take cap (snd <$> wrote))
+      in StoredPool { updated = take cap $ new <> (pool.updated `without` new), fresh = [] }
+  | otherwise =
+      let newUpdated = distinct [ new | (old, new) <- wrote, old /= 0 ]
+          newFresh = distinct [ new | (old, new) <- wrote, old == 0 ]
+          allUpdated = newUpdated <> (pool.updated `without` newUpdated)
+          allFresh = newFresh <> (pool.fresh `without` newFresh)
+          uGuar = (cap * 4) `div` 5
+          uTake = take cap allUpdated
+          freshUnique = allFresh `without` take uGuar uTake
+          updated = take (max uGuar (cap - length freshUnique)) uTake
+          fresh = take (cap - length updated) $ allFresh `without` updated
+      in StoredPool { updated, fresh }
+  where
+  wrote = filter ((/= 0) . snd) writes
+  distinct = go 0 Set.empty
+    where
+    go _ _ [] = []
+    go n seen (x : xs)
+      | n >= cap = []
+      | x `Set.member` seen = go n seen xs
+      | otherwise = x : go (n + 1) (Set.insert x seen) xs
+  values `without` others = let known = Set.fromList others in filter (`Set.notMember` known) values
+
+-- | 'bitBucket' in version 5.0, kept here to compare with. Do not change it.
+bitBucket50 :: W256 -> Int
+bitBucket50 0 = 0
+bitBucket50 w = go (toInteger w) 0 128
+  where
+  go :: Integer -> Int -> Int -> Int
+  go x acc 0 = acc + if x > 0 then 1 else 0
+  go x acc step =
+    let shifted = x `div` (2 ^ step)
+    in if shifted > 0 then go shifted (acc + step) (step `div` 2) else go x acc (step `div` 2)
 
 -- | A new call of a worker with this share of 'storedShare', with and without
 -- @activeContracts@, that remembers these values.
