@@ -22,7 +22,7 @@ import Echidna.Execution (computeShareWeight, maxInteractionsPerFn, maxSeenInter
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState, ppCampaignFeedback, strategyFor)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..))
 import Echidna.Types.Core (CoreKind(..), isMedusish)
-import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Corpus (Corpus, clearWays, corpusAtSetUp, corpusFromList, corpusFromState, corpusNeededStates, corpusSize, emptyCorpus, insertCorpus)
 import Echidna.Types.Feedback
   ( CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), FoundryHooksMode(..), ShareWeightMode(..), Strategy(..)
   , allowHooksFor, defaultFeedbackConf, feedbackFromLegacy, ppFeedbackSummary, resolveStrategy )
@@ -178,7 +178,7 @@ asIn50 inter fair starts kind = Strategy
 weightTests :: TestTree
 weightTests = testGroup "Weight of a shared sequence"
   [ testCase "an empty corpus" $
-      [ computeShareWeight mode broke Set.empty | mode <- [minBound ..], broke <- [True, False] ] @?= [1, 1, 1, 1]
+      [ computeShareWeight mode broke emptyCorpus | mode <- [minBound ..], broke <- [True, False] ] @?= [1, 1, 1, 1]
 
   , testCase "one more than all, as in 5.0" $
       [ computeShareWeight ShareMaxPlusOne broke (corpusOf [3, 1, 40]) | broke <- [True, False] ] @?= [41, 41]
@@ -209,40 +209,46 @@ weightTests = testGroup "Weight of a shared sequence"
   ]
   where
   corpusOf :: [Int] -> Corpus
-  corpusOf weights = Set.fromList [ (weight, [call n]) | (n, weight) <- zip [1000 ..] weights ]
+  corpusOf weights = corpusFromList [ (weight, [call n]) | (n, weight) <- zip [1000 ..] weights ]
   -- the weight that each of the shared sequences got, with the corpus after it
   shares :: ShareWeightMode -> Bool -> Corpus -> [(Int, Corpus)]
   shares mode broke before = scanl share (0, before) [1 ..]
     where
     share (_, corpus) n =
       let weight = computeShareWeight mode broke corpus
-      in (weight, Set.insert (weight, [call n]) corpus)
+      in (weight, insertCorpus weight [call n] [] corpus)
 
 -- * Refresh of the pool
 
 refreshTests :: TestTree
 refreshTests = testGroup "Refresh"
-  [ poolCase "the partial one keeps the beginnings and the states on their ways" $ \pool -> do
-      let fresh = refreshPoolPartial 1000 900 pool { staleSeqCount = 7 }
+  [ poolCase "the partial one keeps the states on the ways of the corpus" $ \pool -> do
+      let fresh = refreshPoolPartial (corpusNeededStates $ begunIn pool) 1000 900 pool { staleSeqCount = 7 }
       (Map.keys pool.states, pool.frontier, pool.diverseFrontier) @?= ([1, 2, 3, 4], [1], [2])
       Map.keys fresh.states @?= [1, 2, 3]
       (fresh.frontier, fresh.diverseFrontier) @?= ([], [])
-      fresh.beginnings @?= pool.beginnings
       fresh.clock @?= pool.clock + 1
       (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount, fresh.staleSeqCount) @?= (1000, 900, pool.epochCount + 1, 0)
-      forM_ pool.beginnings $ \way -> found fresh way @?= (Just 3, [])
+      found fresh (wayOf 3 pool) @?= (Just 3, [])
 
   , poolCase "the partial one leaves nothing when no sequence began in the pool" $ \pool ->
-      Map.keys (refreshPoolPartial 1000 900 pool { beginnings = Map.empty }).states @?= []
+      forM_ [emptyCorpus, corpusFromList [(1, [call 8])]] $ \corpus ->
+        Map.keys (refreshPoolPartial (corpusNeededStates corpus) 1000 900 pool).states @?= []
+
+  , poolCase "the legacy one clears the ways of the corpus, and its sequences stay" $ \pool -> do
+      let corpus = begunIn pool
+          sizes it = (corpusSize it, corpusSize (corpusAtSetUp it), corpusSize (corpusFromState 3 it))
+      sizes corpus @?= (1, 0, 1)
+      sizes (clearWays corpus) @?= (1, 1, 0)
 
   , poolCase "by the clock it comes after 900 seconds without progress" $ \pool -> do
-      let step broke now points = stepRefresh RefreshLegacy Nothing broke now points pool { staleSinceSec = 100, milestonePts = 300 }
+      let step broke now points = stepRefresh RefreshLegacy unused Nothing broke now points pool { staleSinceSec = 100, milestonePts = 300 }
           (same, notYet) = step False 999 799
       notYet @?= Nothing
       (same.staleSinceSec, same.milestonePts, same.staleSeqCount, Map.size same.states) @?= (100, 300, 0, 4)
       let (fresh, epoch) = step False 1000 799
       epoch @?= Just (pool.epochCount + 1)
-      (fresh.staleSinceSec, fresh.milestonePts, Map.size fresh.states, Map.size fresh.beginnings) @?= (1000, 799, 0, 0)
+      (fresh.staleSinceSec, fresh.milestonePts, Map.size fresh.states) @?= (1000, 799, 0)
       -- a failure and 500 instructions are progress
       forM_ [(True, 300), (False, 800)] $ \(broke, points) -> do
         let (later, none) = step broke 5000 points
@@ -251,38 +257,48 @@ refreshTests = testGroup "Refresh"
 
   , testCase "the first look only notes where the campaign stands" $
       forM_ [Nothing, Just 1] $ \afterSeqs -> do
-        let (pool, epoch) = stepRefresh RefreshLegacy afterSeqs False 5000 100 emptyPool
+        let (pool, epoch) = stepRefresh RefreshLegacy unused afterSeqs False 5000 100 emptyPool
         epoch @?= Nothing
         (pool.staleSinceSec, pool.milestonePts, pool.staleSeqCount) @?= (5000, 100, 0)
 
   , poolCase "by the number of sequences it does not look at the clock" $ \pool -> do
       let begun = pool { staleSinceSec = 1, milestonePts = 300 }
-          epochs seconds = snd <$> drop 1 (scanl (\(now, _) at -> stepRefresh RefreshKeepWays (Just 3) False at 300 now) (begun, Nothing) seconds)
+          epochs seconds = snd <$> drop 1 (scanl (\(now, _) at -> stepRefresh RefreshKeepWays unused (Just 3) False at 300 now) (begun, Nothing) seconds)
           wanted = [Nothing, Nothing, Just 3, Nothing, Nothing, Just 4, Nothing]
       epochs (replicate 7 1) @?= wanted
       epochs [1000, 2000 .. 7000] @?= wanted
       -- progress starts the count again
-      let counted = fst $ stepRefresh RefreshKeepWays (Just 3) False 1 300 begun
+      let counted = fst $ stepRefresh RefreshKeepWays unused (Just 3) False 1 300 begun
       counted.staleSeqCount @?= 1
-      (fst $ stepRefresh RefreshKeepWays (Just 3) True 1 300 counted).staleSeqCount @?= 0
+      (fst $ stepRefresh RefreshKeepWays unused (Just 3) True 1 300 counted).staleSeqCount @?= 0
 
-  , poolCase "what stays of states and beginnings" $ \pool ->
-      forM_ [(RefreshLegacy, 0, 0), (RefreshKeepWays, 0, 1), (RefreshRevive, 0, 1), (RefreshPartial, 3, 1)] $ \(mode, states, ways) -> do
-        let (fresh, epoch) = stepRefresh mode Nothing False 5000 300 pool
+  , poolCase "what stays of the states" $ \pool ->
+      forM_ [(RefreshLegacy, unused, 0), (RefreshKeepWays, unused, 0), (RefreshRevive, unused, 0), (RefreshPartial, corpusNeededStates $ begunIn pool, 3)] $ \(mode, needed, states) -> do
+        let (fresh, epoch) = stepRefresh mode needed Nothing False 5000 300 pool
         assertBool (show mode <> ": no new epoch") $ isJust epoch
-        (Map.size fresh.states, Map.size fresh.beginnings) @?= (states, ways)
+        Map.size fresh.states @?= states
+
+  , poolCase "the partial one asks for the states of the corpus only when it begins" $ \pool -> do
+      -- there was progress, then it was too soon, by the clock and by the number of sequences
+      forM_ [(Nothing, True, 5000), (Nothing, False, 200), (Just 3, False, 5000)] $ \(afterSeqs, broke, now) -> do
+        let (same, epoch) = stepRefresh RefreshPartial unused afterSeqs broke now 300 pool
+        (epoch, Map.size same.states) @?= (Nothing, 4)
 
   , poolCase "off is never" $ \pool -> forM_ [Nothing, Just 1] $ \afterSeqs -> do
-      let (same, epoch) = stepRefresh RefreshOff afterSeqs False 100000 300 pool
+      let (same, epoch) = stepRefresh RefreshOff unused afterSeqs False 100000 300 pool
       epoch @?= Nothing
       (same.clock, same.staleSinceSec, same.staleSeqCount, Map.size same.states) @?= (pool.clock, pool.staleSinceSec, 0, 4)
   ]
+  where
+  -- a corpus whose only sequence began at the third state
+  begunIn :: StartPool -> Corpus
+  begunIn pool = insertCorpus 1 [call 8] (wayOf 3 pool) emptyCorpus
 
 -- | States that are made again after 'RefreshRevive'
 revivalTests :: TestTree
 revivalTests = testGroup "Revival"
   [ poolCase "the last state that the calls reach, as far as there is room" $ \pool -> do
-      let (gone, _) = stepRefresh RefreshRevive Nothing False 5000 300 pool
+      let (gone, _) = stepRefresh RefreshRevive unused Nothing False 5000 300 pool
           way = wayOf 3 pool
           revivalOf room = (\it -> (it.revived, it.reviveBy, map (.number) it.wayBefore)) <$> reviveWithin room gone way
       revivalOf 10 @?= Just (3, call <$> [1, 2, 3, 4], [2, 1])
@@ -301,7 +317,7 @@ revivalTests = testGroup "Revival"
       assertBool "there is nothing to do" $ isNothing (reviveWithin 10 pool way)
 
   , poolCase "the old ways find it, and the next one goes on from there" $ \pool -> do
-      let (gone, _) = stepRefresh RefreshRevive Nothing False 5000 300 pool
+      let (gone, _) = stepRefresh RefreshRevive unused Nothing False 5000 300 pool
           way = wayOf 3 pool
       found gone way @?= (Nothing, call <$> [1, 2, 3, 4])
       second <- again 3 way gone
@@ -411,8 +427,12 @@ wrong yaml part = case decoded yaml of
   Left e -> assertBool e $ part `isInfixOf` e
   Right _ -> assertFailure $ "not refused: " <> yaml
 
--- | A test of a pool whose states 1, 2 and 3 follow each other, with 4 alone. A sequence of the
--- corpus began at the third one. All have the same VM, which no pool looks at.
+-- | The states that a refresh needs, where it must not look at them
+unused :: Set.Set Int
+unused = error "the states that the corpus needs were evaluated"
+
+-- | A test of a pool whose states 1, 2 and 3 follow each other, with 4 alone. All have the same
+-- VM, which no pool looks at.
 poolCase :: String -> (StartPool -> Assertion) -> TestTree
 poolCase name check = testCase name $ do
   vm <- stToIO $ initialVM False
@@ -422,8 +442,7 @@ poolCase name check = testCase name $ do
       three = leave NoFrontier [4] (wayOf 2 two) two
       four = leave NoFrontier [5] [] three
   check four
-    { beginnings = Map.singleton (EchidnaDeep, (1, [call 8])) (wayOf 3 four)
-    , staleSinceSec = 100
+    { staleSinceSec = 100
     , milestonePts = 300
     , epochCount = 2
     }

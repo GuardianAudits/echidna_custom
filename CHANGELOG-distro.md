@@ -19,6 +19,10 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * Echidna ends with exit code 1, and the report and the JSON output (`pendingConfirmations`) say so, when it is stopped before hevm could look at a failure of evm2. Before, such a campaign looked as if nothing had failed
 * Final reports include `Unconfirmed engine disagreements: N` when `evm2` and `hevm` disagreed, the JSON output always has the field `unconfirmed` and, after the deadline, `shrinkTimedOut`, `shortened` and `failedTotal`, and `Failures found by:` notes `(cross-sharing active)` when cross-core sharing is enabled. See [docs/cores.md](docs/cores.md)
 
+### Changed
+
+* The corpus of each kind of worker is a balanced tree with the sums of the weights and an index of where its sequences began. Choosing an entry, and finding those that began at the same state, no longer takes longer in proportion to the size of the corpus. Each entry is chosen with the same probability as before, but by other draws, so **a `seed` gives another campaign than it did in earlier builds**
+
 ### Fixed
 
 * A panic in the evm2 engine outside of a call no longer ends the process. Every C function of the library catches it now, not only the one that runs calls, and `panic = "unwind"` stands explicitly in the release profile. Echidna is told apart whether a machine panicked and was replaced, is dead, or is used by two threads at once, and functions that gave no answer before say whether they worked

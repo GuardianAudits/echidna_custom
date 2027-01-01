@@ -51,6 +51,7 @@ import Echidna.Onchain (safeFetchContractFrom)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types (emptyAccount)
 import Echidna.Types.Config (Env(..), EConfig(..))
+import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
 import Echidna.Types.Coverage.Atomic (ptrEq)
 import Echidna.Types.Coverage.PointId
@@ -843,7 +844,7 @@ refusalTests = testGroup "Refuses to certify"
       rejects TargetResult [setA 7, wait] [wait] "not a call"
   , test "leaves the campaign alone" $ do
       let snapshot = (,,) <$> coverageStatsExact env0.coverageRefInit env0.coverageRefRuntime
-                          <*> readPrimVar env0.coveragePoints <*> (length <$> readIORef env0.corpusRef)
+                          <*> readPrimVar env0.coveragePoints <*> (corpusSize <$> readIORef env0.corpusRef)
           branched = [setA 7, call "branch" []]
       before <- snapshot
       _ <- minimizeIn env0 TargetResult (junk ++ branched)

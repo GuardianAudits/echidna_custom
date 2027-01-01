@@ -9,7 +9,6 @@ import Data.Aeson (FromJSON(..), eitherDecodeFileStrict, withObject, (.:))
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
 import Data.ByteString.Base16 qualified as BS16
-import Data.Foldable (toList)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.List qualified as List
@@ -44,6 +43,7 @@ import Echidna.Solidity (compileContracts)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
 import Echidna.Types.Cluster (BreakCollector(..), BreakReport(..), KnownBreak(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Corpus (corpusEntries)
 import Echidna.Types.Coverage (CovEntry(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..), Shared(..), Worker(..))
@@ -507,7 +507,7 @@ sameInBoth name file contract check = testCase name $ withSolcVersion (Just (>= 
   conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/engines-counts.yaml"
   let using engine testLimit = conf { campaignConf = conf.campaignConf { engine, testLimit } } :: EConfig
   (found, _) <- runContract file (Just contract) (using Hevm conf.campaignConf.testLimit) FuzzWorker
-  corpus <- map (\(_, txs) -> ("", txs)) . toList <$> readIORef found.corpusRef
+  corpus <- map (\(_, txs) -> ("", txs)) . corpusEntries <$> readIORef found.corpusRef
   assertBool "no sequence was kept" $ not (null corpus)
   let replayIn engine = do
         (env, _) <- runContractOn corpus file (Just contract) (using engine 0) FuzzWorker

@@ -7,7 +7,7 @@ import Control.Monad.Random.Strict (MonadRandom, getRandom, getRandomR, weighted
 
 import Echidna.Mutator.Array (interleaveLL)
 import Echidna.Mutator.Corpus (repeatOneCall, selectFromCorpus)
-import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Corpus (Corpus, corpusNull)
 import Echidna.Types.Tx (Tx(..), TxConf(..))
 
 -- | The place of one call in a sequence.
@@ -53,7 +53,7 @@ medusishBase = medusishBaseWith selectFromCorpus
 
 medusishBaseWith :: MonadRandom m => (Corpus -> m [Tx]) -> Double -> Int -> Corpus -> m ([Slot], Bool)
 medusishBaseWith pick freshShare seqLen corpus = do
-  picked <- if null corpus then pure Nothing else pickStrategy freshShare
+  picked <- if corpusNull corpus then pure Nothing else pickStrategy freshShare
   case picked of
     Nothing -> pure (replicate seqLen Fresh, False)
     Just (strategy, changed) -> (, changed) <$> arrange strategy seqLen (pick corpus)
@@ -74,7 +74,7 @@ strategiesActive =
 
 medusishBaseActive :: MonadRandom m => (Corpus -> m [Tx]) -> Double -> Int -> Corpus -> m ([Slot], Bool)
 medusishBaseActive pick freshShare seqLen corpus = do
-  picked <- if null corpus then pure Nothing else do
+  picked <- if corpusNull corpus then pure Nothing else do
     draw <- getRandom
     if draw > freshShare then Just <$> weighted strategiesActive else pure Nothing
   case picked of

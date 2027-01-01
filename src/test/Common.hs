@@ -68,6 +68,7 @@ import Echidna.Types.Campaign
 import Echidna.Types.Config (Env(..), EConfig(..), EConfigWithUsage(..))
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Output.Source (CoverageSnapshot(..), LineExecutions(..), coverageLineExecutions, coverageLineHits, ppCoveredCode, snapshotCoverage)
+import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (CovEntry(..), CoverageFileType(..), coverageStatsExact)
 import Echidna.Types.Signature (ContractName)
 import Echidna.Types.Solidity (SolConf(..))
@@ -382,7 +383,7 @@ uniqueEdgesAtLeast n (env, _) = (>= n) <$> readPrimVar env.coverageEdgePoints
 countCorpus :: Int -> (Env, WorkerState) -> IO Bool
 countCorpus n (env, _) = do
   corpus <- readIORef env.corpusRef
-  pure $ length corpus == n
+  pure $ corpusSize corpus == n
 
 -- | Check that gas consumed is greater than a specified threshold.
 -- Useful for verifying gas accounting works correctly

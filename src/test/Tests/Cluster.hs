@@ -78,6 +78,7 @@ import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), FoundryRuns(..))
+import Echidna.Types.Corpus (corpusFromList, corpusSize)
 import Echidna.Types.Coverage.PointId
 import Echidna.Types.SavedState (SavedState(..), StartPool(..))
 import Echidna.Types.Evm2 (Evm2(..))
@@ -529,9 +530,9 @@ shardTests = testGroup "shard"
   [ testCase "own handlers get credit, foreign ones do not" $ do
       s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
       let cluster = clusterOf env
-          corpusSize = Set.size <$> readIORef env.corpusRef
+          kept = corpusSize <$> readIORef env.corpusRef
       worker s $ void $ callseqFrom Generated (pure ()) vm [call "deposit" 1, call "deposit" 2]
-      corpusSize >>= (@?= 0)
+      kept >>= (@?= 0)
       c1 <- readTVarIO cluster.counters
       (c1.sequenceCalls, c1.foreignCalls, c1.foreignOnlySequences) @?= (2, 2, 1)
       -- still offered, cut after the call that found it
@@ -539,14 +540,14 @@ shardTests = testGroup "shard"
       Just (candidate, _) <- popBest <$> readTVarIO cluster.candidates
       (candidate.handler, candidate.target, length candidate.txs) @?= ("deposit(uint256)", 0, 1)
       worker s $ void $ callseqFrom Generated (pure ()) vm [call "deposit" 1, call "addNoiseB" 5, call "deposit" 1]
-      corpusSize >>= (@?= 1)
+      kept >>= (@?= 1)
       c2 <- readTVarIO cluster.counters
       (c2.sequenceCalls, c2.foreignCalls, c2.foreignOnlySequences) @?= (5, 4, 1)
       C.foreignShare c2 @?= 0.8
   , testCase "the startup corpus stays" $ do
       s@(env, vm, _) <- shardConfig "b" 1 >>= prepare
       worker s $ void $ callseqFrom StartupCorpus (pure ()) vm [call "deposit" 1]
-      readIORef env.corpusRef >>= (@?= 1) . Set.size
+      readIORef env.corpusRef >>= (@?= 1) . corpusSize
   , testCase "an import is checked, pooled, and neither kept nor offered" $ do
       -- shard a finds it, shard b replays it
       finder@(envA, vmA, _) <- shardConfig "a" 1 >>= prepare
@@ -563,7 +564,7 @@ shardTests = testGroup "shard"
       queueImport cluster (import' 2 promised) >> stepOnce
       pool <- readTVarIO cluster.pool
       Map.keys pool.entries @?= [1, 2]
-      readIORef env.corpusRef >>= (@?= 0) . Set.size
+      readIORef env.corpusRef >>= (@?= 0) . corpusSize
       length <$> readTVarIO cluster.findings >>= (@?= 0)
       c <- readTVarIO cluster.counters
       (c.importsReplayed, c.importMismatches, c.importCalls, c.checkCalls, c.foreignCalls) @?= (2, 0, 6, 2, 4)
@@ -639,7 +640,7 @@ shardTests = testGroup "shard"
       let cluster = clusterOf env
           own = [ call "addNoiseB" (7000 + i) | i <- [1 .. 20] ]
           imported = [call "deposit" 7101, call "deposit" 7102]
-      writeIORef env.corpusRef (Set.singleton (1, own))
+      writeIORef env.corpusRef (corpusFromList [(1, own)])
       atomically $ modifyTVar' cluster.pool (admit 10 1 "h" imported)
       worker s $ clusterStep cluster (pure ()) vm (error "must not generate")
       -- the first run finds something, which shows what was executed

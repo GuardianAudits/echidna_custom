@@ -10,7 +10,6 @@ import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
 import EVM.ABI (AbiValue(..))
 
 import Echidna.Exec (initialVM)
-import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.SavedState
   ( FrontierLane(..), Link(..), SavedState(..), StartPool(..), addStateWith, emptyPool, nearest, ofNoPool
   , refreshPool, refreshPoolKeepingBeginnings, useState )
@@ -54,23 +53,15 @@ savedStateTests = testGroup "Saved states"
           Map.keys without.states @?= [left + 1]
           found without way @?= (Nothing, call <$> [1, 2, 3, 4, 6])
 
-      , poolCase "states, lanes and beginnings are gone, and a new epoch is noted" $ \leave -> do
-          let pool = usedPool leave
-              fresh = refreshPool 1000 900 pool
-          -- there was something to clear
-          (Map.size pool.states, Map.size pool.beginnings, pool.frontier, pool.diverseFrontier) @?= (4, 1, [1], [2])
-          assertNoStates fresh
-          fresh.beginnings @?= Map.empty
-          (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
-          (refreshPool 2000 950 fresh).epochCount @?= pool.epochCount + 2
-
-      , poolCase "the other refresh differs only in the beginnings, which stay" $ \leave -> do
-          let pool = usedPool leave
-              fresh = refreshPoolKeepingBeginnings 1000 900 pool
-          fresh.beginnings @?= pool.beginnings
-          assertNoStates fresh
-          assertBool "the clock did not go forward" $ fresh.clock > pool.clock
-          (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
+      , poolCase "states and lanes are gone, and a new epoch is noted" $ \leave ->
+          forM_ refreshes $ \(_, refresh) -> do
+            let pool = usedPool leave
+                fresh = refresh 1000 900 pool
+            -- there was something to clear
+            (Map.size pool.states, pool.frontier, pool.diverseFrontier) @?= (4, [1], [2])
+            assertNoStates fresh
+            (fresh.staleSinceSec, fresh.milestonePts, fresh.epochCount) @?= (1000, 900, pool.epochCount + 1)
+            (refresh 2000 950 fresh).epochCount @?= pool.epochCount + 2
       ]
 
   , testGroup "Lanes"
@@ -143,12 +134,10 @@ poolCase name check = testCase name $ do
 refreshes :: [(String, Int -> Int -> StartPool -> StartPool)]
 refreshes = [("refreshPool", refreshPool), ("refreshPoolKeepingBeginnings", refreshPoolKeepingBeginnings)]
 
--- | A pool with something in every field. The states 1, 2 and 3 follow each other, 4 stands alone,
--- and a sequence of the corpus began at the third one.
+-- | A pool with something in every field. The states 1, 2 and 3 follow each other, 4 stands alone.
 usedPool :: Leave -> StartPool
 usedPool leave = (useState (four.states Map.! 2) four)
-  { beginnings = Map.singleton (EchidnaDeep, (1, [call 8])) (wayOf 3 four)
-  , staleSinceSec = 100
+  { staleSinceSec = 100
   , milestonePts = 300
   , epochCount = 2
   }

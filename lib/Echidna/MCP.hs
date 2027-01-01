@@ -19,7 +19,7 @@ import Data.ByteString.Lazy qualified as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.IORef (readIORef, modifyIORef', newIORef, IORef, atomicModifyIORef', writeIORef)
 import Data.Int (Int64)
-import Data.List (find, isPrefixOf, isSuffixOf, sort)
+import Data.List (find, foldl', isPrefixOf, isSuffixOf, sort)
 import qualified Data.Maybe
 import qualified Data.Set as Set
 import qualified Data.Vector as Vector
@@ -49,6 +49,7 @@ import Echidna.Test (checkETest, getResultFromVM)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail, isOptimizationTest)
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult, maxGasPerBlock)
+import Echidna.Types.Corpus (corpusEntries, insertCorpus, maxCorpusWeight)
 import Echidna.Types.Coverage (CoverageFileType(..), coverageStats)
 import Echidna.Output.Source (CoverageSnapshot(..), coverageLineExecutions, coverageLineHits, ppCoveredCode, saveLcovHook, snapshotCoverage)
 import Echidna.Output.Corpus (loadTxs)
@@ -249,7 +250,7 @@ reloadCorpusTool _ env _ = do
     then return "No transaction sequences found in corpus directory."
     else do
       currentCorpus <- readIORef env.corpusRef
-      let existingTxs = Set.map snd currentCorpus
+      let existingTxs = Set.fromList $ map snd $ corpusEntries currentCorpus
 
       let newSeqs = map snd loadedSeqs
       let uniqueNewSeqs = filter (`Set.notMember` existingTxs) newSeqs
@@ -257,14 +258,11 @@ reloadCorpusTool _ env _ = do
       if null uniqueNewSeqs
         then return "No NEW transaction sequences found in corpus directory."
         else do
-             let maxId = if Set.null currentCorpus
-                         then 0
-                         else fst (Set.findMax currentCorpus)
-
-             let indexedNewSeqs = zip [maxId + 1 ..] uniqueNewSeqs
-             let newCorpus = Set.union currentCorpus (Set.fromList indexedNewSeqs)
-
-             atomicModifyIORef' env.corpusRef $ const (newCorpus, ())
+             -- into the corpus as it is now: workers can have added to it in between
+             atomicModifyIORef' env.corpusRef $ \now ->
+               let firstId = maybe 1 (+ 1) (maxCorpusWeight now)
+                   add corpus (ident, txs) = insertCorpus ident txs [] corpus
+               in (foldl' add now (zip [firstId ..] uniqueNewSeqs), ())
              return $ printf "Reloaded %d new transaction sequences from %s" (length uniqueNewSeqs) dir
 
 -- | Implementation of dump_lcov tool

@@ -48,7 +48,7 @@ import Echidna.Foundry (FoundryCore, importSequence, shareOf, withCore)
 import Echidna.FoundryBatch (setUpRuns)
 import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
-import Echidna.Mutator.Corpus (getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
+import Echidna.Mutator.Corpus (getCorpusMutationWith, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBaseActive, medusishBaseWith)
 import Echidna.HevmQueue (isShortenedLater, noteWaiting)
 import Echidna.Shorten (allFuzzersDone, markWorkerFinished, waitUntilDoneFor)
@@ -62,7 +62,9 @@ import Echidna.Types.Cluster (SequenceOrigin(..))
 import Echidna.Types.Campaign (CoreNumbers(..), fillsDictionary, WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor, strategyFor)
 import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusReplayComplete, markInitialCorpusReplayWorkerComplete)
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
-import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Corpus
+  ( Corpus, CorpusEntry(..), corpusAtSetUp, corpusFromState, corpusNull, emptyCorpus
+  , selectByRankEntry, selectHybridEntry, selectUniformEntry, selectWeightedEntry )
 import Echidna.Types.Feedback (CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), Strategy(..))
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.SymExec.Symbolic (forceAddr)
@@ -489,12 +491,12 @@ ownStrategy = do
   strategyFor env.cfg.campaignConf (isJust env.starts) <$> gets (.core)
 
 -- | One entry of a corpus, which must not be empty
-selectBy :: MonadRandom m => CorpusSelectionMode -> Corpus -> m (Int, [Tx])
+selectBy :: MonadRandom m => CorpusSelectionMode -> Corpus -> m CorpusEntry
 selectBy = \case
-  SelectHybrid   -> selectEntryHybrid
-  SelectWeighted -> selectEntry
-  SelectByRank   -> selectEntryByRank
-  SelectUniform  -> selectEntryUniform
+  SelectHybrid   -> selectHybridEntry
+  SelectWeighted -> selectWeightedEntry
+  SelectByRank   -> selectByRankEntry
+  SelectUniform  -> selectUniformEntry
 
 -- | What the rules give a worker for each sequence. Only 'chooseStart' takes something else.
 ownMaterial :: (MonadReader Env m, MonadState WorkerState m, MonadIO m) => m Material
@@ -517,13 +519,16 @@ chooseStart
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
   => m (Maybe SavedState, [Tx], Next)
 chooseStart = do
-  kind <- gets (.core)
   strategy <- ownStrategy
   own <- ownMaterial
   poolRef <- asks (.starts)
   pool <- maybe (pure emptyPool) (liftIO . readIORef) poolRef
   let
-    wayTo entry = Map.findWithDefault [] (kind, entry) pool.beginnings
+    -- what of the corpus of this worker began where this way leads
+    beganAfter :: [Link] -> Corpus
+    beganAfter = \case
+      link : _ -> corpusFromState link.number own.corpus
+      [] -> corpusAtSetUp own.corpus
     count how = modify' $ \worker ->
       (worker { beginnings = MapStrict.insertWith (+) how 1 worker.beginnings } :: WorkerState)
     begin start between next how = do
@@ -531,7 +536,7 @@ chooseStart = do
       liftIO $ forM_ poolRef $ \ref -> forM_ start $ \saved -> atomicModifyIORef' ref $ \now -> (useState saved now, ())
       pure (start, between, next)
     withoutCorpus = do
-      let material = Material { corpus = mempty, freshShare = 0, room = own.room }
+      let material = Material { corpus = emptyCorpus, freshShare = 0, room = own.room }
       start <- if null pool.states then pure Nothing else do
         saved <- snd . (`Map.elemAt` pool.states) <$> getRandomR (0, length pool.states - 1)
         let alive = mapMaybe ((`Map.lookup` pool.states) . (.number)) saved.way
@@ -545,7 +550,7 @@ chooseStart = do
       hasFrontier = not (null aliveBreak) || not (null aliveDiverse)
   useFrontier <- if strategy.useFrontier && hasFrontier then (< (0.20 :: Float)) <$> getRandom else pure False
   onlyFresh <- (<= own.freshShare) <$> getRandom
-  if atSetUp then begin Nothing [] (Make own { corpus = Set.filter (null . wayTo) own.corpus }) AfterSetUp
+  if atSetUp then begin Nothing [] (Make own { corpus = beganAfter [] }) AfterSetUp
   else if useFrontier then do
     useDiverse <- if null aliveBreak then pure True
                   else if null aliveDiverse then pure False
@@ -555,14 +560,12 @@ chooseStart = do
     saved <- case lane of
       (first:_) | pickNewest -> pure first
       _                      -> rElem (NE.fromList lane)
-    let fromSaved entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 saved.way)
-        material = Material { corpus = Set.filter fromSaved own.corpus, freshShare = 0.25, room = own.room }
+    let material = Material { corpus = beganAfter saved.way, freshShare = 0.25, room = own.room }
     begin (Just saved) [] (Make material) OwnState
-  else if onlyFresh || null own.corpus then withoutCorpus else do
-    way <- wayTo <$> selectBy strategy.selectMode own.corpus
+  else if onlyFresh || corpusNull own.corpus then withoutCorpus else do
+    way <- (.way) <$> selectBy strategy.selectMode own.corpus
     let (start, between) = nearest pool way
-        fromThere entry = map (.number) (take 1 $ wayTo entry) == map (.number) (take 1 way)
-        material = Material { corpus = Set.filter fromThere own.corpus, freshShare = 0, room = own.room - length between }
+        material = Material { corpus = beganAfter way, freshShare = 0, room = own.room - length between }
         revival = if strategy.refreshMode == RefreshRevive then reviveWithin own.room pool way else Nothing
         how | not (null between) = BeforeIt
             | isJust start = OwnState
@@ -663,17 +666,15 @@ genPrioritizedSeq material deployedContracts seqPrototype = do
                return ((tx : rndTxs) ++ rest)
 
        expandedTxs <- expandPrototype seqPrototype
-       let corpusSet = material.corpus
        wid <- gets (.workerId)
 
        -- Select a prefix from the existing corpus
        -- Special handling for worker 0: always use empty prefix (position 0)
-       prefix <- if Set.null corpusSet || wid == 0
+       prefix <- if corpusNull material.corpus || wid == 0
                  then pure []
                  else do
                    -- Pick a random sequence from corpus
-                   idx <- getRandomR (0, Set.size corpusSet - 1)
-                   let (_, cTxs) = Set.elemAt idx corpusSet
+                   cTxs <- (.txs) <$> selectUniformEntry material.corpus
                    let middleLen = length expandedTxs
                    let maxPrefix = seqLen - middleLen
                    if maxPrefix <= 0
@@ -724,10 +725,10 @@ genStandardSeq material deployedContracts = do
                   | env.cfg.campaignConf.feedback.repeatMutation -> seqMutatorsStatefulActive mutConsts
                   | otherwise -> seqMutatorsStateful mutConsts
        -- Fetch the mutator
-       let mut = getCorpusMutationWith (fmap snd . selectBy strategy.mutatorSelect) env.cfg.campaignConf.smallSteps cmut
+       let mut = getCorpusMutationWith (fmap (.txs) . selectBy strategy.mutatorSelect) env.cfg.campaignConf.smallSteps cmut
            effFresh = maybe id min strategy.freshShareCap material.freshShare
        onlyFresh <- if effFresh > 0 then (<= effFresh) <$> getRandom else pure False
-       if null material.corpus || onlyFresh
+       if corpusNull material.corpus || onlyFresh
          then pure randTxs -- Use the generated random transactions
          else mut pure seqLen material.corpus randTxs -- Apply the mutator
 
@@ -742,7 +743,7 @@ genMedusishSeq material deployedContracts = do
   rules <- gets (.rules)
   strategy <- ownStrategy
   (slots, changed) <- (if strategy.medusaRepeat then medusishBaseActive else medusishBaseWith)
-    (fmap snd . selectBy strategy.selectMode) material.freshShare material.room material.corpus
+    (fmap (.txs) . selectBy strategy.selectMode) material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
     Fresh -> genTx env.world deployedContracts >>= withStoredValue
     Kept tx -> if changed then gets (.genDict) >>= \dict -> changeTx dict tx else pure tx

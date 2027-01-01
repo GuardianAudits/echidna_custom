@@ -51,6 +51,7 @@ import Echidna.Types.Campaign
 import Echidna.Types.Cluster (ClusterConf(..))
 import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), isDeep, isMedusish, kindsIn)
+import Echidna.Types.Corpus (emptyCorpus)
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
 import Echidna.Types.Random
@@ -217,8 +218,8 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   hevmStopped <- newIORef 0
   foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || any isMedusish cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
-  corpusRef <- newIORef mempty
-  otherCorpora <- Map.fromList <$> sequence [ (kind,) <$> newIORef mempty | kind <- [minBound ..], kind /= Echidna ]
+  corpusRef <- newIORef emptyCorpus
+  otherCorpora <- Map.fromList <$> sequence [ (kind,) <$> newIORef emptyCorpus | kind <- [minBound ..], kind /= Echidna ]
   starts <- if any isDeep cfg.campaignConf.cores then Just <$> newIORef emptyPool else pure Nothing
   initialCorpusReplayRef <- newIORef InitialCorpusReplayComplete
   replayedCalls <- newIORef mempty

@@ -35,6 +35,7 @@ import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..))
 import Echidna.Types.Cluster
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (isDeep)
+import Echidna.Types.Corpus (corpusNull)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.Worker (pushCampaignEvent)
@@ -72,7 +73,7 @@ clusterStep cluster publishState vm ownSequence =
     deep <- gets (isDeep . (.core))
     corpus <- asks (.corpusRef) >>= liftIO . readIORef
     mix <- (< cluster.conf.mixProbability) <$> getRandom
-    if deep || not mix || null corpus then pure [] else do
+    if deep || not mix || corpusNull corpus then pure [] else do
       txs <- selectFromCorpus corpus
       n <- getRandomR (1, max 1 (length txs))
       pure $ take (min room n) txs

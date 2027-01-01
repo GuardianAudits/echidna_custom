@@ -52,12 +52,12 @@ import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..), isMedusish, nameOf)
-import Echidna.Types.Corpus (Corpus)
+import Echidna.Types.Corpus (Corpus, clearWays, corpusNeededStates, insertCorpus, maxCorpusWeight, medianCorpusWeight)
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.Feedback (EpochRefreshMode(..), FeedbackConf(..), ShareWeightMode(..), allowHooksFor)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addDiverseFrontierState, addFrontierState, addState, stepRefresh)
+import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool, addDiverseFrontierState, addFrontierState, addState, stepRefresh)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Stored
   ( StoredConf(..), StoredPool, StoredStats(..), countDraw, countWrites, drawStoredValueWith, emptyStoredPool, isEmptyPool
@@ -390,9 +390,15 @@ callseqWith coreRun origin publishState vm choices = do
       ptsNow <- liftIO $ atomicReadInt env.coveragePoints
       -- at least 1: a 0 in 'staleSinceSec' means that it was never set, and the clock can start at boot
       nowSec <- liftIO $ max 1 . fromIntegral . (`div` 1_000_000_000) <$> getMonotonicTimeNSec
+      -- evaluated only when a partial refresh begins. Whether one does is not known before the
+      -- pool changes: the sequences of other workers count too
+      corpora <- liftIO $ traverse (readIORef . corpusFor env) deepKinds
+      let needed = Set.unions $ corpusNeededStates <$> corpora
       doRefresh <- liftIO $ atomicModifyIORef' starts $
-        stepRefresh feedback.epochRefresh feedback.epochRefreshSeqs brokeNew nowSec ptsNow
+        stepRefresh feedback.epochRefresh needed feedback.epochRefreshSeqs brokeNew nowSec ptsNow
       forM_ doRefresh $ \epochN -> liftIO $ do
+        when (feedback.epochRefresh == RefreshLegacy) $ forM_ deepKinds $ \kind ->
+          atomicModifyIORef' (corpusFor env kind) $ \corpus -> (clearWays corpus, ())
         atomicModifyIORef' env.slotExtrema $ const (MapStrict.empty, ())
         hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] " <> maybe "900s" (\n -> show n <> " sequences") feedback.epochRefreshSeqs
           <> " stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus ways " <> waysAfter feedback.epochRefresh <> ")"
@@ -438,13 +444,9 @@ shareWith
   -> [CoreKind] -> [Link] -> [Tx] -> IO ()
 shareWith env isBreakSwarm kinds way calls = unless (null calls) $ forM_ kinds $ \kind ->
   when (kind == Echidna || Map.member kind env.otherCorpora) $ do
-    let ref = corpusFor env kind
-    corpus <- readIORef ref
-    let !entry = force (computeShareWeight env.cfg.campaignConf.feedback.shareWeight isBreakSwarm corpus, calls)
-    -- first, or another worker could take the calls for some after setUp
-    unless (null way) $ forM_ env.starts $ \starts -> atomicModifyIORef' starts $ \pool ->
-      (pool { beginnings = MapStrict.insert (kind, entry) way pool.beginnings } :: StartPool, ())
-    atomicModifyIORef' ref $ \corp -> (Set.insert entry corp, ())
+    let !evaluated = force calls
+        weightIn = computeShareWeight env.cfg.campaignConf.feedback.shareWeight isBreakSwarm
+    atomicModifyIORef' (corpusFor env kind) $ \corpus -> (insertCorpus (weightIn corpus) evaluated way corpus, ())
 
 -- | The weight of a sequence that comes into this corpus from another kind of worker, which
 -- counts its sequences by itself. With 'ShareMedian' it is never more than the highest one
@@ -453,17 +455,13 @@ computeShareWeight
   :: ShareWeightMode
   -> Bool -- ^ Whether a test failed after it for the first time
   -> Corpus -> Int
-computeShareWeight mode isBreakSwarm corpus = case fst <$> Set.lookupMax corpus of
-  Nothing -> 1
-  Just highest -> case mode of
+computeShareWeight mode isBreakSwarm corpus = fromMaybe 1 $ do
+  highest <- maxCorpusWeight corpus
+  median <- medianCorpusWeight corpus
+  pure $ case mode of
     ShareMaxPlusOne -> highest + 1
     ShareMedian | isBreakSwarm -> max 1 $ min highest (2 * median)
                 | otherwise -> max 1 median
-  where
-  -- the corpus is in the order of the weights. Of an even number the mean of both in the middle
-  size = Set.size corpus
-  weightAt at = fst $ Set.elemAt at corpus
-  median = (weightAt ((size - 1) `div` 2) + weightAt (size `div` 2)) `div` 2
 
 -- | Append values to the dictionary of the worker, if it makes calls with it
 learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
@@ -559,11 +557,9 @@ keepSequenceFrom way txs = do
   ncallseqs <- gets (.ncallseqs)
   -- An entry that is not evaluated keeps much more in memory than its calls.
   -- Only the new one can be, so the time does not grow with the corpus.
-  let !entry = force (ncallseqs + 1, txs)
-  -- first, or another worker could take the calls for some after setUp
-  unless (null way) $ forM_ env.starts $ \starts -> liftIO $ atomicModifyIORef' starts $ \pool ->
-    (pool { beginnings = MapStrict.insert (core, entry) way pool.beginnings } :: StartPool, ())
-  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corp -> (Set.insert entry corp, ())
+  let !weight = ncallseqs + 1
+      !calls = force txs
+  liftIO $ atomicModifyIORef' (corpusFor env core) $ \corpus -> (insertCorpus weight calls way corpus, ())
 
 -- | Remember what the last call wrote to the storage. Calls that hevm made are left out.
 noteStored :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m ()
@@ -619,8 +615,13 @@ stepInteraction core name targets seen
   | forCore >= maxSeenInteractions || null picked = (seen, False)
   | otherwise = (Set.union seen (Set.fromList picked), True)
   where
-  forCore = Set.size $ Set.filter (\(k, _, _) -> k == core) seen
-  forFn = Set.size $ Set.filter (\(k, n, _) -> k == core && n == name) seen
+  -- how many there are for this kind, and of these for this function
+  (forCore, forFn) = Set.foldl' count (0, 0) seen
+  count :: (Int, Int) -> (CoreKind, FunctionName, Addr) -> (Int, Int)
+  count (!ofCore, !ofFn) (k, n, _)
+    | k /= core = (ofCore, ofFn)
+    | n == name = (ofCore + 1, ofFn + 1)
+    | otherwise = (ofCore + 1, ofFn)
   fresh = [ (core, name, a) | a <- List.nub targets, (core, name, a) `Set.notMember` seen ]
   picked = take (max 0 $ min (maxSeenInteractions - forCore) (maxInteractionsPerFn - forFn)) fresh
 

@@ -11,7 +11,6 @@ import Control.Concurrent (ThreadId, forkIO, newMVar, threadDelay)
 import Control.Monad (filterM, foldM)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
-import Data.Set qualified as Set
 import System.Random (mkStdGen, randoms)
 import UnliftIO.Exception (tryAny)
 
@@ -24,6 +23,7 @@ import Echidna.Onchain (showError)
 import Echidna.Types.Campaign (CampaignConf(..), rulesFor)
 import Echidna.Types.Config (EConfig(..), Env(..), corpusFor)
 import Echidna.Types.Core (CoreKind, Rules(..), kindsIn, nameOf)
+import Echidna.Types.Corpus (corpusEntries, deleteCorpus)
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Worker (CampaignEvent(ServerLog))
 import Echidna.Worker (pushCampaignEvent)
@@ -57,11 +57,11 @@ startPruning env vm seed = sequence
 -- there were. Workers can add to it meanwhile, and what they add stays.
 pruneCorpus :: Env -> Evm2 -> Judging -> CoreKind -> VM Concrete -> Int -> IO (Int, Int)
 pruneCorpus env evm2 judging kind vm seed = do
-  entries <- Set.toList <$> readIORef (corpusFor env kind)
+  entries <- corpusEntries <$> readIORef (corpusFor env kind)
   judgeAfresh env evm2 start judging
   private <- privateEnv env
   needless <- filterM (fmap not . addsSomething private . snd) (shuffled entries)
-  atomicModifyIORef' (corpusFor env kind) $ \now -> (now Set.\\ Set.fromList needless, ())
+  atomicModifyIORef' (corpusFor env kind) $ \now -> (deleteCorpus needless now, ())
   pure (length needless, length entries)
   where
   start = resetTxTransientState vm

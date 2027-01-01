@@ -1,12 +1,12 @@
 module Echidna.Types.SavedState where
 
 import Control.DeepSeq (force)
-import Data.List (foldl', minimumBy, tails)
+import Data.List (minimumBy, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Ord (comparing)
-import Data.Set qualified as Set
+import Data.Set (Set)
 
 import EVM.Types (VM, VMType(Concrete))
 
@@ -47,9 +47,6 @@ ofNoPool state calls = SavedState { state, calls, leftBy = Nothing, storedValues
 data StartPool = StartPool
   { states :: !(Map Int SavedState)
     -- ^ By their numbers. All that are alive, those on the way to others too
-  , beginnings :: !(Map (CoreKind, (Int, [Tx])) [Link])
-    -- ^ The way to where the sequences of the corpora of these kinds began, which have only
-    -- the calls after that. Those that are missing here began after setUp
   , clock :: !Int
     -- ^ One further with every state that comes in, every sequence that begins at one and
     -- every refresh. States get their numbers from it, so it never goes back, see 'refreshPool'
@@ -73,7 +70,6 @@ data StartPool = StartPool
 emptyPool :: StartPool
 emptyPool = StartPool
   { states = Map.empty
-  , beginnings = Map.empty
   , clock = 0
   , frontier = []
   , diverseFrontier = []
@@ -87,34 +83,39 @@ emptyPool = StartPool
 -- instructions covered: note progress, or begin a new epoch if there was none for too long,
 -- and say which one it is. Too long is 900 seconds, or so many sequences if a number is given.
 -- Only with the number every sequence has to come here.
-stepRefresh :: EpochRefreshMode -> Maybe Int -> Bool -> Int -> Int -> StartPool -> (StartPool, Maybe Int)
-stepRefresh mode afterSeqs brokeNew nowSec ptsNow pool
+--
+-- The set has the numbers of the states that 'RefreshPartial' keeps. Nothing else looks at it,
+-- so it costs nothing as long as no such refresh begins.
+stepRefresh :: EpochRefreshMode -> Set Int -> Maybe Int -> Bool -> Int -> Int -> StartPool -> (StartPool, Maybe Int)
+stepRefresh mode needed afterSeqs brokeNew nowSec ptsNow pool
   | mode == RefreshOff = (pool, Nothing)
   | pool.staleSinceSec == 0 || brokeNew || ptsNow >= pool.milestonePts + 500 =
       (pool { staleSinceSec = nowSec, milestonePts = max pool.milestonePts ptsNow, staleSeqCount = 0 }, Nothing)
   | maybe (nowSec - pool.staleSinceSec >= 900) (ended >=) afterSeqs =
-      (refreshPoolBy mode nowSec ptsNow pool, Just (pool.epochCount + 1))
+      (refreshPoolBy mode needed nowSec ptsNow pool, Just (pool.epochCount + 1))
   | isJust afterSeqs = (pool { staleSeqCount = ended }, Nothing)
   | otherwise = (pool, Nothing)
   where
   ended = pool.staleSeqCount + 1
 
-refreshPoolBy :: EpochRefreshMode -> Int -> Int -> StartPool -> StartPool
-refreshPoolBy = \case
+refreshPoolBy :: EpochRefreshMode -> Set Int -> Int -> Int -> StartPool -> StartPool
+refreshPoolBy mode needed = case mode of
+  -- the caller also clears the ways in the corpora
   RefreshLegacy   -> refreshPool
   RefreshKeepWays -> refreshPoolKeepingBeginnings
   -- what it does more is in 'Echidna.Agent.Fuzzer.chooseStart'
   RefreshRevive   -> refreshPoolKeepingBeginnings
-  RefreshPartial  -> refreshPoolPartial
+  RefreshPartial  -> refreshPoolPartial needed
   RefreshOff      -> \_ _ -> id
 
 -- | Begin a new epoch at this second of the monotonic clock (from 1 on), with so many
--- instructions covered: all states leave the pool, and sequences of the corpora count as begun
--- after setUp.
+-- instructions covered: all states leave the pool.
 --
--- The sequences themselves stay in the corpora, but without the ways to where they began. Most
--- of them do not reach again from setUp what they found (finding A3 of the hardening review). This
--- stays until an A/B run has measured 'refreshPoolKeepingBeginnings' against it.
+-- This is the half of 'RefreshLegacy' that concerns the pool. The other one is
+-- 'Echidna.Types.Corpus.clearWays' on the corpora of the deep kinds: the sequences stay there, but
+-- without the ways to where they began, so they count as begun after setUp. Most of them do not
+-- reach again from setUp what they found (finding A3 of the hardening review). This stays until an
+-- A/B run has measured 'refreshPoolKeepingBeginnings' against it.
 --
 -- The 'clock' goes on and must never start again. Links outlive their states: a worker that
 -- runs a sequence during the refresh still holds the 'way' to where it began, and leaves new
@@ -122,11 +123,12 @@ refreshPoolBy = \case
 -- state under the number of an old one, and the calls after it would run from the wrong state.
 -- With new numbers only, an old link finds nothing, and all calls from setUp on are made.
 refreshPool :: Int -> Int -> StartPool -> StartPool
-refreshPool nowSec ptsNow pool = (refreshPoolKeepingBeginnings nowSec ptsNow pool) { beginnings = Map.empty }
+refreshPool = refreshPoolKeepingBeginnings
 
--- | 'refreshPool', but the ways to where the sequences of the corpora began stay. Their states
--- are gone, so 'nearest' gives all calls from setUp on for them. These ways can be too long for a
--- sequence, which changes what the workers run ('PassedOver', or 'reviveWithin').
+-- | The same change of the pool as 'refreshPool', for a caller that leaves the corpora alone, so
+-- the ways to where their sequences began stay. Their states are gone, so 'nearest' gives all
+-- calls from setUp on for them. These ways can be too long for a sequence, which changes what the
+-- workers run ('PassedOver', or 'reviveWithin').
 refreshPoolKeepingBeginnings :: Int -> Int -> StartPool -> StartPool
 refreshPoolKeepingBeginnings nowSec ptsNow pool = pool
   { states = Map.empty
@@ -139,12 +141,11 @@ refreshPoolKeepingBeginnings nowSec ptsNow pool = pool
   , staleSeqCount = 0
   }
 
--- | The same, but the states on the ways to where the sequences of the corpora began stay too.
-refreshPoolPartial :: Int -> Int -> StartPool -> StartPool
-refreshPoolPartial nowSec ptsNow pool = (refreshPoolKeepingBeginnings nowSec ptsNow pool)
+-- | The same, but the states with these numbers stay too: those on the ways to where the sequences
+-- of the corpora began, see 'Echidna.Types.Corpus.corpusNeededStates'.
+refreshPoolPartial :: Set Int -> Int -> Int -> StartPool -> StartPool
+refreshPoolPartial needed nowSec ptsNow pool = (refreshPoolKeepingBeginnings nowSec ptsNow pool)
   { states = Map.restrictKeys pool.states needed }
-  where
-  needed = foldl' (foldl' $ \numbers link -> Set.insert link.number numbers) Set.empty pool.beginnings
 
 data FrontierLane = NoFrontier | BreakLane | DiverseLane
   deriving (Eq, Show)

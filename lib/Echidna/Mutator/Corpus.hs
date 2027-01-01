@@ -1,12 +1,11 @@
 module Echidna.Mutator.Corpus where
 
 import Control.Monad.Random.Strict (MonadRandom, getRandomR, weighted)
-import Data.Set qualified as Set
 
 import Echidna.Mutator.Array
 import Echidna.Transaction (mutateTx, shrinkTx)
 import Echidna.Types (MutationConsts)
-import Echidna.Types.Corpus
+import Echidna.Types.Corpus (Corpus, CorpusEntry(..), selectWeightedEntry)
 import Echidna.Types.Tx (Tx)
 
 defaultMutationConsts :: Num a => MutationConsts a
@@ -76,29 +75,12 @@ selectAndCombine pick f kept ql corpus gtxs = do
   txs <- f rtxs1 rtxs2
   pure . take ql $ map kept txs <> gtxs
 
+-- | The calls of one entry, by the weights. The corpus must not be empty.
 selectFromCorpus
   :: MonadRandom m
   => Corpus
   -> m [Tx]
-selectFromCorpus = fmap snd . selectEntry
-
--- | The same with its weight, as it is in the corpus
-selectEntry :: MonadRandom m => Corpus -> m (Int, [Tx])
-selectEntry = weighted . map (\entry -> (entry, fromIntegral $ fst entry)) . Set.toDescList
-
--- | Uniform pick from the corpus (each entry has equal weight, as in Medusa).
-selectEntryUniform :: MonadRandom m => Corpus -> m (Int, [Tx])
-selectEntryUniform corpus = (`Set.elemAt` corpus) <$> getRandomR (0, Set.size corpus - 1)
-
--- | Rank-weighted pick (oldest = 1, newest = N): favors newer entries without starving early ones.
-selectEntryByRank :: MonadRandom m => Corpus -> m (Int, [Tx])
-selectEntryByRank = weighted . zipWith (\r entry -> (entry, r)) [1..] . Set.toAscList
-
--- | Hybrid pick: 85% recency-weighted (preserving frontier focus) + 15% uniform (preventing early starvation).
-selectEntryHybrid :: MonadRandom m => Corpus -> m (Int, [Tx])
-selectEntryHybrid corpus = do
-  r <- getRandomR (0 :: Int, 19)
-  if r < 3 then selectEntryUniform corpus else selectEntry corpus
+selectFromCorpus = fmap (.txs) . selectWeightedEntry
 
 -- | Put a sequence together from the corpus and generated calls. These may
 -- still be actions that make a call, so the function turns a call of the

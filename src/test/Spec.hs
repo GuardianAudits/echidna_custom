@@ -8,6 +8,7 @@ import Tests.Cluster (clusterTests)
 import Tests.Compile (compilationTests)
 import Tests.Config (configTests)
 import Tests.Cores (coreTests)
+import Tests.Corpus (corpusTests)
 import Tests.Literals (literalTests)
 import Tests.Coverage (coverageTests)
 import Tests.Dictionary (dictionaryTests)
@@ -43,6 +44,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
          testGroup "Echidna"
            [ atomicTests
            , hitCountTests
+           , corpusTests
            , savedStateTests
            , feedbackTests
            , storedNumbersTests
