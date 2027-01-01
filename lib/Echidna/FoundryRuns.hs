@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 {-# LANGUAGE GADTs #-}
 
 -- | How a foundry worker gets its runs done. Most calls find nothing: no new

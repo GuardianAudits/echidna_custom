@@ -80,8 +80,7 @@ data ClusterConf = ClusterConf
 instance FromJSON ClusterConf where
   parseJSON = parseClusterConf
 
--- | Not inlined: this package is built with -fspecialize-aggressively, and the
--- parser of the whole config is slow enough to compile without this part.
+-- | Kept separate so the parser of the whole config stays quick to compile.
 parseClusterConf :: Value -> Parser ClusterConf
 parseClusterConf = withObject "cluster" $ \o -> do
     let unknown = map Key.toText (KeyMap.keys o) \\ clusterKeys
