@@ -2,12 +2,11 @@
 //! repeat its last answer is not made again, see `passed.rs`.
 use crate::{
     Block, Machine, Tx, Unsupported,
-    ffi::{Reader, Writer, give, not_done, read_block, reader, replace, write_logs},
+    ffi::{Reader, Writer, answer_of, not_done, read_block, reader, write_logs},
     passed::Inputs,
 };
 use alloy_primitives::{Address, U256};
 use evm2::interpreter::InstrStop;
-use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::atomic::Ordering};
 
 /// Makes some calls to one contract, each on the present state, and says how each one ended. No
 /// write, coverage, count or mark of what is new stays, and no check sees what another one wrote.
@@ -30,21 +29,13 @@ pub unsafe extern "C" fn evm2_machine_check(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    let busy = unsafe { &(*machine).busy }.clone();
-    assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine");
-    let machine = unsafe { &mut *machine };
-    let input = unsafe { reader(input, len) };
-    let out = catch_unwind(AssertUnwindSafe(|| check(machine, input))).unwrap_or_else(|_| {
-        replace(machine);
-        Writer(vec![4])
-    });
-    busy.store(false, Ordering::Release);
-    unsafe { give(out.0, out_len) }
+    unsafe { answer_of(machine, out_len, |machine| check(machine, reader(input, len))) }
 }
 
 pub(crate) fn check(machine: &mut Machine, mut input: Reader<'_>) -> Writer {
     let block = read_block(&mut input);
     let (sender, target, gas, gas_price) = (input.address(), input.address(), input.u64(), input.word());
+    // A panic loses them. The machine starts again from nothing then, and so do they.
     let mut passed = std::mem::take(&mut machine.passed);
     passed.start(Inputs { block, sender, target, gas, gas_price });
 

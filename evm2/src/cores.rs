@@ -43,15 +43,19 @@
 //! that it cannot use, or a call of these functions in a wrong order. After it the core is of no
 //! use: every function but `evm2_core_free` answers 5 with the same text. The worker should say so
 //! and stop, or go on as an echidna worker. The cores and machines of the
-//! other workers are as good as before. Nothing here ends the process, with one exception as in `ffi.rs`:
-//! two threads that use one core or one machine at the same time.
+//! other workers are as good as before. Nothing here ends the process. Two threads that use one core or
+//! one machine at the same time are a mistake of the caller: the second one gets a 5, and the first one
+//! goes on undisturbed.
 //!
 //! A core may be used by one operating-system thread now and by another one later.
 use crate::{
     Base, Block, Done, Machine, Tx, Unsupported,
     cheats::{CHEATCODE, CONSOLE},
     exchange::Mail,
-    ffi::{Reader, Writer, give, not_done, read_call, reader, replace, write_coverage, write_end, write_result},
+    ffi::{
+        BusyGuard, Reader, Writer, ffi_guard, ffi_guard_with, not_done, read_call, reader, recover_or_kill,
+        write_coverage, write_end, write_result,
+    },
     is_precompile,
     observed::{self, Collector, collected, collector},
 };
@@ -64,7 +68,7 @@ use foundry_core::{
 use std::{
     any::Any,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 /// What Haskell holds.
@@ -132,7 +136,7 @@ const LONGEST: usize = 5;
 
 /// Why evm2 did not run a call.
 enum NotRun {
-    /// The machine is a new one.
+    /// The machine is a new one, or dead.
     BrokeOff,
     Unsupported(Unsupported),
 }
@@ -236,16 +240,22 @@ enum Next {
 /// Answer: 0, then the core as one word, which is a pointer for the functions below.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_new(base: *const Base, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let (base, input) = unsafe { (&*base, reader(input, len)) };
-    let made = catch_unwind(AssertUnwindSafe(|| Working::new(base, input))).unwrap_or_else(|panic| Err(text(&*panic)));
-    let out = match made {
-        Ok(working) => {
-            let core = Hosted { working: Ok(working), busy: Default::default() };
-            ok(|out| out.u64(Box::into_raw(Box::new(core)) as u64))
-        }
-        Err(why) => failed(&why),
+    let make = || {
+        let base = unsafe { base.as_ref() }.ok_or("there is no base")?;
+        Working::new(base, unsafe { reader(input, len) })
     };
-    unsafe { give(out.0, out_len) }
+    let body = || {
+        let made = catch_unwind(AssertUnwindSafe(make)).unwrap_or_else(|panic| Err(text(&*panic)));
+        let out = match made {
+            Ok(working) => {
+                let core = Hosted { working: Ok(working), busy: Default::default() };
+                ok(|out| out.u64(Box::into_raw(Box::new(core)) as u64))
+            }
+            Err(why) => failed(&why),
+        };
+        out.0
+    };
+    unsafe { ffi_guard_with(out_len, broke_off, body) }
 }
 
 /// Gives the core a sequence that another campaign or the cluster found. Call it between two runs or
@@ -268,9 +278,9 @@ pub unsafe extern "C" fn evm2_core_new(base: *const Base, input: *const u64, len
 /// Answer: 0, then 0 if the sequence was left out, otherwise 1 (word).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_import(core: *mut Hosted, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let mut input = unsafe { reader(input, len) };
     let import = |core: &mut Working| {
-        let calls = (0..input.u64()).map(|_| read_core_call(&mut input)).collect();
+        let mut input = unsafe { reader(input, len) };
+        let calls = (0..input.count()).map(|_| read_core_call(&mut input)).collect();
         let taken = core.import(calls);
         Ok(ok(|out| out.u64(taken as u64)))
     };
@@ -369,16 +379,13 @@ pub unsafe extern "C" fn evm2_core_call(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    let input = unsafe { reader(input, len) };
-    let machine_busy = unsafe { &(*machine).busy }.clone();
-    let _machine_in_use = InUse::of(&machine_busy);
-    let machine = unsafe { &mut *machine };
-    let out = with(unsafe { &mut *core }, |core| core.call(machine, input));
-    if out.0[0] == 5 {
-        // The core may have broken off while the call waited, or while it ran another one.
-        replace(machine);
-    }
-    unsafe { give(out.0, out_len) }
+    let call = |core: &mut Working, machine: &mut Machine| {
+        if machine.dead {
+            return Ok(Writer(vec![4])); // hevm runs the calls from now on
+        }
+        core.call(machine, unsafe { reader(input, len) })
+    };
+    unsafe { answer_with_machine(core, machine, out_len, call) }
 }
 
 /// Tells the core about the call that `evm2_core_next` gave when hevm ran it, that is after a 3 or 4
@@ -395,8 +402,8 @@ pub unsafe extern "C" fn evm2_core_call(
 /// Answer: 0, then the same three things behind the answer of `evm2_core_call`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_tell_plain(core: *mut Hosted, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let mut input = unsafe { reader(input, len) };
     let tell = |core: &mut Working| {
+        let mut input = unsafe { reader(input, len) };
         let (outcome, output) = (input.u64(), input.bytes());
         let told = core.tell_plain(outcome, output)?;
         Ok(ok(|out| write_told(out, &told)))
@@ -456,9 +463,11 @@ pub unsafe extern "C" fn evm2_core_stats(core: *mut Hosted, out_len: *mut usize)
 /// Call it once, when the worker is done. The pointer is of no use afterwards. Null is allowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_free(core: *mut Hosted) {
-    if !core.is_null() {
-        drop(unsafe { Box::from_raw(core) });
-    }
+    ffi_guard(|| (), || {
+        if !core.is_null() {
+            drop(unsafe { Box::from_raw(core) });
+        }
+    })
 }
 
 /// The answer 5.
@@ -467,6 +476,11 @@ fn failed(why: &str) -> Writer {
     out.u64(5);
     out.bytes(why.as_bytes());
     out
+}
+
+/// The same after a panic that `with` did not see.
+fn broke_off() -> Vec<u64> {
+    failed("the Foundry core broke off: evm2 panicked").0
 }
 
 /// The answer 0 and what `more` writes behind it.
@@ -482,27 +496,15 @@ fn maybe(out: &mut Writer, value: Option<u64>) {
     value.into_iter().for_each(|value| out.u64(value));
 }
 
-/// One thread works with a core or a machine as long as this lives. Two would be a mistake of the
-/// caller, and a silent one.
-struct InUse<'a>(&'a AtomicBool);
-
-impl<'a> InUse<'a> {
-    fn of(busy: &'a AtomicBool) -> Self {
-        assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine or core");
-        Self(busy)
-    }
-}
-
-impl Drop for InUse<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
+const TWO_THREADS: &str = "two threads use one machine or core";
 
 /// Lets a core do something. If it fails or panics, it is gone, and only the text stays.
-fn with(core: &mut Hosted, work: impl FnOnce(&mut Working) -> Result<Writer, String>) -> Writer {
-    let busy = core.busy.clone();
-    let _in_use = InUse::of(&busy);
+unsafe fn with(core: *mut Hosted, work: impl FnOnce(&mut Working) -> Result<Writer, String>) -> Writer {
+    if core.is_null() {
+        return failed("there is no core");
+    }
+    let Some(_busy) = BusyGuard::try_acquire(unsafe { &(*core).busy }) else { return failed(TWO_THREADS) };
+    let core = unsafe { &mut *core };
     let result = match &mut core.working {
         Ok(working) => {
             catch_unwind(AssertUnwindSafe(|| work(working))).unwrap_or_else(|panic| Err(text(&*panic)))
@@ -521,8 +523,30 @@ unsafe fn answer(
     out_len: *mut usize,
     work: impl FnOnce(&mut Working) -> Result<Writer, String>,
 ) -> *mut u64 {
-    let out = with(unsafe { &mut *core }, work);
-    unsafe { give(out.0, out_len) }
+    unsafe { ffi_guard_with(out_len, broke_off, || with(core, work).0) }
+}
+
+/// The same for what a core does with its machine, which may be dead. If the core fails, the machine too
+/// starts again from nothing: it may have broken off while a call waited, or while it ran another one.
+unsafe fn answer_with_machine(
+    core: *mut Hosted,
+    machine: *mut Machine,
+    out_len: *mut usize,
+    work: impl FnOnce(&mut Working, &mut Machine) -> Result<Writer, String>,
+) -> *mut u64 {
+    let body = || {
+        if machine.is_null() {
+            return failed("there is no machine").0;
+        }
+        let Some(_busy) = BusyGuard::try_acquire(unsafe { &(*machine).busy }) else { return failed(TWO_THREADS).0 };
+        let machine = unsafe { &mut *machine };
+        let out = unsafe { with(core, |core| work(core, machine)) };
+        if out.0[0] == 5 {
+            recover_or_kill(machine);
+        }
+        out.0
+    };
+    unsafe { ffi_guard_with(out_len, broke_off, body) }
 }
 
 /// What a panic said.
@@ -560,8 +584,8 @@ impl Working {
     fn new(base: &Base, mut input: Reader<'_>) -> Result<Self, String> {
         let input = &mut input;
         let (settings, seed, max_value, rejects) = settings(input)?;
-        let senders: Vec<_> = (0..input.u64()).map(|_| input.address()).collect();
-        let targets = (0..input.u64()).map(|_| target(input)).collect::<Result<Vec<_>, _>>()?;
+        let senders: Vec<_> = (0..input.count()).map(|_| input.address()).collect();
+        let targets = (0..input.count()).map(|_| target(input)).collect::<Result<Vec<_>, _>>()?;
         let numbers = many(input, Reader::word);
         let (strings, byte_strings) = (many(input, Reader::bytes), many(input, Reader::bytes));
         let passes_on = input.is_empty() || input.u64() != 0;
@@ -695,7 +719,7 @@ impl Working {
             return Err("another call was run than the one it gave".into());
         }
         if mode == 1 {
-            machine.seen().forget(); // so that this call reports all it reaches
+            machine.forget(); // so that this call reports all it reaches
         }
         let mut coverage = Writer::default();
         let result = self.run(machine, block, tx, |machine, done| {
@@ -735,7 +759,7 @@ impl Working {
         let Ok((result, seen)) =
             catch_unwind(AssertUnwindSafe(|| machine.call_probed(block, tx, false, collector)))
         else {
-            replace(machine);
+            recover_or_kill(machine);
             return Err(NotRun::BrokeOff);
         };
         read(machine, result.as_ref().ok());
@@ -904,7 +928,7 @@ fn state(base: &Base) -> State {
 
 fn target(input: &mut Reader<'_>) -> Result<Target, String> {
     let (address, name) = (input.address(), string(input));
-    let items: Vec<String> = (0..input.u64()).map(|_| string(input)).collect();
+    let items: Vec<String> = (0..input.count()).map(|_| string(input)).collect();
     let abi = items.iter().map(|item| abi_item(item)).collect::<Result<JsonAbi, _>>()
         .map_err(|why| format!("a function or event of {name}: {why}"))?;
     let abi_json = serde_json::to_string(&abi).map_err(|why| why.to_string())?;
@@ -970,7 +994,7 @@ fn fixture(input: &mut Reader<'_>) -> Result<Fixture, String> {
 
 /// A list, or nothing if the input ends before it.
 fn many<'a, T>(input: &mut Reader<'a>, mut one: impl FnMut(&mut Reader<'a>) -> T) -> Vec<T> {
-    let count = if input.is_empty() { 0 } else { input.u64() };
+    let count = if input.is_empty() { 0 } else { input.count() };
     (0..count).map(|_| one(input)).collect()
 }
 

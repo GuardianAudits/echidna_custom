@@ -155,6 +155,7 @@ impl From<Unsupported> for Halt {
 }
 
 const BROKE_OFF: &str = "evm2 broke off";
+const DEAD: &str = "evm2 broke off and its machine cannot start again";
 const NO_CONTRACT: &str = "there is no contract at the target";
 
 /// Why a batch ends.
@@ -230,8 +231,8 @@ enum Argument {
 /// Answer: 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_setup(core: *mut Hosted, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let mut input = unsafe { reader(input, len) };
     let setup = |core: &mut Working| {
+        let mut input = unsafe { reader(input, len) };
         core.runs = Some(Runs {
             first: read_block(&mut input),
             gas: input.u64(),
@@ -332,15 +333,13 @@ pub unsafe extern "C" fn evm2_core_runs(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    let mut input = unsafe { reader(input, len) };
-    let machine_busy = unsafe { &(*machine).busy }.clone();
-    let _machine_in_use = InUse::of(&machine_busy);
-    let machine = unsafe { &mut *machine };
-    let out = with(unsafe { &mut *core }, |core| core.batch(machine, &mut input));
-    if out.0[0] == 5 {
-        replace(machine);
-    }
-    unsafe { give(out.0, out_len) }
+    let batch = |core: &mut Working, machine: &mut Machine| {
+        if machine.dead {
+            return Err(DEAD.into());
+        }
+        core.batch(machine, &mut unsafe { reader(input, len) })
+    };
+    unsafe { answer_with_machine(core, machine, out_len, batch) }
 }
 
 fn maybe_word(input: &mut Reader<'_>) -> Option<u64> {
@@ -418,8 +417,9 @@ impl Questions {
         self.input[..now.0.len()].copy_from_slice(&now.0);
         let input = unsafe { reader(self.input.as_ptr(), self.input.len()) };
         let Ok(answers) = catch_unwind(AssertUnwindSafe(|| check(machine, input))) else {
-            replace(machine);
-            return Ok(true);
+            recover_or_kill(machine);
+            // The run goes on after the questions, and that needs a machine.
+            return if machine.dead { Err(Halt::Failed(DEAD.into())) } else { Ok(true) };
         };
         let mut answers = unsafe { reader(answers.0[2..].as_ptr(), answers.0.len() - 2) };
         let mut sign = false;
@@ -518,7 +518,7 @@ impl Working {
                 None if order.most_calls.is_some_and(|most| sums.calls + sums.runs >= most) => return Ok(Stop::Enough),
                 None => {
                     // Haskell was told so at the end of the last batch. No call of a run does it.
-                    machine.seen().before_call();
+                    machine.before_call();
                     let start = self.begin();
                     let keeps_time = runs.keeps_time.filter(|_| self.mail.file().is_none());
                     Open::new(start, keeps_time, machine)
@@ -747,7 +747,7 @@ impl Open {
             }
             let (block, tx) = (after_wait(self.block, &call), runs.transaction(&call).0);
             let Ok(result) = catch_unwind(AssertUnwindSafe(|| machine.repeat(block, &tx))) else {
-                replace(machine);
+                recover_or_kill(machine);
                 return Err(Halt::Refused(BROKE_OFF.into()));
             };
             self.uses = Some(machine.uses);

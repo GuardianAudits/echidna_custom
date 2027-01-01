@@ -242,6 +242,9 @@ struct Watcher {
     /// Every instruction that started while `all` was set, and the ends of frames.
     #[cfg(test)]
     trace: Vec<tests::Traced>,
+    /// The next watched instruction panics, in the middle of a call.
+    #[cfg(test)]
+    pub(crate) panic_in_hook: bool,
 }
 
 #[derive(Default)]
@@ -512,6 +515,10 @@ impl Inspector<T> for Watcher {
 
     #[inline]
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        #[cfg(test)]
+        if self.panic_in_hook {
+            panic!("injected mid-call hook panic");
+        }
         #[cfg(feature = "referee")]
         if let Some(lines) = &mut self.lines {
             lines.step(interp);
@@ -760,6 +767,10 @@ pub struct Machine {
     written: Option<Written>,
     /// Another number after everything that may have changed the state.
     pub(crate) uses: u64,
+    /// That of `Seen`. It is here too because the watcher may be gone after a panic, see `ffi::replace`.
+    pub(crate) generation: u64,
+    /// It broke off and could not be replaced: nothing runs on it any more.
+    pub(crate) dead: bool,
     /// A call is running.
     busy: Arc<AtomicBool>,
     /// Where the contracts run.
@@ -801,6 +812,8 @@ impl Machine {
             lines: None,
             #[cfg(test)]
             trace: Vec::new(),
+            #[cfg(test)]
+            panic_in_hook: false,
         };
         Self {
             evm,
@@ -816,6 +829,8 @@ impl Machine {
             db,
             written: None,
             uses: 0,
+            generation: 0,
+            dead: false,
             busy: Default::default(),
             stack: stack::Stack::new(),
         }
@@ -836,6 +851,18 @@ impl Machine {
 
     fn seen(&mut self) -> &mut Seen {
         &mut self.watcher().seen
+    }
+
+    /// `Seen::forget` for a caller that wants to hear of everything again.
+    pub(crate) fn forget(&mut self) {
+        self.seen().forget();
+        self.generation = self.seen().generation;
+    }
+
+    /// `Seen::before_call`, which may forget everything too.
+    pub(crate) fn before_call(&mut self) {
+        self.seen().before_call();
+        self.generation = self.seen().generation;
     }
 
     /// From now on count how often each block is entered.
@@ -903,7 +930,7 @@ impl Machine {
             return self.run(block, tx);
         }
         self.uses += 1;
-        self.seen().before_call();
+        self.before_call();
         let mut result = self.run(block, tx);
         // Inner frames stopped with an error where nobody watched. The call
         // runs again with every instruction of those frames watched, which
@@ -997,22 +1024,11 @@ impl Machine {
             ..Default::default()
         };
         self.watcher().begin();
-        let watcher = self.watcher.take().expect("between calls");
-        let probed = self.probe.is_some();
-        match self.probe.take() {
-            None => self.evm.set_inspector(watcher),
-            Some(probe) => self.evm.set_inspector(probe::Both::new(watcher, probe)),
-        }
-        let result = self.stack.run(|| Host::execute_message(&mut self.evm, &mut message));
-        let watcher = if probed {
-            let both = *self.evm.clear_inspector_as::<probe::Both>().expect("set above");
-            self.probe = Some(both.probe);
-            self.isolated = both.isolated;
-            both.watcher
-        } else {
-            *self.evm.clear_inspector_as::<Box<Watcher>>().expect("set above")
+        let result = {
+            let watched = Watched::new(&mut self.evm, &mut self.watcher, &mut self.probe, &mut self.isolated);
+            self.stack.run(|| Host::execute_message(&mut *watched.evm, &mut message))
         };
-        let watcher = self.watcher.insert(watcher);
+        let watcher = self.watcher.as_mut().expect("it is back");
         let logs = std::mem::take(&mut watcher.logs);
         watcher.accesses = None;
         if let Some(why) = watcher.abort.take() {
@@ -1053,6 +1069,46 @@ impl Machine {
             seen.units[unit as usize].sent = true;
         }
         seen.blocks.drain(..).count() + seen.parts.drain(..).count()
+    }
+}
+
+/// While this lives the watcher of a machine is inside its `evm`, and so is the probe if there is one.
+/// They come back when it is dropped, also if the call panics.
+struct Watched<'a> {
+    evm: &'a mut Evm<'static, T>,
+    watcher: &'a mut Option<Box<Watcher>>,
+    probe: &'a mut Option<Box<dyn probe::Probe>>,
+    isolated: &'a mut probe::Isolated,
+}
+
+impl<'a> Watched<'a> {
+    fn new(
+        evm: &'a mut Evm<'static, T>,
+        watcher: &'a mut Option<Box<Watcher>>,
+        probe: &'a mut Option<Box<dyn probe::Probe>>,
+        isolated: &'a mut probe::Isolated,
+    ) -> Self {
+        let inside = watcher.take().expect("between calls");
+        match probe.take() {
+            None => evm.set_inspector(inside),
+            Some(probe) => evm.set_inspector(probe::Both::new(inside, probe)),
+        }
+        Self { evm, watcher, probe, isolated }
+    }
+}
+
+impl Drop for Watched<'_> {
+    /// This may run while a panic goes on, and a second one would end the process. evm2 gives no inspector
+    /// back during a call, and panics if it is asked to. But the guard that marks the call is inside
+    /// `execute_message` and was dropped before this one. `Stack::run` has changed back to our stack, too.
+    fn drop(&mut self) {
+        if let Some(both) = self.evm.clear_inspector_as::<probe::Both>() {
+            *self.watcher = Some(both.watcher);
+            *self.probe = Some(both.probe);
+            *self.isolated = both.isolated;
+        } else if let Some(watcher) = self.evm.clear_inspector_as::<Box<Watcher>>() {
+            *self.watcher = Some(*watcher);
+        }
     }
 }
 
@@ -1399,6 +1455,244 @@ mod tests {
         // as after a panic in a call
         ffi::replace(&mut machine);
         assert_eq!([0, 1, 1].map(|input| call(&mut machine, input).unwrap().new), [false, true, false]);
+    }
+
+    /// Adds one to slot 0 and returns it. PUSH0, SLOAD, PUSH1 1, ADD, DUP1, PUSH0, SSTORE, PUSH0, MSTORE,
+    /// PUSH1 32, PUSH0, RETURN
+    const COUNTER: [u8; 14] = hex!("5f54600101805f555f5260205ff3");
+
+    /// What a C function answers.
+    fn answer(function: impl FnOnce(*mut usize) -> *mut u64) -> Vec<u64> {
+        let mut len = 0;
+        let out = function(&mut len);
+        assert!(!out.is_null());
+        let words = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { ffi::evm2_free(out, len) };
+        words
+    }
+
+    /// The block, sender and target of `first_call`.
+    fn words_of_first_call() -> ffi::Writer {
+        let (block, tx) = first_call(0);
+        let mut out = ffi::Writer::default();
+        for number in [block.number, block.timestamp, U256::ZERO, block.base_fee, block.randao, block.gas_limit] {
+            out.word(&number);
+        }
+        out.address(&tx.sender);
+        out.address(&tx.target);
+        out
+    }
+
+    fn ffi_call(machine: *mut Machine) -> Vec<u64> {
+        let mut input = words_of_first_call();
+        input.word(&U256::ZERO);
+        input.u64(10_000_000);
+        input.word(&U256::ZERO);
+        input.bytes(&[]);
+        input.u64(0);
+        answer(|len| unsafe { ffi::evm2_machine_call(machine, input.0.as_ptr(), input.0.len(), len) })
+    }
+
+    fn ffi_check(machine: *mut Machine) -> Vec<u64> {
+        let mut input = words_of_first_call();
+        input.u64(10_000_000);
+        input.word(&U256::ZERO);
+        input.u64(1);
+        input.bytes(&[]);
+        answer(|len| unsafe { check::evm2_machine_check(machine, input.0.as_ptr(), input.0.len(), len) })
+    }
+
+    fn ffi_counts(machine: *mut Machine) -> Vec<u64> {
+        answer(|len| unsafe { ffi::evm2_machine_counts(machine, len) })
+    }
+
+    fn is_busy(machine: &Machine) -> bool {
+        machine.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The value of slot 0 after the last call.
+    fn counter(machine: &Machine) -> U256 {
+        machine.changes.iter().flat_map(|change| &change.slots).next().expect("it wrote").1
+    }
+
+    #[test]
+    fn mid_call_panic_through_ffi_recovers_and_serves_next_call() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        machine.count();
+        machine.judge(1);
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+        assert_eq!(counter(&machine), U256::from(2));
+        let (uses, busy) = (machine.uses, machine.busy.clone());
+
+        machine.watcher().panic_in_hook = true;
+        assert_eq!(ffi_call(&mut machine), [4]);
+        assert!(!is_busy(&machine) && !machine.dead);
+        assert_eq!(machine.generation, 1);
+        assert_eq!(machine.seen().generation, 1);
+        assert!(machine.uses > uses);
+        assert!(machine.counting && machine.seen().counting && machine.history.is_some());
+        assert!(Arc::ptr_eq(&machine.busy, &busy), "whoever used it still does");
+
+        // It starts again from nothing, and that is the state it answers from.
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+        assert_eq!(counter(&machine), U256::ONE);
+        assert!(counted(&mut machine).values().all(|count| *count == 1));
+    }
+
+    #[test]
+    fn mid_check_panic_through_ffi_recovers_and_serves_next_check() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        machine.watcher().panic_in_hook = true;
+        assert_eq!(ffi_check(&mut machine), [4]);
+        assert!(!is_busy(&machine) && !machine.dead);
+        assert_eq!(machine.generation, 1);
+        // One check, which returned 32 bytes and no events.
+        let answer = ffi_check(&mut machine);
+        assert_eq!(answer, [&[0, 1, 0, 32][..], &[0, 0, 0, 1 << 56], &[0]].concat());
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+    }
+
+    #[test]
+    fn dead_machine_returns_code_4_without_panicking() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        machine.dead = true;
+        // Not even its watcher is there.
+        machine.watcher = None;
+        for _ in 0..2 {
+            assert_eq!(ffi_call(&mut machine), [4]);
+            assert_eq!(ffi_check(&mut machine), [4]);
+            assert_eq!(ffi_counts(&mut machine), [0, 0]);
+            unsafe {
+                ffi::evm2_machine_count(&mut machine);
+                ffi::evm2_machine_judge(&mut machine, 1);
+                ffi::evm2_machine_judge_alone(&mut machine);
+                ffi::evm2_machine_reset(&mut machine, std::ptr::null(), 0);
+                assert_eq!(ffi::evm2_machine_same_code(&mut machine, 0, 0), 0);
+            }
+        }
+        assert!(machine.dead && !is_busy(&machine));
+        assert_eq!(machine.uses, 0);
+    }
+
+    /// The watcher is gone, so `replace` may not ask for it.
+    #[test]
+    fn a_machine_without_a_watcher_is_replaced() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        machine.forget();
+        machine.watcher = None;
+        assert_eq!(ffi_call(&mut machine), [4]);
+        assert!(!machine.dead);
+        assert_eq!(machine.generation, 2);
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+    }
+
+    /// Here it is the number that overflows.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_machine_that_cannot_be_replaced_is_dead() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        machine.seen().generation = u64::MAX;
+        machine.watcher().panic_in_hook = true;
+        assert_eq!(ffi_call(&mut machine), [4]);
+        assert!(machine.dead && !is_busy(&machine));
+        assert_eq!(ffi_call(&mut machine), [4]);
+    }
+
+    #[test]
+    fn a_panic_in_a_call_gives_watcher_and_probe_back() {
+        #[derive(Clone)]
+        struct Nothing;
+        impl Inspector<T> for Nothing {}
+
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        for probed in [false, true] {
+            machine.watcher().panic_in_hook = true;
+            let (block, tx) = first_call(0);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match probed {
+                false => drop(machine.call(block, tx, false)),
+                true => drop(machine.call_probed(block, tx, false, &Nothing)),
+            }));
+            let panic = result.unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"injected mid-call hook panic"));
+            assert!(machine.evm.inspector().is_none());
+            assert!(machine.watcher.is_some());
+            assert_eq!(machine.probe.is_some(), probed);
+        }
+    }
+
+    /// Another thread uses it, so nothing of it may change, and it stays busy.
+    #[test]
+    fn a_busy_machine_is_left_alone() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        let busy = ffi::BusyGuard::try_acquire(&machine.busy).unwrap();
+        assert_eq!(ffi_call(&mut machine), [4]);
+        assert_eq!(ffi_check(&mut machine), [4]);
+        assert_eq!(ffi_counts(&mut machine), [0, 0]);
+        assert!(is_busy(&machine));
+        assert_eq!((machine.uses, machine.generation), (0, 0));
+        drop(busy);
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+    }
+
+    /// The caller does not hear of it and would take the answers for those of the state that it sent.
+    #[test]
+    fn a_machine_that_did_not_get_its_state_answers_no_more() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        unsafe { ffi::evm2_machine_reset(&mut machine, [1, 2, 3].as_ptr(), 3) };
+        assert!(!is_busy(&machine));
+        assert_eq!(ffi_call(&mut machine), [4]);
+    }
+
+    #[test]
+    fn ffi_truncated_input_does_not_abort() {
+        let base = base(&[COUNTER.to_vec()]);
+        let shared = Arc::as_ptr(&base);
+        // One account with more slots than there is memory for.
+        let many_slots = [&[1, 0, 1][..], &[0; 4], &[1 | 8], &[0; 4], &[0], &[1 << 40]].concat();
+        for input in [&[][..], &[1], &[1, 0], &[1, 0, 1], &[1, 0, 1, 2, 3], &many_slots] {
+            assert!(unsafe { ffi::evm2_base_new(input.as_ptr(), input.len()) }.is_null(), "{input:?}");
+        }
+        assert!(unsafe { ffi::evm2_base_new(std::ptr::null(), 0) }.is_null());
+
+        for input in [&[][..], &[0x0a], &[0x0a, 64], &[0x0a, u64::MAX]] {
+            let words = answer(|len| unsafe { precompiles::evm2_precompile(input.as_ptr(), input.len(), len) });
+            assert_eq!(words, [0], "{input:?}");
+        }
+        let words = answer(|len| unsafe { precompiles::evm2_precompile(std::ptr::null(), 0, len) });
+        assert_eq!(words, [0]);
+
+        // What cannot be read is not learned, and the other workers can still use the lock.
+        unsafe { ffi::evm2_learn_account(shared, [1].as_ptr(), 1) };
+        assert!(base.learned.read().unwrap().accounts.is_empty());
+
+        let mut machine = Machine::new(base.clone());
+        let short = [0; 3];
+        let call = |len: *mut usize| unsafe { ffi::evm2_machine_call(&mut machine, short.as_ptr(), 3, len) };
+        assert_eq!(answer(call), [4]);
+        let check = |len: *mut usize| unsafe { check::evm2_machine_check(&mut machine, std::ptr::null(), 0, len) };
+        assert_eq!(answer(check), [4]);
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+    }
+
+    /// A base or machine that could not be made is null, and the caller goes on with it.
+    #[test]
+    fn nothing_has_no_answers() {
+        use std::ptr::{null, null_mut};
+        unsafe {
+            assert!(ffi::evm2_machine_new(null()).is_null());
+            ffi::evm2_learn_slot(null(), [0; 12].as_ptr());
+            ffi::evm2_learn_account(null(), [0; 5].as_ptr(), 5);
+            ffi::evm2_machine_reset(null_mut(), null(), 0);
+            ffi::evm2_machine_count(null_mut());
+            ffi::evm2_machine_judge(null_mut(), 1);
+            ffi::evm2_machine_judge_alone(null_mut());
+            assert_eq!(ffi::evm2_machine_same_code(null_mut(), 0, 0), 0);
+            ffi::evm2_free(null_mut(), 0);
+        }
+        assert_eq!(ffi_call(null_mut()), [4]);
+        assert_eq!(ffi_check(null_mut()), [4]);
+        assert_eq!(ffi_counts(null_mut()), [0, 0]);
     }
 
     #[test]

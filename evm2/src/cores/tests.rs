@@ -354,6 +354,72 @@ fn a_core_that_breaks_off_leaves_a_machine_that_works() {
 }
 
 #[test]
+fn evm2_that_breaks_off_in_a_call_leaves_the_core_at_work() {
+    let mut worker = Worker::new(base(&hex!("5f5460015500")), USUAL);
+    worker.begin();
+    let next = worker.next();
+    let input = worker.input(&next);
+    unsafe { &mut *worker.machine }.watcher().panic_in_hook = true;
+    assert_eq!(worker.run(&input), [4]);
+    assert_eq!(unsafe { &*worker.machine }.generation, 1);
+    // hevm runs it, and the next call is one for evm2 again.
+    assert_eq!(worker.tell_plain(0)[0], 0);
+    assert!(worker.step().is_some());
+}
+
+#[test]
+fn a_dead_machine_is_an_answer() {
+    let mut worker = Worker::new(base(&sum()), USUAL);
+    worker.begin();
+    let next = worker.next();
+    let input = worker.input(&next);
+    unsafe { &mut *worker.machine }.dead = true;
+    // hevm can run the call, and the core goes on.
+    assert_eq!(worker.run(&input), [4]);
+    assert_eq!(worker.tell_plain(0)[0], 0);
+    // But there are no whole runs without a machine.
+    let (core, machine) = (worker.core, worker.machine);
+    let answer = take(|len| unsafe { runs::evm2_core_runs(core, machine, std::ptr::null(), 0, len) });
+    assert!(error(&answer).contains("cannot start again"), "{answer:?}");
+    assert!(unsafe { &*worker.machine }.dead);
+}
+
+#[test]
+fn no_core_or_input_is_an_error_and_not_the_end() {
+    use std::ptr::{null, null_mut};
+    let fails = |answer: Vec<u64>, text: &str| assert!(error(&answer).contains(text), "{answer:?}");
+    fails(take(|len| unsafe { evm2_core_new(null(), null(), 0, len) }), "no base");
+    fails(take(|len| unsafe { evm2_core_begin(null_mut(), len) }), "no core");
+    fails(take(|len| unsafe { evm2_core_stats(null_mut(), len) }), "no core");
+    unsafe { evm2_core_free(null_mut()) };
+
+    // Each has a core of its own: it is of no use after the first error.
+    let worker = || Worker::new(base(&sum()), USUAL);
+    let (one, two, three) = (worker(), worker(), worker());
+    fails(take(|len| unsafe { evm2_core_new(one.base, null(), 0, len) }), "short input");
+    fails(take(|len| unsafe { evm2_core_import(one.core, [1 << 40].as_ptr(), 1, len) }), "short input");
+    fails(take(|len| unsafe { evm2_core_tell_plain(two.core, null(), 0, len) }), "short input");
+    fails(take(|len| unsafe { runs::evm2_core_setup(three.core, null(), 0, len) }), "short input");
+}
+
+#[test]
+fn a_busy_core_or_machine_is_left_alone() {
+    let mut worker = Worker::new(base(&sum()), USUAL);
+    worker.begin();
+    let next = worker.next();
+    let input = worker.input(&next);
+    let busy = BusyGuard::try_acquire(unsafe { &(*worker.machine).busy }).unwrap();
+    assert!(error(&worker.run(&input)).contains("two threads"));
+    drop(busy);
+    let busy = BusyGuard::try_acquire(unsafe { &(*worker.core).busy }).unwrap();
+    assert!(error(&worker.stats()).contains("two threads"));
+    drop(busy);
+    // Neither of them was touched.
+    assert_eq!(unsafe { &*worker.machine }.generation, 0);
+    assert_eq!(worker.run(&input)[0], 0);
+}
+
+#[test]
 fn a_wrong_order_is_an_error_and_not_a_panic() {
     let wrong = |does: &dyn Fn(&mut Worker) -> Vec<u64>, text: &str| {
         let mut worker = Worker::new(base(&sum()), USUAL);

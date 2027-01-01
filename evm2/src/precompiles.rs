@@ -1,12 +1,11 @@
 //! The precompiles that hevm does not have. Echidna hands them to hevm, so that it can
 //! check and confirm what a worker found that runs its calls here.
 
-use crate::ffi::{Writer, give, reader};
+use crate::ffi::{Writer, ffi_guard_with, reader};
 use evm2::{
     interpreter::GasTracker,
     precompiles::{PrecompileResult, bls12_381, kzg_point_evaluation},
 };
-use std::panic::catch_unwind;
 
 fn run(address: u64, input: &[u8], gas: &mut GasTracker) -> Option<PrecompileResult> {
     Some(match address {
@@ -31,22 +30,25 @@ fn answer(address: u64, input: &[u8]) -> Option<(u64, Option<Vec<u8>>)> {
 }
 
 /// Input: the address and the bytes of the call. Answer: 0 for an address that is none of
-/// them; or 1, the cost, and 0 for a failure or 1 and the output.
+/// them, or if evm2 broke off; or 1, the cost, and 0 for a failure or 1 and the output.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_precompile(input: *const u64, len: usize, out_len: *mut usize) -> *mut u64 {
-    let mut input = unsafe { reader(input, len) };
-    let (address, bytes) = (input.u64(), input.bytes());
-    let mut out = Writer::default();
-    match catch_unwind(|| answer(address, &bytes)).unwrap_or(None) {
-        None => out.u64(0),
-        Some((cost, output)) => {
-            out.u64(1);
-            out.u64(cost);
-            out.u64(output.is_some() as u64);
-            if let Some(output) = output {
-                out.bytes(&output);
+    let body = || {
+        let mut input = unsafe { reader(input, len) };
+        let (address, bytes) = (input.u64(), input.bytes());
+        let mut out = Writer::default();
+        match answer(address, &bytes) {
+            None => out.u64(0),
+            Some((cost, output)) => {
+                out.u64(1);
+                out.u64(cost);
+                out.u64(output.is_some() as u64);
+                if let Some(output) = output {
+                    out.bytes(&output);
+                }
             }
         }
-    }
-    unsafe { give(out.0, out_len) }
+        out.0
+    };
+    unsafe { ffi_guard_with(out_len, || vec![0], body) }
 }

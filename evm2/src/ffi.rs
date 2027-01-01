@@ -1,9 +1,16 @@
 //! The C interface for Echidna. Everything is a list of 64-bit words: numbers
 //! and addresses take four (lowest first), bytes a length and then their words.
+//!
+//! No panic leaves a C function, because that would end the process: each one has its whole body in
+//! `ffi_guard`, and says what it answers in that case.
 use crate::{Account, Base, Block, Change, Done, Machine, Patch, Tx, Unsupported, coverage::Ending};
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
-use std::{panic::{AssertUnwindSafe, catch_unwind}, sync::{Arc, atomic::Ordering}};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+};
 
 pub(crate) struct Reader<'a>(&'a [u64]);
 
@@ -16,6 +23,13 @@ impl Reader<'_> {
         let (first, rest) = self.0.split_first().expect("short input");
         self.0 = rest;
         *first
+    }
+    /// How many things follow. Each of them has at least one word. So a wrong count panics, and does not
+    /// ask for more memory than there is, which would end the process.
+    pub(crate) fn count(&mut self) -> u64 {
+        let count = self.u64();
+        assert!(count <= self.0.len() as u64, "short input");
+        count
     }
     pub(crate) fn word(&mut self) -> U256 {
         U256::from_limbs(std::array::from_fn(|_| self.u64()))
@@ -45,7 +59,7 @@ impl Reader<'_> {
         } else if let Some(old) = old.and_then(|account| account.info.as_ref()) {
             (info.code_hash, info.code) = (old.code_hash, old.code.clone());
         }
-        let count = self.u64();
+        let count = self.count();
         let storage = (0..count).map(|_| (self.word(), self.word())).collect();
         Account { info: Some(info), storage, complete: flags & 12 == 8 }
     }
@@ -75,59 +89,155 @@ impl Writer {
 }
 
 pub(crate) unsafe fn reader<'a>(input: *const u64, len: usize) -> Reader<'a> {
+    // The pointer may be null then, and a slice never is.
+    if len == 0 {
+        return Reader(&[]);
+    }
     Reader(unsafe { std::slice::from_raw_parts(input, len) })
 }
 
-/// Input: chain id, 1 with a live chain, count, then address and account each.
+/// Runs the body of a C function. If it panics, `broke_off` gives the answer.
+pub(crate) fn ffi_guard<R>(broke_off: impl FnOnce() -> R, body: impl FnOnce() -> R) -> R {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|panic| {
+        // What a panic carries may panic too when it is dropped.
+        if let Err(another) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+            std::mem::forget(another);
+        }
+        broke_off()
+    })
+}
+
+/// The same for a function that answers with a list, see `give`.
+pub(crate) unsafe fn ffi_guard_with(
+    out_len: *mut usize,
+    broke_off: impl FnOnce() -> Vec<u64>,
+    body: impl FnOnce() -> Vec<u64>,
+) -> *mut u64 {
+    ffi_guard(|| unsafe { give(broke_off(), out_len) }, || unsafe { give(body(), out_len) })
+}
+
+/// One thread works with a machine or a core as long as this lives. Two would be a mistake of the
+/// caller: the second one gets nothing.
+pub(crate) struct BusyGuard(Arc<AtomicBool>);
+
+impl BusyGuard {
+    pub(crate) fn try_acquire(busy: &Arc<AtomicBool>) -> Option<Self> {
+        // Not `then_some`: a guard that is made and dropped would set the other thread's mark back.
+        (!busy.swap(true, Ordering::Acquire)).then(|| Self(busy.clone()))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Does `work` with a machine. Nothing, if there is no machine, another thread uses it, or it is dead.
+unsafe fn with_machine<R>(machine: *mut Machine, work: impl FnOnce(&mut Machine) -> R) -> Option<R> {
+    if machine.is_null() {
+        return None;
+    }
+    let _busy = BusyGuard::try_acquire(unsafe { &(*machine).busy })?;
+    let machine = unsafe { &mut *machine };
+    (!machine.dead).then(|| work(machine))
+}
+
+/// The answer of `evm2_machine_call` and `evm2_machine_check`. It is a 4 and nothing else if evm2 broke
+/// off, and the machine starts again from nothing then, or if `with_machine` does nothing.
+pub(crate) unsafe fn answer_of(
+    machine: *mut Machine,
+    out_len: *mut usize,
+    work: impl FnOnce(&mut Machine) -> Writer,
+) -> *mut u64 {
+    let broke_off = || vec![4];
+    let work = |machine: &mut Machine| {
+        catch_unwind(AssertUnwindSafe(|| work(machine).0)).unwrap_or_else(|_| {
+            recover_or_kill(machine);
+            broke_off()
+        })
+    };
+    unsafe { ffi_guard_with(out_len, broke_off, || with_machine(machine, work).unwrap_or_else(broke_off)) }
+}
+
+/// Input: chain id, 1 with a live chain, count, then address and account each. Answer: null if the
+/// input cannot be used. The other functions take that for a base too: then there is no machine.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_base_new(input: *const u64, len: usize) -> *const Base {
-    let mut input = unsafe { reader(input, len) };
-    let mut base = Base::new(input.u64()).with_live(input.u64() != 0);
-    for _ in 0..input.u64() {
-        let address = input.address();
-        let account = input.account(None);
-        base.accounts.insert(address, account);
-    }
-    Arc::into_raw(Arc::new(base))
+    ffi_guard(ptr::null, || {
+        let mut input = unsafe { reader(input, len) };
+        let mut base = Base::new(input.u64()).with_live(input.u64() != 0);
+        for _ in 0..input.u64() {
+            let address = input.address();
+            let account = input.account(None);
+            base.accounts.insert(address, account);
+        }
+        Arc::into_raw(Arc::new(base))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_learn_slot(base: *const Base, input: *const u64) {
-    let mut input = unsafe { reader(input, 12) };
-    let slot = (input.address(), input.word());
-    unsafe { &*base }.learned.write().unwrap().slots.insert(slot, input.word());
+    ffi_guard(|| (), || {
+        let Some(base) = (unsafe { base.as_ref() }) else { return };
+        let mut input = unsafe { reader(input, 12) };
+        // All of it is read before the lock is taken: a panic under the lock would spoil it for all workers.
+        let (slot, value) = ((input.address(), input.word()), input.word());
+        base.learned.write().unwrap().slots.insert(slot, value);
+    })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_learn_account(base: *const Base, input: *const u64, len: usize) {
-    let mut input = unsafe { reader(input, len) };
-    let address = input.address();
-    let account = input.account(None);
-    unsafe { &*base }.learned.write().unwrap().accounts.insert(address, account);
+    ffi_guard(|| (), || {
+        let Some(base) = (unsafe { base.as_ref() }) else { return };
+        let mut input = unsafe { reader(input, len) };
+        let (address, account) = (input.address(), input.account(None));
+        base.learned.write().unwrap().accounts.insert(address, account);
+    })
 }
 
+/// Null if it cannot be made. The other functions take that for a machine too: it has no answers, and
+/// hevm runs the calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_new(base: *const Base) -> *mut Machine {
-    unsafe { Arc::increment_strong_count(base) };
-    Box::into_raw(Box::new(Machine::new(unsafe { Arc::from_raw(base) })))
+    ffi_guard(ptr::null_mut, || {
+        if base.is_null() {
+            return ptr::null_mut();
+        }
+        let base = unsafe {
+            Arc::increment_strong_count(base);
+            Arc::from_raw(base)
+        };
+        Box::into_raw(Box::new(Machine::new(base)))
+    })
 }
 
 /// Input: count, then address and account each; nothing for the starting state itself.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_reset(machine: *mut Machine, input: *const u64, len: usize) {
-    let machine = unsafe { &mut *machine };
-    let mut patch = Patch::default();
-    if len > 0 {
-        let mut input = unsafe { reader(input, len) };
-        for _ in 0..input.u64() {
-            let address = input.address();
-            let base = machine.base.clone();
-            let learned = base.learned.read().unwrap();
-            let old = base.accounts.get(&address).or_else(|| learned.accounts.get(&address));
-            patch.0.insert(address, input.account(old));
+    let reset = |machine: &mut Machine| {
+        let mut patch = Patch::default();
+        if len > 0 {
+            let mut input = unsafe { reader(input, len) };
+            for _ in 0..input.u64() {
+                let address = input.address();
+                let base = machine.base.clone();
+                let learned = base.learned.read().unwrap();
+                let old = base.accounts.get(&address).or_else(|| learned.accounts.get(&address));
+                patch.0.insert(address, input.account(old));
+            }
         }
-    }
-    machine.reset(patch);
+        machine.reset(patch);
+    };
+    ffi_guard(|| (), || {
+        let work = |machine: &mut Machine| {
+            // The caller does not hear of a panic and takes this for the state of the machine from now on.
+            // So the machine may not answer any more: each answer could be wrong.
+            machine.dead = catch_unwind(AssertUnwindSafe(|| reset(machine))).is_err();
+        };
+        unsafe { with_machine(machine, work) };
+    })
 }
 
 /// Runs a call. The answer belongs to the caller, who gives it back to `evm2_free`.
@@ -138,32 +248,30 @@ pub unsafe extern "C" fn evm2_machine_call(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    // Two threads on one machine would be a mistake of the caller, and a silent one.
-    let busy = unsafe { &(*machine).busy }.clone();
-    assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine");
-    let machine = unsafe { &mut *machine };
-    let input = unsafe { reader(input, len) };
-    let out = catch_unwind(AssertUnwindSafe(|| call(machine, input))).unwrap_or_else(|_| {
-        replace(machine);
-        let mut out = Writer::default();
-        out.u64(4);
-        out
-    });
-    busy.store(false, Ordering::Release);
-    unsafe { give(out.0, out_len) }
+    unsafe { answer_of(machine, out_len, |machine| call(machine, reader(input, len))) }
 }
 
 /// Nothing of a machine that broke off in the middle can be trusted. It starts again from nothing,
-/// but what is new to its kind it is still asked for.
+/// but what is new to its kind it is still asked for. Its watcher may be gone, so what stays is read
+/// from the machine itself.
 pub(crate) fn replace(machine: &mut Machine) {
-    let (counting, uses, generation) = (machine.counting, machine.uses, machine.seen().generation);
-    let history = machine.history.take();
-    *machine = Machine::new(machine.base.clone());
-    machine.uses = uses + 1;
-    machine.seen().generation = generation + 1;
-    machine.history = history;
-    if counting {
-        machine.count();
+    let mut fresh = Machine::new(machine.base.clone());
+    fresh.uses = machine.uses + 1;
+    fresh.generation = machine.generation + 1;
+    fresh.seen().generation = fresh.generation;
+    fresh.history = machine.history.take();
+    // Whoever uses the machine now still does afterwards.
+    fresh.busy = machine.busy.clone();
+    if machine.counting {
+        fresh.count();
+    }
+    *machine = fresh;
+}
+
+/// `replace` after a panic. If that panics too, the machine is dead and nothing runs on it any more.
+pub(crate) fn recover_or_kill(machine: &mut Machine) {
+    if !machine.dead && catch_unwind(AssertUnwindSafe(|| replace(machine))).is_err() {
+        machine.dead = true;
     }
 }
 
@@ -177,33 +285,36 @@ pub(crate) unsafe fn give(out: Vec<u64>, out_len: *mut usize) -> *mut u64 {
 /// From now on the machine counts how often each instruction runs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_count(machine: *mut Machine) {
-    unsafe { &mut *machine }.count();
+    ffi_guard(|| (), || {
+        unsafe { with_machine(machine, |machine| machine.count()) };
+    })
 }
 
 /// From now on the machine says for each call whether it is new to the
 /// workers of this kind, by Medusa's rule.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_judge(machine: *mut Machine, kind: u64) {
-    unsafe { &mut *machine }.judge(kind);
+    ffi_guard(|| (), || {
+        unsafe { with_machine(machine, |machine| machine.judge(kind)) };
+    })
 }
 
 /// From now on the machine says for each call whether it is new to the calls
 /// after this one, by Medusa's rule. Nothing else is compared with them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_judge_alone(machine: *mut Machine) {
-    unsafe { &mut *machine }.judge_alone();
+    ffi_guard(|| (), || {
+        unsafe { with_machine(machine, |machine| machine.judge_alone()) };
+    })
 }
 
 /// The counts since the last time, see `Seen::take_counts`. The answer belongs to the caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_counts(machine: *mut Machine, out_len: *mut usize) -> *mut u64 {
-    let busy = unsafe { &(*machine).busy }.clone();
-    assert!(!busy.swap(true, Ordering::Acquire), "evm2: two threads use one machine");
-    let machine = unsafe { &mut *machine };
     // This also runs at the end of a campaign and must not take the reports down.
-    let out = catch_unwind(AssertUnwindSafe(|| machine.take_counts())).unwrap_or_else(|_| vec![0, 0]);
-    busy.store(false, Ordering::Release);
-    unsafe { give(out, out_len) }
+    let none = || vec![0, 0];
+    let counts = || unsafe { with_machine(machine, |machine| machine.take_counts()) };
+    unsafe { ffi_guard_with(out_len, none, || counts().unwrap_or_else(none)) }
 }
 
 /// Two numbers of codes are one contract, deployed with other immutables: from now on its code has
@@ -212,19 +323,26 @@ pub unsafe extern "C" fn evm2_machine_counts(machine: *mut Machine, out_len: *mu
 /// Codes that differ in more than operands, and creation codes, stay two; the answer is 0 then.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_same_code(machine: *mut Machine, unit: u64, to: u64) -> u64 {
-    let (Ok(unit), Ok(to)) = (unit.try_into(), to.try_into()) else { return 0 };
-    unsafe { &mut *machine }.seen().same_code(unit, to) as u64
+    ffi_guard(|| 0, || {
+        let (Ok(unit), Ok(to)) = (unit.try_into(), to.try_into()) else { return 0 };
+        unsafe { with_machine(machine, |machine| machine.seen().same_code(unit, to)) }.unwrap_or(false) as u64
+    })
 }
 
+/// Null is allowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_free(out: *mut u64, len: usize) {
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(out, len)) });
+    ffi_guard(|| (), || {
+        if !out.is_null() {
+            drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(out, len)) });
+        }
+    })
 }
 
 fn call(machine: &mut Machine, input: Reader<'_>) -> Writer {
     let (block, tx, mode) = read_call(input);
     if mode == 1 {
-        machine.seen().forget(); // so that this call reports all it reaches
+        machine.forget(); // so that this call reports all it reaches
     }
     let ask = mode == 2;
     let done = match machine.call(block, tx, ask) {

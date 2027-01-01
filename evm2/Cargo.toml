@@ -38,6 +38,8 @@ serde_json = "1"
 name = "replay"
 
 [profile.release]
+# The C functions catch every panic, see src/ffi.rs. With "abort" each one would end Echidna.
+panic = "unwind"
 lto = "thin"
 codegen-units = 1
 debug = 1
