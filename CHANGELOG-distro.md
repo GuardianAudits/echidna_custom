@@ -11,6 +11,7 @@ Released as Echidna 5.0, see [CHANGELOG.md](CHANGELOG.md).
 
 ### Fixed
 
+* The cheatcodes of forge-std's checks with a message, `assertApproxEqRel` and comparisons of `bytes`, with both engines. A failure of such a check was missed before, see CHANGELOG.md
 * A campaign with `foundry` workers could end with a heap overflow when it was started again with a large corpus. Each of these workers kept every start file in memory until it had read the last one. A file is now freed as soon as it is read
 * Calls that stand in several start files are kept in memory once. `echidna-deep` and `medusish-deep` workers save their sequences with the whole way from `setUp`, up to five times `seqLen` calls, so most calls of their corpus repeat
 

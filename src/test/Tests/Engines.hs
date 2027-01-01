@@ -69,6 +69,16 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
       ]
+  , run "checks with a message, both engines" "basic/engines-asserts-text.sol" "AssertsWithText" "basic/engines-asserts.yaml"
+      [ ("no call was compared", noted "calls compared")
+      , ("the engines differ", fmap not . noted "DIFFERENT")
+      ]
+  , testCase "a check that fails is reported, and one that holds goes on" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+      conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/checks.yaml"
+      forM_ [Hevm, FastEvm] $ \engine -> do
+        (env, _) <- runContract "basic/checks.sol" (Just "Checks") conf { campaignConf = conf.campaignConf { engine } } FuzzWorker
+        names <- map (takeWhile (/= '"') . drop 2 . fst) <$> failed env
+        (show engine, length (filter ("fails" `isPrefixOf`) names), "all_hold" `elem` names, "hold" `elem` names) @?= (show engine, 56, True, False)
   , run "the clock by cheatcode, both engines" "basic/engines-clock.sol" "Clock" "basic/engines-clock.yaml"
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")

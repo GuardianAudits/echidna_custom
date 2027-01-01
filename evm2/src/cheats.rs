@@ -1,7 +1,7 @@
 //! The cheatcodes of hevm that suites use, with hevm's meaning (not Foundry's).
 //! Everything that is not here ends the call with `Outcome::Unsupported`, and
 //! Echidna runs that one call in hevm.
-use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256};
+use alloy_primitives::{Address, B256, Bytes, I256, U256, U512, address, keccak256};
 use k256::{
     ProjectivePoint, Scalar,
     ecdsa::SigningKey,
@@ -18,6 +18,19 @@ pub enum Cheat {
     ToStringUint, ToStringInt, ToStringAddress, ToStringBool, ToStringBytes32, ToStringBytes, Record, Accesses,
     /// A check that does nothing if it holds. If not, hevm runs the call.
     Holds(fn(&[u8]) -> Option<bool>),
+    /// The same check with a message behind so many words. Like hevm it does not look at the message.
+    HoldsWithText(fn(&[u8]) -> Option<bool>, usize),
+}
+
+impl Cheat {
+    /// Whether the check holds. None: it is no check, or its input is not as it should be.
+    pub fn holds(self, input: &[u8]) -> Option<bool> {
+        match self {
+            Cheat::Holds(check) => check(input),
+            Cheat::HoldsWithText(check, words) => check(input.get(..4 + 32 * words)?),
+            _ => None,
+        }
+    }
 }
 
 /// Checks two words, both as numbers without and with a sign. Like hevm it takes no other length.
@@ -45,6 +58,23 @@ fn signed(word: U256) -> I256 {
     I256::from_raw(word)
 }
 
+/// Whether two numbers are at most `most` apart, as a share of the second one: 1e18 is 100 %.
+fn near_share(input: &[u8], apart: fn(U256, U256) -> U256, size: fn(U256) -> U256) -> Option<bool> {
+    let (a, b, most) = (word(input, 0)?, word(input, 1)?, word(input, 2)?);
+    if input.len() != 100 {
+        return None;
+    }
+    if b.is_zero() {
+        return Some(a.is_zero());
+    }
+    let share = apart(a, b).widening_mul::<256, 4, 512, 8>(U256::from(10).pow(U256::from(18))) / U512::from(size(b));
+    Some(share <= U512::from(most))
+}
+
+fn apart_signed(a: U256, b: U256) -> U256 {
+    if signed(a) > signed(b) { a.wrapping_sub(b) } else { b.wrapping_sub(a) }
+}
+
 static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
     use Cheat::*;
     [
@@ -70,11 +100,22 @@ static SELECTORS: LazyLock<HashMap<[u8; 4], Cheat>> = LazyLock::new(|| {
         ("assertGe(uint256,uint256)", two!(a b, a >= b)), ("assertGe(int256,int256)", two!(a b, signed(a) >= signed(b))),
         ("assertApproxEqAbs(uint256,uint256,uint256)", Holds(|input| near(input, |a, b| a > b))),
         ("assertApproxEqAbs(int256,int256,uint256)", Holds(|input| near(input, |a, b| signed(a) > signed(b)))),
+        ("assertApproxEqRel(uint256,uint256,uint256)", Holds(|input| near_share(input, |a, b| a.abs_diff(b), |b| b))),
+        ("assertApproxEqRel(int256,int256,uint256)", Holds(|input| near_share(input, apart_signed, |b| signed(b).unsigned_abs()))),
     ]
     .into_iter()
-    .map(|(signature, cheat)| (selector(signature), cheat))
+    .flat_map(|(signature, cheat)| [Some((selector(signature), cheat)), with_text(signature, cheat)])
+    .flatten()
     .collect()
 });
+
+/// Every check of forge-std also has a form with a message as its last argument.
+fn with_text(signature: &str, cheat: Cheat) -> Option<([u8; 4], Cheat)> {
+    let Cheat::Holds(check) = cheat else { return None };
+    let arguments = signature.strip_prefix("assert")?.strip_suffix(')')?;
+    let words = arguments.split(',').count();
+    Some((selector(&format!("assert{arguments},string)")), Cheat::HoldsWithText(check, words)))
+}
 
 pub fn selector(signature: &str) -> [u8; 4] {
     keccak256(signature)[..4].try_into().unwrap()

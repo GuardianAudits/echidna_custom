@@ -1,0 +1,5 @@
+testMode: assertion
+seqLen: 20
+testLimit: 12000
+seed: 7
+shrinkLimit: 1

@@ -408,7 +408,7 @@ impl Watcher {
                 return Ok(cheats::key_address(&key).into_word().into());
             }
             Cheat::Label => return Ok(Bytes::new()),
-            Cheat::Holds(check) => return if check(input) == Some(true) { Ok(Bytes::new()) } else { Err(bad()) },
+            Cheat::Holds(..) | Cheat::HoldsWithText(..) => return if cheat.holds(input) == Some(true) { Ok(Bytes::new()) } else { Err(bad()) },
             Cheat::Record => {
                 self.accesses = Some(Accesses::default());
                 return Ok(Bytes::new());
