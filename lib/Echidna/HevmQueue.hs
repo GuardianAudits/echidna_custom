@@ -28,7 +28,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Sequence ((|>))
 import System.Directory (createDirectoryIfMissing, removeFile)
 import System.FilePath (takeDirectory, (</>), (<.>))
-import UnliftIO.Exception (throwIO, tryAny)
+import UnliftIO.Exception (finally, throwIO, tryAny)
 
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
@@ -52,7 +52,7 @@ later env kind failure run = case env.hevmQueue of
       fits <- atomically $ do
         fits <- null <$> readTVar queue.waiting
         fits <$ when fits (modifyTVar' queue.waiting (|> run) >> bumpWake queue)
-      unless fits $ run >> bumpWakeIO env
+      unless fits $ run `finally` bumpWakeIO env
   _ -> run
   where
   failed queue ref file txs = do

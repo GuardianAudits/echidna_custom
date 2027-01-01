@@ -682,7 +682,7 @@ pub struct Change {
     pub info: AccountInfo,
     pub created: bool,
     pub new_code: bool,
-    /// By their keys, the lowest first and each once: `applyChange` in lib/Echidna/Evm2.hs relies on it.
+    /// By their keys, the lowest first and each once: `applyChange` in lib/Echidna/Evm2.hs is faster with it.
     pub slots: Vec<(U256, U256)>,
 }
 

@@ -8,6 +8,7 @@ import Control.Monad (forM, forM_, unless, void)
 import Data.Aeson (FromJSON(..), eitherDecodeFileStrict, withObject, (.:))
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as BS16
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
@@ -21,7 +22,8 @@ import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
-import Foreign (nullPtr)
+import Data.Word (Word64)
+import Foreign (nullPtr, peekArray)
 import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, (</>), (<.>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -39,6 +41,7 @@ import Echidna.Config (parseConfig)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, slotWritesBy, slotWritesWithPrevBy, touchedBy, untilKnown, workerOf, writtenBy)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Evm2.Words (bytes, newWordBuf, withWords, withWordsIn)
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
 import Echidna.Types.Cluster (BreakCollector(..), BreakReport(..), KnownBreak(..))
@@ -53,7 +56,25 @@ import Echidna.Types.Tx (Tx, TxResult(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerType(..))
 
 engineTests :: TestTree
-engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
+engineTests = testGroup "Engine Tests" $
+  [ testCase "bytes and reusable WordBuf match withWords across growth and large requests" $ do
+      let refBytes bs = (fromIntegral (BS.length bs) :) . go bs
+            where
+            go rest | BS.null rest = id
+                    | otherwise = (BS.foldr' (\b w -> w * 256 + fromIntegral b) 0 (BS.take 8 rest) :) . go (BS.drop 8 rest)
+      forM_ [0 .. 40] $ \n -> do
+        let bs = BS.pack [ fromIntegral ((i * 37 + n * 13) `mod` 256) | i <- [0 .. n - 1] ]
+        bytes bs [] @?= refBytes bs []
+      buf <- newWordBuf
+      let readWords f ws = f ws $ \p n -> peekArray (fromIntegral n) p
+      -- small, growth past initial 256, large past 512 KB cap (65536 words), then small again
+      forM_ [0, 1, 7, 255, 256, 257, 1000, 70000, 13] $ \k -> do
+        let ws :: [Word64] -> [Word64]
+            ws = ([ fromIntegral i * 0x0102030405060708 | i <- [1 .. k] ] ++)
+        expected <- readWords withWords ws
+        actual <- readWords (withWordsIn buf) ws
+        actual @?= expected
+  ] <> if not Evm2.available then [] else
   [ run "both engines on every call" "basic/Engines.sol" "Engines" "basic/engines-compare.yaml"
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")

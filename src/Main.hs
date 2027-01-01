@@ -61,6 +61,7 @@ import Echidna.Solidity (compileContracts, readCompiled)
 import Echidna.Test (validateTestMode)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
+import Echidna.Types.Corpus (corpusEntries)
 import Echidna.Types.Coverage (CoverageFileType)
 import Echidna.Types.Solidity
 import Echidna.Types.Test (TestMode, EchidnaTest(..), TestConf(..), TestType(..), TestState(..))
@@ -162,7 +163,7 @@ fuzz opts@Options{..} = do
         -- That of the medusish workers also has the starts of its sequences.
         -- The whole ones have their files since they were found.
         corpus <- readIORef env.corpusRef
-        saveTxs env (dir </> "coverage") (snd <$> Set.toList corpus)
+        saveTxs env (dir </> "coverage") (snd <$> corpusEntries corpus)
 
       let isLargeOrSolved Solved = True
           isLargeOrSolved (Large _) = True

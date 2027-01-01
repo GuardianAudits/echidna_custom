@@ -735,7 +735,7 @@ applyChange learned contracts change = Map.insert (LitAddr change.changedAt) new
   !storage = case old.storage of
     before | null change.slots -> before
     ConcreteStore before ->
-      let !written = Map.fromDistinctAscList change.slots
+      let !written = Map.fromList change.slots
       in ConcreteStore $! Map.union written before
     -- No machine gets such an account, see 'account'. In a concrete 'VM' nothing can
     -- go on with a symbolic storage.

@@ -43,7 +43,7 @@ import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked, slotWritesWithPrevBy, touchedBy)
 import Echidna.Exec
 import Echidna.FoundBy (noteFound, stillLooks)
-import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
+import Echidna.HevmQueue (bumpWakeIO, goesBeside, later, testsWithSecond, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
@@ -1236,6 +1236,7 @@ recordAnswer reproducer testRef test vm testValue vm' = do
                        , foundHow
                        }
       record test' $ do
+        ask >>= liftIO . bumpWakeIO
         pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
         asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
 

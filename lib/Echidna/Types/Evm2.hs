@@ -87,7 +87,8 @@ data Worker = Worker
     -- ^ The slots that are different after the last call: contract, slot, value before it,
     -- value after it. With the same exceptions
   , reqBuf  :: !WordBuf
-    -- ^ Where the requests to the machine are written, one after the other
+    -- ^ Where the requests to the machine are written, one after the other. Owned by the single
+    -- thread (or replayer MVar) that uses this worker; never shared concurrently
   }
 
 -- | Which states a core wants to begin later runs at, by its own numbers.

@@ -52,7 +52,8 @@ change :: (Model, Corpus) -> Change -> (Model, Corpus)
 change (model, corpus) = \case
   Insert number calls states ->
     let (sequence', links) = (call <$> calls, wayBy states)
-    in (Map.insert (number, sequence') links model, insertCorpus number sequence' links corpus)
+        keepWay new old = if null new && not (null old) then old else new
+    in (Map.insertWith keepWay (number, sequence') links model, insertCorpus number sequence' links corpus)
   Delete numbered ->
     let needless = fmap (map call) <$> numbered
     in (foldr Map.delete model needless, deleteCorpus needless corpus)

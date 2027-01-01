@@ -20,7 +20,7 @@ module Echidna.Shorten
   , candidate
   ) where
 
-import Control.Concurrent (forkIO, killThread, newMVar)
+import Control.Concurrent (forkIO, killThread, newMVar, threadDelay)
 import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Monad (foldM, forM, forM_, forever, unless, void, when)
@@ -76,15 +76,26 @@ withThreads env0 vm
     did <- workOnce shortens env vm queue
     unless did $ waitForWork shortens queue seen
 
+-- | Run an STM wait with a bounded fallback timer, portable across threaded and non-threaded RTS.
+withFallbackDelay :: Int -> (TVar Bool -> IO a) -> IO a
+withFallbackDelay micros act = do
+  timed <- newTVarIO False
+  bracket (forkIO (threadDelay micros >> atomically (writeTVar timed True))) killThread (const $ act timed)
+
 -- | Wait until something waits for hevm. A thread that shortens also goes on when 'wake' is
 -- not this number any more. It has to be read before the thread looks for work: what comes
 -- while it looks is not missed then.
 waitForWork :: Bool -> HevmQueue -> Word64 -> IO ()
-waitForWork shortens queue seen = atomically $ do
-  nothing <- null <$> readTVar queue.waiting
-  when nothing $ do
-    asBefore <- if shortens then (== seen) <$> readTVar queue.wake else pure True
-    when asBefore retry
+waitForWork shortens queue seen
+  | not shortens = atomically $ do
+      nothing <- null <$> readTVar queue.waiting
+      when nothing retry
+  | otherwise = withFallbackDelay 2_000_000 $ \fallback -> atomically $ do
+      nothing <- null <$> readTVar queue.waiting
+      when nothing $ do
+        asBefore <- (== seen) <$> readTVar queue.wake
+        timed <- readTVar fallback
+        when (asBefore && not timed) retry
 
 -- | Let hevm run the next thing that waits for it. When nothing does, make one attempt to
 -- shorten a sequence, if this thread does that. 'False' when there was nothing to do.
@@ -211,11 +222,12 @@ waitUntilDoneFor workerId limit campaignEnv vm = do
 
   -- until something waits for hevm, 'wake' goes up, or the last worker stops fuzzing: then
   -- there is another deadline
-  waitForNews env queue seen lastOnes = atomically $ do
+  waitForNews env queue seen lastOnes = withFallbackDelay 2_000_000 $ \fallback -> atomically $ do
     nothing <- null <$> readTVar queue.waiting
     now <- readTVar queue.wake
     allStopped <- allFinished env queue
-    when (nothing && now == seen && allStopped == lastOnes) retry
+    timed <- readTVar fallback
+    when (nothing && now == seen && allStopped == lastOnes && not timed) retry
 
   -- other threads can still be at a failure, and the campaign must not end before them
   stop env queue = confirmAll env queue >> stopShortening env queue

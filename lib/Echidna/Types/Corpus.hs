@@ -100,16 +100,19 @@ corpusNull corpus = corpusSize corpus == 0
 -- already with this weight, it gets the new way. The caller evaluates the calls: an entry
 -- that is not evaluated keeps much more in memory than them.
 insertCorpus :: Int -> [Tx] -> [Link] -> Corpus -> Corpus
-insertCorpus weight txs way corpus = Corpus
-  { allEntries = insertTree entry corpus.allEntries
-  , byStart = IntMap.alter (Just . insertTree entry . fromMaybe Leaf) start others
-  }
-  where
-  !entry = CorpusEntry { weight, txs, way }
-  start = startOf entry
-  others = case lookupTree weight txs corpus.allEntries of
-    Just old | startOf old /= start -> withoutStart old corpus.byStart
-    _ -> corpus.byStart
+insertCorpus weight txs way corpus = case lookupTree weight txs corpus.allEntries of
+  -- keep an existing way when the same entry is inserted again from setUp
+  Just old | null way && not (null old.way) -> corpus
+  existing -> Corpus
+    { allEntries = insertTree entry corpus.allEntries
+    , byStart = IntMap.alter (Just . insertTree entry . fromMaybe Leaf) start others
+    }
+    where
+    !entry = CorpusEntry { weight, txs, way }
+    start = startOf entry
+    others = case existing of
+      Just old | startOf old /= start -> withoutStart old corpus.byStart
+      _ -> corpus.byStart
 
 -- | Remove these sequences with these weights, as far as they are there, in O(log n) for each.
 deleteCorpus :: [(Int, [Tx])] -> Corpus -> Corpus

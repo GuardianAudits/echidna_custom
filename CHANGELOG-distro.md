@@ -22,6 +22,9 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 ### Changed
 
 * The corpus of each kind of worker is a balanced tree with the sums of the weights and an index of where its sequences began. Choosing an entry, and finding those that began at the same state, no longer takes longer in proportion to the size of the corpus. Each entry is chosen with the same probability as before, but by other draws, so **a `seed` gives another campaign than it did in earlier builds**
+* Storage writes from `evm2` are now emitted in deterministic ascending slot-key order, applied with a single map union per contract, and FFI requests reuse a per-worker pinned buffer. Note: deterministic slot ordering replaces `HashMap` iteration order for stored-number and storage-extrema feedback on multi-write calls
+* Stored-number pooling (`noteStoredPool`) uses fewer temporary sets and `bitBucket` uses leading-zero bit counts instead of `Integer` division
+* Confirmation and shortening threads wait via STM `retry` instead of polling every 100 ms, and Foundry's shared replay queue (`Exchange.done`) compacts entries once all workers have read them while retaining start-corpus edges for restarted workers (replayed sequences imported after startup are not retained after all workers read them)
 
 ### Fixed
 
