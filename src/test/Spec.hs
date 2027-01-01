@@ -31,6 +31,7 @@ import Tests.SavedState (savedStateTests)
 import Tests.Seed (seedTests)
 import Tests.SourceMapping (sourceMappingTests)
 import Tests.StoredNumbers (storedNumbersTests)
+import Tests.StoredNumbersIntegration (storedNumbersIntegrationTests)
 import Tests.Supervision (supervisionTests)
 import Tests.Symbolic (symbolicTests)
 import Tests.Values (valuesTests)
@@ -42,6 +43,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , hitCountTests
            , savedStateTests
            , storedNumbersTests
+           , storedNumbersIntegrationTests
            , configTests
            , compilationTests
            , seedTests

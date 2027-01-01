@@ -1,0 +1,17 @@
+testMode: property
+engine: evm2
+cores: [echidna-deep]
+disableSlither: true
+sourceNumbers: false
+seed: 1
+seqLen: 10
+testLimit: 5000
+shrinkLimit: 200
+workers: 1
+stopOnFail: true
+# A settle from before the flood can have a price too. Kept in the corpus, a mutator may move
+# it behind a createOrder. Without this rule few sequences are kept, so that is rare.
+contractInteractions: false
+stored:
+  inStructs: true
+  byWriteKind: true

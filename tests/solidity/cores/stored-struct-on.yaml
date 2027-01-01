@@ -1,0 +1,14 @@
+testMode: property
+engine: evm2
+cores: [echidna-deep]
+disableSlither: true
+sourceNumbers: false
+seed: 1
+seqLen: 10
+testLimit: 20000
+shrinkLimit: 200
+workers: 1
+stopOnFail: true
+stored:
+  inStructs: true
+  byWriteKind: false
