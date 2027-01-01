@@ -314,6 +314,7 @@ workerFor shared ref counts rule = readIORef ref >>= \case
     advice <- newIORef noAdvice
     touched <- newIORef []
     slotWrites <- newIORef []
+    reqBuf <- newWordBuf
     -- nobody else knows the machine yet
     flip onException (c_machineFree machine) $ do
       forM_ counts $ const $ c_machineCount machine >>= checkStatus "evm2_machine_count"
@@ -323,7 +324,7 @@ workerFor shared ref counts rule = readIORef ref >>= \case
           Just (kind, MedusaNew) -> Just $ BySteps $ coveragesOf shared kind
           Just (kind, _) -> ByCoverage <$> nonEmpty (coveragesOf shared kind)
           Nothing -> Nothing
-        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, touched, slotWrites }
+        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, touched, slotWrites, reqBuf }
     writeIORef ref (Just worker)
     pure worker
 
@@ -371,7 +372,7 @@ sync evm2 shared worker !contracts = do
                shared.start contracts
          either (pure . Left) (\encoded -> do
            note evm2 "evm2: state sent to the machine" []
-           reset $ withWords (accounts encoded)) changes
+           reset $ withWordsIn worker.reqBuf (accounts encoded)) changes
   where
     reset withInput = do
       hold worker Map.empty -- in case this is interrupted
@@ -422,7 +423,7 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
     worker <- workerFor shared ref (countsIn env slot) (judgeIn env evm2 slot)
     sync evm2 shared worker vm.env.contracts >>= \case
       Left _ -> pure none
-      Right () -> withWords input $ \p n -> alloca $ \len -> do
+      Right () -> withWordsIn worker.reqBuf input $ \p n -> alloca $ \len -> do
         out <- c_machineCheck worker.machine p n len
         size <- peek len
         checkFirst out size
@@ -546,7 +547,7 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
       writeIORef worker.alone alone
       -- until the answer is in, nothing is known about the machine's state
       hold worker Map.empty
-      let run = untilKnown $ withWords (input ready forget) $ \p n -> alloca $ \len -> do
+      let run = untilKnown $ withWordsIn worker.reqBuf (input ready forget) $ \p n -> alloca $ \len -> do
             when forget $ writeIORef worker.units IntMap.empty
             asked <- readIORef worker.asked
             out <- maybe c_machineCall (c_coreCall . fst) asked worker.machine p n len
@@ -653,8 +654,8 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
-  1 -> Left . uncurry Missing <$> getMissingKey env shared 1
-  2 -> Left . uncurry Missing <$> getMissingKey env shared 2
+  1 -> Left . uncurry Missing <$> getMissingKey (withWordsIn worker.reqBuf) env shared 1
+  2 -> Left . uncurry Missing <$> getMissingKey (withWordsIn worker.reqBuf) env shared 2
   3 -> do
     why <- getBytes
     lift $ hold worker vm.env.contracts
@@ -670,22 +671,25 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
 -- | What the machine lacks: 1 an account, 2 a slot of the live chain. The action
 -- gets it, for all machines.
 getMissing :: Env -> Shared -> Word64 -> Reader (IO ())
-getMissing env shared kind = snd <$> getMissingKey env shared kind
+getMissing env shared kind = snd <$> getMissingKey withWords env shared kind
 
--- | And what it is.
-getMissingKey :: Env -> Shared -> Word64 -> Reader (MissingKey, IO ())
-getMissingKey env shared kind = getAddress >>= \a -> case kind of
+-- | And what it is. The first argument sends the words. The action does that when it
+-- runs, and then the call that lacked something is over, so it can use the same memory.
+getMissingKey
+  :: (Words -> (Ptr Word64 -> CSize -> IO Word64) -> IO Word64)
+  -> Env -> Shared -> Word64 -> Reader (MissingKey, IO ())
+getMissingKey send env shared kind = getAddress >>= \a -> case kind of
   1 -> pure $ (MissingAccount a,) $ do
     c <- fetchAccount env a
     -- the machines first: a state sent to one leaves out what they know
     encoded <- either (fail . (("evm2: of the live contract " <> show a <> " ") <>)) pure $ account Nothing c
-    withWords (address a . encoded) (c_learnAccount shared.base) >>= checkStatus "evm2_learn_account"
+    send (address a . encoded) (c_learnAccount shared.base) >>= checkStatus "evm2_learn_account"
     atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
   _ -> getNum <&> \slot -> (MissingSlot a slot,) $ do
     value <- fetchSlot env a slot
     -- here first: as soon as the machines have it another worker can write to it
     atomicModifyIORef' shared.learnedSlots $ \m -> (Map.insert (a, slot) value m, ())
-    withWords (address a . num slot . num value) (\p _ -> c_learnSlot shared.base p) >>= checkStatus "evm2_learn_slot"
+    send (address a . num slot . num value) (\p _ -> c_learnSlot shared.base p) >>= checkStatus "evm2_learn_slot"
 
 -- | An account that a call changed: what is new of it.
 data Change = Change
@@ -695,6 +699,7 @@ data Change = Change
   , nonce :: Word64
   , code :: ByteString
   , slots :: [(W256, W256)]
+    -- ^ By their keys, the lowest first and each once, see @Change@ in @evm2/src/lib.rs@
   }
 
 getChange :: Reader Change
@@ -729,7 +734,9 @@ applyChange learned contracts change = Map.insert (LitAddr change.changedAt) new
       | otherwise = known
   !storage = case old.storage of
     before | null change.slots -> before
-    ConcreteStore before -> ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) before change.slots
+    ConcreteStore before ->
+      let !written = Map.fromDistinctAscList change.slots
+      in ConcreteStore $! Map.union written before
     -- No machine gets such an account, see 'account'. In a concrete 'VM' nothing can
     -- go on with a symbolic storage.
     _ -> throw $ Evm2CallFailed "evm2: non-concrete storage in applyChange"
@@ -741,7 +748,7 @@ tellResult :: Evm2 -> CovSlot -> VMResult Concrete -> IO ()
 tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIORef ref >>= \started ->
   forM_ started $ \worker -> readIORef worker.asked >>= \asked -> forM_ asked $ \(core, _) -> do
     writeIORef worker.asked Nothing
-    withWords how $ \p n -> alloca $ \len -> do
+    withWordsIn worker.reqBuf how $ \p n -> alloca $ \len -> do
       out <- c_coreTellPlain core p n len
       size <- peek len
       checkFirst out size

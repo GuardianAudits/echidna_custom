@@ -682,6 +682,7 @@ pub struct Change {
     pub info: AccountInfo,
     pub created: bool,
     pub new_code: bool,
+    /// By their keys, the lowest first and each once: `applyChange` in lib/Echidna/Evm2.hs relies on it.
     pub slots: Vec<(U256, U256)>,
 }
 
@@ -715,7 +716,7 @@ fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
         let (created, info) = (account.is_created(), account.get().cloned());
         drop(account);
         let before = accounts.remove(&address);
-        let slots = changed.remove(&address).unwrap_or_default();
+        let mut slots = changed.remove(&address).unwrap_or_default();
         let Some(info) = info else { continue };
         let same = before.as_ref().is_none_or(|before| before.as_ref() == Some(&info));
         // An address that was only touched is not an account, unless it has slots now.
@@ -724,6 +725,7 @@ fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
             continue;
         }
         let new_code = before.is_some_and(|before| before.map(|b| b.code_hash).unwrap_or(KECCAK256_EMPTY) != info.code_hash);
+        slots.sort_unstable_by_key(|&(key, _)| key);
         out.push(Change { address, info, created, new_code, slots });
     }
     out
@@ -1533,6 +1535,26 @@ mod tests {
     /// The value of slot 0 after the last call.
     fn counter(machine: &Machine) -> U256 {
         machine.changes.iter().flat_map(|change| &change.slots).next().expect("it wrote").1
+    }
+
+    #[test]
+    fn the_slots_of_a_change_are_in_the_order_of_their_keys() {
+        // Writes 1 to slots in no order, to one of them twice, then to 2^64 and to the last slot of all.
+        let mut code = Vec::new();
+        for key in [9, 3, 200, 0, 77, 5, 3, 120, 1, 64] {
+            code.extend([op::PUSH1, 1, op::PUSH1, key, op::SSTORE]);
+        }
+        code.extend([op::PUSH1, 1, op::PUSH20]);
+        code.extend(Address::from_word(U256::from(1u128 << 64).into()));
+        code.push(op::SSTORE);
+        // 0 - 1
+        code.extend([op::PUSH1, 1, op::PUSH1, 1, op::PUSH0, op::SUB, op::SSTORE, op::STOP]);
+        let mut machine = machine(&[code]);
+        assert!(call(&mut machine, 0).unwrap().stop.is_success());
+        let change = machine.changes.iter().find(|change| !change.slots.is_empty()).expect("it wrote");
+        let mut keys = [0, 1, 3, 5, 9, 64, 77, 120, 200].map(U256::from).to_vec();
+        keys.extend([U256::from(1u128 << 64), U256::MAX]);
+        assert_eq!(change.slots, keys.into_iter().map(|key| (key, U256::ONE)).collect::<Vec<_>>());
     }
 
     #[test]

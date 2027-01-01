@@ -16,6 +16,7 @@ import GHC.Exts (RealWorld)
 import EVM.Solidity (CodeType)
 import EVM.Types (Addr, Contract, EType(EAddr), Expr, W256)
 
+import Echidna.Evm2.Words (WordBuf)
 import Echidna.Types.Core (CoreKind)
 import Echidna.Types.Coverage (CovEntry, CovSlot)
 
@@ -85,6 +86,8 @@ data Worker = Worker
   , slotWrites :: IORef [(Addr, W256, W256, W256)]
     -- ^ The slots that are different after the last call: contract, slot, value before it,
     -- value after it. With the same exceptions
+  , reqBuf  :: !WordBuf
+    -- ^ Where the requests to the machine are written, one after the other
   }
 
 -- | Which states a core wants to begin later runs at, by its own numbers.
