@@ -1,10 +1,12 @@
--- | The rules of the key @feedback@, see "Echidna.Types.Feedback". They are pure here: no
--- contract runs.
+-- | The rules of the key @feedback@, see "Echidna.Types.Feedback" and "Echidna.Feedback". Most of
+-- them are pure here: no contract runs.
 module Tests.Feedback (feedbackTests) where
 
+import Control.Concurrent.STM (newBroadcastTChanIO)
 import Control.Monad (forM_)
 import Control.Monad.ST (stToIO)
 import Data.ByteString.Char8 qualified as BS8
+import Data.IORef (newIORef, readIORef)
 import Data.List (foldl', isInfixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
@@ -16,13 +18,17 @@ import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import EVM.ABI (AbiValue(..))
 import EVM.Types (Addr)
 
+import Echidna.Agent.Fuzzer (FuzzerAgent(..))
 import Echidna.Config (defaultConfig, parseConfig)
 import Echidna.Exec (initialVM)
 import Echidna.Execution (computeShareWeight, maxInteractionsPerFn, maxSeenInteractions, stepInteraction)
+import Echidna.Feedback (ShareChannel(..), shareTargetsFor)
+import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState, ppCampaignFeedback, strategyFor)
-import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..))
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Core (CoreKind(..), isMedusish)
 import Echidna.Types.Corpus (Corpus, clearWays, corpusAtSetUp, corpusFromList, corpusFromState, corpusNeededStates, corpusSize, emptyCorpus, insertCorpus)
+import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Feedback
   ( CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), FoundryHooksMode(..), ShareWeightMode(..), Strategy(..)
   , allowHooksFor, defaultFeedbackConf, feedbackFromLegacy, ppFeedbackSummary, resolveStrategy )
@@ -31,10 +37,11 @@ import Echidna.Types.SavedState
   , refreshPoolPartial, reviveState, reviveWithin, stepRefresh )
 import Echidna.Types.Tx (Tx, basicTx, maxGasPerBlock)
 import Echidna.UI.Report (crossShares, ppUsedStarts)
+import Tests.Cores (prepare)
 
 feedbackTests :: TestTree
 feedbackTests = testGroup "Feedback"
-  [ configTests, strategyTests, weightTests, refreshTests, revivalTests, interactionTests, reportTests ]
+  [ configTests, strategyTests, shareTests, weightTests, refreshTests, revivalTests, interactionTests, reportTests ]
 
 -- * The config
 
@@ -157,6 +164,21 @@ strategyTests = testGroup "Strategy"
       -- the other kinds always have them
       assertBool "a kind has none" $ and
         [ hooks mode starts kind | mode <- [minBound ..], starts <- [True, False], kind <- [minBound ..], kind /= Foundry ]
+
+  , testCase "a worker gets its strategy once, when it starts" $ do
+      -- what tests and the UI begin with is that of an echidna worker without a config
+      initialWorkerState.strategy @?= strategyFor defaultConfig.campaignConf False Echidna
+      let kinds = [minBound ..]
+          feedback = (feedbackFromLegacy True True) { foundryHooks = FoundryHooksNever, epochRefresh = RefreshRevive } :: FeedbackConf
+      (env, vm, dict) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->
+        conf { cores = kinds, workers = Just 5, fairCorpus = True, feedback, testLimit = 0 }
+      bus <- newBroadcastTChanIO
+      forM_ (zip [0 ..] kinds) $ \(number, kind) -> do
+        stateRef <- newIORef initialWorkerState
+        runAgent (FuzzerAgent number number vm dict [] 0 stateRef True) bus env
+        worker <- readIORef stateRef
+        (worker.core, worker.strategy) @?= (kind, strategyFor env.cfg.campaignConf True kind)
+        worker.strategy.allowHooks @?= (kind /= Foundry)
   ]
 
 -- | The conditions as they stood in 'Echidna.Agent.Fuzzer' and 'Echidna.Execution' in version
@@ -172,6 +194,26 @@ asIn50 inter fair starts kind = Strategy
   , allowHooks     = kind /= Foundry || starts
   , refreshMode    = if inter then RefreshLegacy else RefreshOff
   }
+
+-- * Who gets a sequence
+
+shareTests :: TestTree
+shareTests = testGroup "Who gets a sequence"
+  [ testCase "new coverage goes to the other deep kinds, also from workers without hooks" $
+      forM_ [ (hooks, swarm, kind) | hooks <- [True, False], swarm <- [True, False], kind <- [minBound ..] ] $ \(hooks, swarm, kind) -> do
+        let targets on = shareTargetsFor (defaultFeedbackConf { crossShareCoverage = on, swarmOnBreak = swarm } :: FeedbackConf) CrossCoverage kind hooks
+        targets True @?= case kind of
+          EchidnaDeep -> [MedusishDeep]
+          MedusishDeep -> [EchidnaDeep]
+          _ -> [EchidnaDeep, MedusishDeep]
+        targets False @?= []
+
+  , testCase "a failure goes to all deep kinds, but only from workers with hooks" $
+      forM_ [ (cross, kind) | cross <- [True, False], kind <- [minBound ..] ] $ \(cross, kind) -> do
+        let targets on = shareTargetsFor (defaultFeedbackConf { crossShareCoverage = cross, swarmOnBreak = on } :: FeedbackConf) BreakSwarm kind
+        targets True True @?= [EchidnaDeep, MedusishDeep]
+        [ targets on hooks | (on, hooks) <- [(True, False), (False, True), (False, False)] ] @?= [[], [], []]
+  ]
 
 -- * Weights of shared sequences
 

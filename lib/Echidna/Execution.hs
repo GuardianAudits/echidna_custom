@@ -1,7 +1,16 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE DataKinds #-}
 
-module Echidna.Execution where
+module Echidna.Execution
+  ( module Echidna.Execution
+    -- * From "Echidna.Feedback"
+  , computeShareWeight
+  , leaveStart
+  , leaveStartWith
+  , maxInteractionsPerFn
+  , maxSeenInteractions
+  , stepInteraction
+  ) where
 
 import Control.Concurrent.STM (atomically, modifyTVar', writeTChan)
 import Control.DeepSeq (force)
@@ -14,7 +23,6 @@ import Control.Monad.State.Strict
 import Data.Binary.Get (runGetOrFail)
 import Data.ByteString.Lazy qualified as LBS
 import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef', modifyIORef', writeIORef)
-import System.IO (hPutStrLn, stderr)
 import Data.List qualified as List
 import Data.Map (Map, (\\))
 import Data.Map qualified as Map
@@ -27,7 +35,6 @@ import Data.Vector qualified as V
 
 import Data.Text (Text)
 import Data.Text qualified as T
-import GHC.Clock (getMonotonicTimeNSec)
 import System.FilePath (takeFileName)
 import UnliftIO.Exception (tryAny)
 
@@ -42,6 +49,9 @@ import Echidna.Cluster.Hooks (finishSequence, isOwnCall)
 import Echidna.Events (extractEventValues)
 import Echidna.Evm2 (noteCause, noteChecked, slotWritesWithPrevBy, touchedBy)
 import Echidna.Exec
+import Echidna.Feedback
+  ( SequenceOutcome(..), applyBreakAndRefresh, applyCrossShare, computeShareWeight, extractCallAddrs, leaveDiverseFrontierStart
+  , leaveStart, leaveStartWith, maxInteractionsPerFn, maxSeenInteractions, stepInteraction )
 import Echidna.FoundBy (noteFound, stillLooks)
 import Echidna.HevmQueue (bumpWakeIO, goesBeside, later, testsWithSecond, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
@@ -52,15 +62,15 @@ import Echidna.Types.Config
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), ValuesLive(..), isMedusish, nameOf)
-import Echidna.Types.Corpus (Corpus, clearWays, corpusNeededStates, insertCorpus, maxCorpusWeight, medianCorpusWeight)
+import Echidna.Types.Corpus (insertCorpus)
 import Echidna.Types.Coverage (coverageStats)
-import Echidna.Types.Feedback (EpochRefreshMode(..), FeedbackConf(..), ShareWeightMode(..), allowHooksFor)
+import Echidna.Types.Feedback (EpochRefreshMode(..), FeedbackConf(..), Strategy(..))
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool, addDiverseFrontierState, addFrontierState, addState, stepRefresh)
+import Echidna.Types.SavedState (Link, SavedState(..))
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Stored
-  ( StoredConf(..), StoredPool, StoredStats(..), countDraw, countWrites, drawStoredValueWith, emptyStoredPool, isEmptyPool
+  ( StoredConf(..), StoredStats(..), countDraw, countWrites, drawStoredValueWith, emptyStoredPool, isEmptyPool
   , maxExtremaPerCore, maxExtremaPerSlot, maxStored, maxTrackedSlotsPerCore, noSlotExtrema, noteStoredPool, stepSlotExtrema )
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
@@ -224,7 +234,8 @@ callseqWith coreRun origin publishState vm choices = do
       stateOf = saved >>= (.leftBy)
       way = foldMap (.way) saved
       -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
-      afterStart = if isJust stateOf then drop (length before) else id
+      beforeStart = if isJust stateOf then length before else 0
+      afterStart = drop beforeStart
   modify' $ \worker -> worker { beganAt = stateOf, storedValues = maybe emptyStoredPool (.storedValues) saved }
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
@@ -241,9 +252,8 @@ callseqWith coreRun origin publishState vm choices = do
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
-  coreKind <- gets (.core)
+  allowHooks <- gets (.strategy.allowHooks)
   let
-    allowHooks = allowHooksFor feedback (isJust env.starts) coreKind
     watched vmi tx = do
       (r, new) <- foundNew $ execFunc vmi tx
       (ix, _) <- liftIO $ readIORef foundRef
@@ -336,27 +346,26 @@ callseqWith coreRun origin publishState vm choices = do
     Just cluster -> liftIO $ do
       (_, found) <- readIORef foundRef
       finishSequence cluster origin [ (ix, stateBefore) | (ix, Just stateBefore) <- found ] before made
+  seqCore <- gets (.core)
+  seqCount <- gets (.ncallseqs)
+  seqRealNew <- liftIO $ readIORef realNewRef
+  seqBreakState <- liftIO $ readIORef breakStateRef
+  values <- gets (.storedValues)
+  let outcome = SequenceOutcome
+        { seqCore, seqAllowHooks = allowHooks, seqReplaying = isReplaying, seqCount, seqWay = way, seqBefore = beforeStart
+        , seqRealNew, seqInCorpus = [], seqStartCalls = ran, seqStartVals = values, seqStartVm = vm', seqBreakState }
   when intoCorpus $ do
-    kind <- gets (.core)
     inCorpus <- case rules.keep of
       AllCalls -> ran <$ keepSequenceFrom way (afterStart ran)
       UpToFinding -> liftIO $ readIORef keptRef
-    values <- gets (.storedValues)
     savedAt <- if conf.activeContracts then liftIO (readIORef findStateRef) else pure Nothing
     let (startCalls, startVals, startVm) = fromMaybe (ran, values, vm') savedAt
     gotExtremum <- liftIO $ readIORef extremumRef
-    if gotExtremum
-      then liftIO $ leaveDiverseFrontierStart env kind way startCalls startVals startVm
-      else liftIO $ leaveStart env kind way startCalls startVals startVm
+    liftIO $ (if gotExtremum then leaveDiverseFrontierStart else leaveStart) env seqCore way startCalls startVals startVm
     (points, numCodehashes) <- liftIO $ coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime
-    realNew <- liftIO $ readIORef realNewRef
-    nseqs <- gets (.ncallseqs)
-    when (realNew && feedback.crossShareCoverage && not isReplaying && nseqs > 500) $ do
-      isGlobalNew <- liftIO $ atomicModifyIORef' env.lastSharedPoints $ \prev ->
-        if points > prev then (points, True) else (prev, False)
-      when isGlobalNew $ do
-        liftIO $ leaveDiverseFrontierStart env kind way startCalls startVals startVm
-        liftIO $ shareWith env False (filter (/= kind) deepKinds) way $ afterStart inCorpus
+    -- before the size of the corpora is taken, which counts what is shared here
+    liftIO $ applyCrossShare env points outcome
+      { seqInCorpus = inCorpus, seqStartCalls = startCalls, seqStartVals = startVals, seqStartVm = startVm }
     newSize <- liftIO $ totalCorpusSize env
     edges <- liftIO $ atomicReadInt env.coverageEdgePoints
     foundHow <- gets (.nowRunning)
@@ -371,37 +380,7 @@ callseqWith coreRun origin publishState vm choices = do
     -- Broadcast new coverage to other agents (e.g. Symbolic)
     liftIO $ atomically $ writeTChan env.bus (WrappedMessage (FuzzerId workerId) (Broadcast (NewCoverageInfo points inCorpus isReplaying)))
 
-  -- Whenever a test fails for the first time, share that exact state & sequence across deep cores
-  -- so all workers immediately swarm the bug-producing state for sibling bugs.
-  brokeState <- liftIO $ readIORef breakStateRef
-  when (allowHooks && feedback.swarmOnBreak) $ forM_ brokeState $ \(bCalls, bVals, bVm) -> liftIO $ do
-    leaveFrontierStart env coreKind way bCalls bVals bVm
-    shareWith env True deepKinds way $ afterStart bCalls
-
-  -- Soft stagnation epoch refresh: if 900s (15 min) pass, or epochRefreshSeqs sequences, with no
-  -- new test failure and <500 new instructions, refresh StartPool and slotExtrema to escape
-  -- converged state basins while keeping coverage bitmaps, found bugs, corpus, seenInteractions,
-  -- and learned dictionaries intact. What of the pool stays says 'epochRefresh'.
-  when (feedback.epochRefresh /= RefreshOff && not isReplaying) $ forM_ env.starts $ \starts -> do
-    nseqsNow <- gets (.ncallseqs)
-    let brokeNew = isJust brokeState
-    -- a number of sequences has to count each one, for the clock a look now and then is enough
-    when (brokeNew || isJust feedback.epochRefreshSeqs || nseqsNow `mod` 128 == 0) $ do
-      ptsNow <- liftIO $ atomicReadInt env.coveragePoints
-      -- at least 1: a 0 in 'staleSinceSec' means that it was never set, and the clock can start at boot
-      nowSec <- liftIO $ max 1 . fromIntegral . (`div` 1_000_000_000) <$> getMonotonicTimeNSec
-      -- evaluated only when a partial refresh begins. Whether one does is not known before the
-      -- pool changes: the sequences of other workers count too
-      corpora <- liftIO $ traverse (readIORef . corpusFor env) deepKinds
-      let needed = Set.unions $ corpusNeededStates <$> corpora
-      doRefresh <- liftIO $ atomicModifyIORef' starts $
-        stepRefresh feedback.epochRefresh needed feedback.epochRefreshSeqs brokeNew nowSec ptsNow
-      forM_ doRefresh $ \epochN -> liftIO $ do
-        when (feedback.epochRefresh == RefreshLegacy) $ forM_ deepKinds $ \kind ->
-          atomicModifyIORef' (corpusFor env kind) $ \corpus -> (clearWays corpus, ())
-        atomicModifyIORef' env.slotExtrema $ const (MapStrict.empty, ())
-        hPutStrLn stderr $ "[EpochRefresh #" <> show epochN <> "] " <> maybe "900s" (\n -> show n <> " sequences") feedback.epochRefreshSeqs
-          <> " stale at " <> show ptsNow <> " instr; refreshed StartPool & extrema (corpus ways " <> waysAfter feedback.epochRefresh <> ")"
+  liftIO $ applyBreakAndRefresh env outcome
 
   -- Unless it was done after each call, we now try to parse the return values as
   -- solidity constants, and add them to 'GenDict', together with the new addresses
@@ -426,42 +405,6 @@ callseqWith coreRun origin publishState vm choices = do
       }
 
   pure (resetTxTransientState vm', newCoverage)
-  where
-  waysAfter :: EpochRefreshMode -> String
-  waysAfter = \case
-    RefreshLegacy  -> "cleared"
-    RefreshPartial -> "kept, with their states"
-    _              -> "kept"
-
--- | The kinds that get what others found, whether the campaign has workers of them or not
-deepKinds :: [CoreKind]
-deepKinds = [EchidnaDeep, MedusishDeep]
-
--- | Put calls into the corpora of other kinds, with the way to the state where they begin.
-shareWith
-  :: Env
-  -> Bool -- ^ Whether a test failed after them for the first time
-  -> [CoreKind] -> [Link] -> [Tx] -> IO ()
-shareWith env isBreakSwarm kinds way calls = unless (null calls) $ forM_ kinds $ \kind ->
-  when (kind == Echidna || Map.member kind env.otherCorpora) $ do
-    let !evaluated = force calls
-        weightIn = computeShareWeight env.cfg.campaignConf.feedback.shareWeight isBreakSwarm
-    atomicModifyIORef' (corpusFor env kind) $ \corpus -> (insertCorpus (weightIn corpus) evaluated way corpus, ())
-
--- | The weight of a sequence that comes into this corpus from another kind of worker, which
--- counts its sequences by itself. With 'ShareMedian' it is never more than the highest one
--- there, so many shared sequences cannot drive the weights up, whatever they are.
-computeShareWeight
-  :: ShareWeightMode
-  -> Bool -- ^ Whether a test failed after it for the first time
-  -> Corpus -> Int
-computeShareWeight mode isBreakSwarm corpus = fromMaybe 1 $ do
-  highest <- maxCorpusWeight corpus
-  median <- medianCorpusWeight corpus
-  pure $ case mode of
-    ShareMaxPlusOne -> highest + 1
-    ShareMedian | isBreakSwarm -> max 1 $ min highest (2 * median)
-                | otherwise -> max 1 median
 
 -- | Append values to the dictionary of the worker, if it makes calls with it
 learn :: MonadState WorkerState m => Map AbiType (Set AbiValue) -> m ()
@@ -590,40 +533,6 @@ noteTouched = asks (.evm2) >>= \case
     unless (null addrs) $ modify' $ \worker ->
       (worker { genDict = noteActiveAddrs addrs worker.genDict } :: WorkerState)
     pure clean
-
-maxSeenInteractions :: Int
-maxSeenInteractions = 256
-
-maxInteractionsPerFn :: Int
-maxInteractionsPerFn = 16
-
--- | The addresses in an argument, also inside of arrays and structs
-extractCallAddrs :: AbiValue -> [Addr]
-extractCallAddrs = \case
-  AbiAddress a        -> [a]
-  AbiArray _ _ vs     -> concatMap extractCallAddrs vs
-  AbiArrayDynamic _ vs -> concatMap extractCallAddrs vs
-  AbiTuple vs         -> concatMap extractCallAddrs vs
-  _                   -> []
-
--- | What of these calls of a function with active contracts as arguments was not seen yet for
--- this kind of worker, added to what was seen as far as there is room, and whether that is any.
-stepInteraction
-  :: CoreKind -> FunctionName -> [Addr]
-  -> Set (CoreKind, FunctionName, Addr) -> (Set (CoreKind, FunctionName, Addr), Bool)
-stepInteraction core name targets seen
-  | forCore >= maxSeenInteractions || null picked = (seen, False)
-  | otherwise = (Set.union seen (Set.fromList picked), True)
-  where
-  -- how many there are for this kind, and of these for this function
-  (forCore, forFn) = Set.foldl' count (0, 0) seen
-  count :: (Int, Int) -> (CoreKind, FunctionName, Addr) -> (Int, Int)
-  count (!ofCore, !ofFn) (k, n, _)
-    | k /= core = (ofCore, ofFn)
-    | n == name = (ofCore + 1, ofFn + 1)
-    | otherwise = (ofCore + 1, ofFn)
-  fresh = [ (core, name, a) | a <- List.nub targets, (core, name, a) `Set.notMember` seen ]
-  picked = take (max 0 $ min (maxSeenInteractions - forCore) (maxInteractionsPerFn - forFn)) fresh
 
 -- | Treat the first storage-writing call of a function targeting a live, initial deployed
 -- contract as a novel interaction (bounded globally and per function), recording it in
@@ -819,31 +728,6 @@ partsWithRoom value depth = go maxStoredNodes . zip [0 ..]
     | otherwise = case lookForRoom value depth nodes part of
         (True, left) -> at : go left parts
         (False, left) -> go left parts
-
--- | Let the workers of 'isDeep' kinds begin at the state that these calls led to from setUp
--- on, the first of them by this way through the pool.
-leaveStart :: Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
-leaveStart = leaveStartWith addState
-
-leaveFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
-leaveFrontierStart = leaveStartWith addFrontierState
-
-leaveDiverseFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
-leaveDiverseFrontierStart = leaveStartWith addDiverseFrontierState
-
-leaveStartWith
-  :: (Int -> [Tx] -> SavedState -> StartPool -> StartPool)
-  -> Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
-leaveStartWith addFn env kind way txs storedValues vm = forM_ env.starts $ \starts ->
-  -- with the calls after it no sequence is longer than those of foundry workers
-  when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do
-    -- evaluated, or the pool would keep the worker and the results of the calls
-    let !end = compactVM vm
-        !calls = List.foldl' (\led !tx -> tx : led) [] txs
-        !leftBy = Just $! kind
-        !since = force $ drop (sum $ length . (.callsTo) <$> way) txs
-    atomicModifyIORef' starts $ \pool ->
-      (addFn env.cfg.campaignConf.startsKept since SavedState { state = end, calls, leftBy, storedValues, way, lastUse = 0 } pool, ())
 
 -- | Run a sequence of evm2 in hevm as well. Where the engines differ hevm is
 -- right, so a test that fails there has failed, even if evm2 does not see it.

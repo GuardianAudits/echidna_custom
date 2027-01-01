@@ -16,7 +16,7 @@ import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany, Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
-import Echidna.Types.Feedback (FeedbackConf, Strategy(..), ppFeedbackSummary, resolveStrategy)
+import Echidna.Types.Feedback (FeedbackConf, Strategy(..), defaultFeedbackConf, ppFeedbackSummary, resolveStrategy)
 import Echidna.Types.SavedState (Beginning)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Stored (StoredConf(..), StoredPool, StoredStats, emptyStoredPool)
@@ -293,6 +293,9 @@ data WorkerState = WorkerState
     -- worker counts as 'Echidna'.
   , rules       :: !Rules
     -- ^ How this worker chooses calls and what it keeps
+  , strategy    :: !Strategy
+    -- ^ What the feedback of the campaign means for this worker, see 'strategyFor'. It never
+    -- changes, so it is made once, when the worker starts
   , coreNumbers :: !(Maybe CoreNumbers)
     -- ^ Of a foundry worker, after its last run
   , startFile   :: !(Maybe FilePath)
@@ -342,6 +345,7 @@ initialWorkerState =
               , genDict = emptyDict
               , core = Echidna
               , rules = rulesOf Echidna
+              , strategy = resolveStrategy defaultFeedbackConf False False [1, 1, 1, 1] False Echidna
               , coreNumbers = Nothing
               , diedOf = Nothing
               , startFile = Nothing

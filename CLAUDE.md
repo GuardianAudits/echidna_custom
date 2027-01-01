@@ -54,6 +54,7 @@ Do not break these. If a task seems to need it, stop and ask.
 | `Types/SavedState.hs` | The pool of states at which `-deep` workers begin sequences |
 | `Agent/Fuzzer.hs` | The loop of a fuzz worker: chooses the start, makes sequences |
 | `Execution.hs` | Runs sequences, checks tests, updates coverage and corpus; corpus replay |
+| `Feedback.hs` | What follows from a sequence: which kinds get it, states for the pool, refresh of the pool |
 | `Exec.hs` | Runs one transaction, in hevm or through the chosen engine |
 | `Evm2.hs` | Runs calls in evm2 and writes the changes back into the hevm `VM` |
 | `Evm2/Words.hs`, `Evm2/Foreign.hs` | The 64-bit word format of the C interface; the foreign imports |

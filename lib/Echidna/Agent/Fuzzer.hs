@@ -128,6 +128,7 @@ runFuzzerAgent replayDone agent bus env = do
         , genDict = effectiveGenDict
         , core
         , rules
+        , strategy = strategyFor env.cfg.campaignConf (isJust env.starts) core
         , coreNumbers = Nothing
         , startFile = Nothing
         , diedOf = Nothing
@@ -484,12 +485,6 @@ leaveAgain revival end = do
   let whole = foldMap (reverse . (.calls)) revival.reviveFrom <> revival.reviveBy
   liftIO $ leaveStartWith (reviveState revival.revived) env kind revival.wayBefore whole values end
 
--- | The rules of the campaign for the kind of this worker
-ownStrategy :: (MonadReader Env m, MonadState WorkerState m) => m Strategy
-ownStrategy = do
-  env <- ask
-  strategyFor env.cfg.campaignConf (isJust env.starts) <$> gets (.core)
-
 -- | One entry of a corpus, which must not be empty
 selectBy :: MonadRandom m => CorpusSelectionMode -> Corpus -> m CorpusEntry
 selectBy = \case
@@ -519,7 +514,7 @@ chooseStart
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
   => m (Maybe SavedState, [Tx], Next)
 chooseStart = do
-  strategy <- ownStrategy
+  strategy <- gets (.strategy)
   own <- ownMaterial
   poolRef <- asks (.starts)
   pool <- maybe (pure emptyPool) (liftIO . readIORef) poolRef
@@ -704,7 +699,7 @@ genStandardSeq
 genStandardSeq material deployedContracts = do
        env <- ask
        rules <- gets (.rules)
-       strategy <- ownStrategy
+       strategy <- gets (.strategy)
        let world = env.world
            mutConsts = case fromIntegral <$> strategy.mutationConsts of
              [c1, c2, c3, c4] -> (c1, c2, c3, c4)
@@ -741,7 +736,7 @@ genMedusishSeq
 genMedusishSeq material deployedContracts = do
   env <- ask
   rules <- gets (.rules)
-  strategy <- ownStrategy
+  strategy <- gets (.strategy)
   (slots, changed) <- (if strategy.medusaRepeat then medusishBaseActive else medusishBaseWith)
     (fmap (.txs) . selectBy strategy.selectMode) material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case
