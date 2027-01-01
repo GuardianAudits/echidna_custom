@@ -25,6 +25,7 @@ import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..), coreOf, isDeep, isMedusish, nameOf, rulesOf, startsLater, switchesOff)
 import Echidna.Types.Coverage (CoverageFileType(..), HitCountsMode(..))
 import Echidna.Types.Solidity
+import Echidna.Types.Stored (defaultStoredConf)
 import Echidna.Types.Test (TestConf(..))
 import Echidna.Types.Tx (TxConf(TxConf), maxGasPerBlock, defaultTimeDelay, defaultBlockDelay)
 
@@ -180,6 +181,7 @@ instance FromJSON EConfigWithUsage where
           <*> v ..:? "foundryKeepsTimeOfReverts" ..!= True
           <*> pure Nothing
           <*> foundryRuns
+          <*> v ..:? "stored" ..!= defaultStoredConf
         where
         medusishRules = v ..:? "switchesOff" ..!= [] >>= \off ->
           either fail pure $ switchesOff off (rulesOf Medusish)

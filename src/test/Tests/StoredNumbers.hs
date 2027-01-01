@@ -5,17 +5,25 @@ module Tests.StoredNumbers (storedNumbersTests) where
 import Control.Monad (forM_, replicateM)
 import Control.Monad.Random.Strict (MonadRandom, Rand, StdGen, evalRand, getRandom, getRandomR, mkStdGen)
 import Control.Monad.State.Strict (evalStateT)
+import Data.ByteString (ByteString)
+import Data.Either (isLeft)
+import Data.Maybe (isJust, isNothing)
 import Data.Vector qualified as V
+import Data.Yaml qualified as Y
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
+import Test.Tasty.QuickCheck (Gen, chooseInt, conjoin, counterexample, elements, forAll, oneof, testProperty, vectorOf, (===))
 
-import EVM.ABI (AbiType(..), AbiValue(..))
+import EVM.ABI (AbiType(..), AbiValue(..), abiValueType)
 import EVM.Types (W256)
 
 import Echidna.ABI (GenDict(..), emptyDict, shrinkAbiValue)
-import Echidna.Execution (rememberStored, withStoredValue)
-import Echidna.Types.Campaign (WorkerState(..), initialWorkerState)
-import Echidna.Types.Core (CoreKind(..), Rules(..), rulesOf)
+import Echidna.Config (defaultConfig)
+import Echidna.Execution (injectStoredValue, maxStoredDepth, rememberStored, withStoredValue)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState, rulesFor)
+import Echidna.Types.Config (EConfig(..))
+import Echidna.Types.Core (CoreKind(..), Rules(..), isDeep, rulesOf)
+import Echidna.Types.Stored (StoredConf(..), defaultStoredConf)
 import Echidna.Types.Tx (Tx, basicTx)
 
 storedNumbersTests :: TestTree
@@ -57,6 +65,96 @@ storedNumbersTests = testGroup "Stored numbers"
             drawn seed (injected 0 True [42] [uint 256 1]) @?= txOf [uint 256 1]
       ]
 
+  , testGroup "Into structs, with stored.inStructs"
+      [ testCase "a field of a struct, also of one inside an array or another struct" $
+          forM_ [1 .. 50] $ \seed -> do
+            let goes arguments wanted = drawn seed (injectStoredValue True 300 arguments) @?= Just wanted
+            goes [tuple [uint 256 1]] [tuple [uint 256 300]]
+            goes [AbiBool True, tuple [uint 8 1, uint 256 2]] [AbiBool True, tuple [uint 8 1, uint 256 300]]
+            goes [tuple [uint 8 1, tuple [AbiBool True, uint 128 2]]] [tuple [uint 8 1, tuple [AbiBool True, uint 128 300]]]
+            goes [tuple [fixed [1]]] [tuple [fixed [300]]]
+            goes [tuple [dynamic [1]]] [tuple [dynamic [300]]]
+            goes [tuple [tuple [], dynamic [], uint 256 1]] [tuple [tuple [], dynamic [], uint 256 300]]
+            goes [orders [[1]]] [orders [[300]]]
+      , testCase "through the worker too" $
+          forM_ [1 .. 50] $ \seed ->
+            drawn seed (injectedBy (\rules -> rules { storedInStructs = True }) always False [42] [tuple [uint 256 1]]) @?= txOf [tuple [uint 256 42]]
+      , testCase "a number that is too small for the value stays" $
+          forM_ [1 .. 50] $ \seed -> do
+            forM_ [[tuple [uint 8 1, uint 8 2]], [tuple [tuple [uint 8 1]], uint 8 2], [tuple []], [dynamic []], [AbiBool True], []] $ \arguments ->
+              assertBool (show arguments) $ isNothing $ drawn seed $ injectStoredValue True 256 arguments
+            drawn seed (injectStoredValue True 255 [tuple [uint 8 1]]) @?= Just [tuple [uint 8 255]]
+      , testCase "a struct counts as much as one number beside it" $ do
+          let made = many 1000 $ injectStoredValue True 300 [uint 256 1, tuple $ uint 256 <$> [1 .. 5]]
+          length [ () | Just [AbiUInt _ 300, _] <- made ] `isBetween` (430, 570)
+          -- and so does a struct inside it
+          let inner = many 1000 $ injectStoredValue True 300 [tuple [uint 256 1, tuple $ uint 256 <$> [1 .. 5]]]
+          length [ () | Just [AbiTuple vs] <- inner, V.take 1 vs == V.fromList [uint 256 300] ] `isBetween` (430, 570)
+      , testCase "a number beside arrays gets it by the same dice as before" $
+          forM_ [ arguments | arguments <- handlers, not $ any isStruct arguments, or [ size > 8 | AbiUInt size _ <- arguments ] ] $ \arguments ->
+            forM_ [1 .. 100] $ \seed ->
+              drawn seed ((,) <$> injectStoredValue True 300 arguments <*> getRandom)
+                @?= (drawn seed ((,) <$> injectStoredValue False 300 arguments <*> getRandom) :: (Maybe [AbiValue], Int))
+      , testCase "an array only when no number and no struct has room" $
+          forM_ [1 .. 50] $ \seed -> do
+            let goes arguments = drawn seed (injectStoredValue True 300 arguments)
+            goes [uint 256 1, fixed [1, 2], dynamic [1, 2], orders [[1]]] @?= Just [uint 256 300, fixed [1, 2], dynamic [1, 2], orders [[1]]]
+            goes [tuple [uint 256 1], dynamic [1]] @?= Just [tuple [uint 256 300], dynamic [1]]
+            goes [uint 8 1, tuple [uint 8 1], dynamic [1]] @?= Just [uint 8 1, tuple [uint 8 1], dynamic [300]]
+            goes [uint 8 1, fixed [1]] @?= Just [uint 8 1, fixed [300]]
+            assertBool "a long array" $ isNothing $ goes [dynamic [1 .. 9], fixed [1 .. 9]]
+      , testCase "no deeper, no wider and no more values than the limits" $
+          forM_ [1 .. 50] $ \seed -> do
+            let found arguments = isJust $ drawn seed $ injectStoredValue True 300 arguments
+                nested n = iterate (\v -> tuple [v]) (uint 256 1) !! n
+                bools n = replicate n $ AbiBool True
+                -- 1 + 32 * (1 + 8) values
+                many' = tuple $ replicate 32 $ AbiArray 8 AbiBoolType $ V.fromList $ bools 8
+            found [nested maxStoredDepth] @?= True
+            found [nested (maxStoredDepth + 1)] @?= False
+            found [tuple $ bools 31 <> [uint 256 1]] @?= True
+            found [tuple $ bools 32 <> [uint 256 1]] @?= False
+            found [tuple [uint 256 1, many']] @?= True
+            found [tuple [many', uint 256 1]] @?= False
+            -- but the next argument has its chance
+            found [many', uint 256 1] @?= True
+            case drawn seed $ injectStoredValue True 300 [tuple [dynamic [1 .. 9]]] of
+              Just [AbiTuple vs] | [AbiArrayDynamic _ ns] <- V.toList vs -> ns V.! 8 @?= uint 256 9
+              other -> assertFailure $ show other
+      , testProperty "one number with room changes, and no type" $
+          forAll (chooseInt (0, 3) >>= \n -> vectorOf n (typeOf 3 >>= valueOf)) $ \arguments ->
+            forAll (chooseInt (1, 1000000)) $ \seed ->
+              case drawn seed $ injectStoredValue True 300 arguments of
+                Nothing -> counterexample "there was room" $ any (hasRoom 300) arguments === False
+                Just changed -> conjoin
+                  [ map abiValueType changed === map abiValueType arguments
+                  , [ (size, new) | (AbiUInt _ old, AbiUInt size new) <- zip (concatMap leaves arguments) (concatMap leaves changed), old /= new ]
+                      `elem'` [[(128, 300)], [(256, 300)]]
+                  ]
+      ]
+
+  , testGroup "Settings"
+      [ testCase "both rules are off by default" $ do
+          defaultConfig.campaignConf.stored @?= StoredConf { inStructs = False, byWriteKind = False }
+          defaultStoredConf @?= defaultConfig.campaignConf.stored
+      , testCase "each has a name of its own in the config" $ do
+          forM_ [ ("stored: {}", (False, False)), ("stored: null", (False, False)), ("stored: {inStructs: true}", (True, False))
+                , ("stored: {byWriteKind: true}", (False, True)), ("stored: {inStructs: true, byWriteKind: true}", (True, True)) ] $ \(yaml, (inStructs, byWriteKind)) ->
+            case Y.decodeEither' yaml of
+              Right (conf :: EConfig) -> conf.campaignConf.stored @?= StoredConf { inStructs, byWriteKind }
+              Left e -> assertFailure $ show e
+          forM_ ["stored: {inStruct: true}", "stored: true", "stored: {inStructs: 1}"] $ \yaml ->
+            assertBool (show yaml) $ isLeft (Y.decodeEither' (yaml :: ByteString) :: Either Y.ParseException EConfig)
+      , testCase "only workers of deep kinds go by them" $
+          forM_ [minBound .. maxBound] $ \kind -> do
+            let rulesWith stored = rulesFor (defaultConfig.campaignConf { stored } :: CampaignConf) kind
+                off = rulesWith defaultStoredConf
+                on = rulesWith StoredConf { inStructs = True, byWriteKind = True }
+            (off.storedInStructs, off.storedByWriteKind) @?= (False, False)
+            on @?= if isDeep kind then off { storedInStructs = True, storedByWriteKind = True } else off
+            isDeep kind @?= kind `elem` [EchidnaDeep, MedusishDeep]
+      ]
+
   , testGroup "Shrinking"
       [ testCase "each element of an array of a fixed length by its own coin" $ do
           let shrunk = [ V.toList vs | AbiArray _ _ vs <- many 1000 $ shrinkAbiValue $ fixed [big, big] ]
@@ -75,6 +173,8 @@ storedNumbersTests = testGroup "Stored numbers"
   staysAlone = \case
     [a, b] -> a == uint 256 big && b /= a
     _ -> False
+  isStruct = \case AbiTuple _ -> True; _ -> False
+  given `elem'` wanted = counterexample (show given) $ given `elem` wanted
 
 -- | More than any number that 'getRandom' gives, so every new call gets a value.
 always :: Double
@@ -99,16 +199,56 @@ dynamic ns = AbiArrayDynamic (AbiUIntType 256) $ V.fromList $ uint 256 <$> ns
 tuple :: [AbiValue] -> AbiValue
 tuple = AbiTuple . V.fromList
 
+-- | An array of structs with these numbers
+orders :: [[Integer]] -> AbiValue
+orders = \case
+  [] -> AbiArrayDynamic (AbiTupleType mempty) mempty
+  order : others -> AbiArrayDynamic (abiValueType $ struct order) $ V.fromList $ struct <$> order : others
+  where struct = tuple . map (uint 256)
+
+-- | All values that are no struct and no array, in order
+leaves :: AbiValue -> [AbiValue]
+leaves = \case
+  AbiTuple vs -> concatMap leaves vs
+  AbiArray _ _ vs -> concatMap leaves vs
+  AbiArrayDynamic _ vs -> concatMap leaves vs
+  value -> [value]
+
+-- | Whether a number in it has room, without the limits of 'injectStoredValue'
+hasRoom :: Integer -> AbiValue -> Bool
+hasRoom n value = or [ n < 2 ^ size | AbiUInt size _ <- leaves value ]
+
+-- | So small that no limit of 'injectStoredValue' is met
+typeOf :: Int -> Gen AbiType
+typeOf depth = oneof $ simple : [ inside | depth > 0, inside <- [fixedOf, dynamicOf, structOf] ]
+  where
+  simple = elements [AbiUIntType 8, AbiUIntType 128, AbiUIntType 256, AbiBoolType]
+  fixedOf = AbiArrayType <$> chooseInt (1, 3) <*> typeOf (depth - 1)
+  dynamicOf = AbiArrayDynamicType <$> typeOf (depth - 1)
+  structOf = chooseInt (0, 3) >>= \n -> AbiTupleType . V.fromList <$> vectorOf n (typeOf (depth - 1))
+
+valueOf :: AbiType -> Gen AbiValue
+valueOf = \case
+  AbiUIntType size -> uint size . toInteger <$> chooseInt (0, 255)
+  AbiArrayType n t -> AbiArray n t . V.fromList <$> vectorOf n (valueOf t)
+  AbiArrayDynamicType t -> chooseInt (0, 3) >>= \n -> AbiArrayDynamic t . V.fromList <$> vectorOf n (valueOf t)
+  AbiTupleType ts -> AbiTuple <$> traverse valueOf ts
+  _ -> AbiBool <$> elements [False, True]
+
 txOf :: [AbiValue] -> Tx
 txOf arguments = basicTx "f" arguments 0x10000 0x20000 1000000 (0, 0)
 
 -- | A new call of a worker with this share of 'storedShare', with and without
 -- @activeContracts@, that remembers these values.
 injected :: Double -> Bool -> [W256] -> [AbiValue] -> Rand StdGen Tx
-injected storedShare activeContracts storedValues arguments = evalStateT (withStoredValue $ txOf arguments) worker
+injected = injectedBy id
+
+-- | The same with a change of the rules
+injectedBy :: (Rules -> Rules) -> Double -> Bool -> [W256] -> [AbiValue] -> Rand StdGen Tx
+injectedBy change storedShare activeContracts storedValues arguments = evalStateT (withStoredValue $ txOf arguments) worker
   where
   worker = initialWorkerState { rules, genDict, storedValues } :: WorkerState
-  rules = (rulesOf EchidnaDeep) { storedShare } :: Rules
+  rules = change (rulesOf EchidnaDeep) { storedShare } :: Rules
   genDict = emptyDict { activeContracts } :: GenDict
 
 -- | Around the 50 values that are drawn more often, and around the limit

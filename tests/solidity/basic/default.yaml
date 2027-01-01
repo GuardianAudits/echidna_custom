@@ -246,6 +246,10 @@ foundryKeepsTimeOfReverts: true
 #where foundry workers play their sequences: fast for whole ones in Rust, step for each
 #call by itself, both for both and a comparison. See docs/cores.md
 foundryRuns: fast
+#experimental rules for numbers remembered from storage (deep kinds only; both off by default)
+stored:
+  inStructs: false
+  byWriteKind: false
 # share coverage and breaks with other Echidna processes, see docs/cluster.md. Off when null
 cluster: null
 # cluster:

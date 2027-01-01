@@ -681,11 +681,12 @@ maxStored = 200
 
 -- | Put a value that stands in the storage into a new call right before it runs, now and
 -- then: some calls need a number that an earlier one worked out, and no event or returned
--- value tells it. One unsigned argument that has room for the value gets it. Other
--- workers than those with the rule throw no dice for it.
+-- value tells it. One place that has room for the value gets it, see 'injectStoredValue'.
+-- Other workers than those with the rule throw no dice for it.
 withStoredValue :: (MonadRandom m, MonadState WorkerState m) => Tx -> m Tx
 withStoredValue tx = do
   share <- gets (.rules.storedShare)
+  inStructs <- gets (.rules.storedInStructs)
   values <- gets (.storedValues)
   activeOn <- gets (.genDict.activeContracts)
   case tx.call of
@@ -706,27 +707,129 @@ withStoredValue tx = do
               pure $ if v1 >= v2 then v1 - v2 else v2 - v1
             _ -> pure v1
           else pure v1
-        let places = [ (place, size) | (place, AbiUInt size _) <- zip [0 ..] arguments, size == 256 || value < 2 ^ size ]
-        if not (null places) then do
-          (place, size) <- (places !!) <$> getRandomR (0, length places - 1)
-          let changed = [ if at == place then AbiUInt size (fromIntegral value) else argument | (at, argument) <- zip [0 :: Int ..] arguments ]
-          pure (tx { call = SolCall (name, changed) } :: Tx)
-        else do
-          let arrPlaces =
-                [ (place, idx, size)
-                | (place, AbiArray len _ vs) <- zip [0 ..] arguments
-                , len <= 8
-                , (idx, AbiUInt size _) <- zip [0 ..] (V.toList vs)
-                , size == 256 || value < 2 ^ size
-                ]
-          if null arrPlaces then pure tx else do
-            (place, idx, size) <- (arrPlaces !!) <$> getRandomR (0, length arrPlaces - 1)
-            let upd (at, AbiArray len ty vs) | at == place =
-                  AbiArray len ty (vs V.// [(idx, AbiUInt size (fromIntegral value))])
-                upd (_, arg) = arg
-                changed = map upd (zip [0 :: Int ..] arguments)
-            pure (tx { call = SolCall (name, changed) } :: Tx)
+        maybe tx (\changed -> tx { call = SolCall (name, changed) } :: Tx) <$> injectStoredValue inStructs value arguments
     _ -> pure tx
+
+-- | The arguments with this value in one place that has room for it, or 'Nothing' when none has.
+--
+-- Without structs that is one of the unsigned arguments, or if there is none an element of an
+-- array with a fixed length of at most 8.
+--
+-- With structs (the flag) one argument is drawn first, a number or a struct that has room
+-- somewhere, then a part of it, and so on down to a number. So a struct with many fields
+-- counts as much as one plain number beside it. As before an array is only taken when there
+-- is no such argument, now also one with a length of its own.
+injectStoredValue :: MonadRandom m => Bool -> W256 -> [AbiValue] -> m (Maybe [AbiValue])
+injectStoredValue False value arguments
+  | not (null single) = do
+      place <- pick single
+      pure $ Just [ if at == place then filled argument else argument | (at, argument) <- zip [0 ..] arguments ]
+  | not (null elements) = do
+      (place, index) <- pick elements
+      pure $ Just [ if at == place then filledAt index argument else argument | (at, argument) <- zip [0 ..] arguments ]
+  | otherwise = pure Nothing
+  where
+  single = [ place | (place, AbiUInt size _) <- zip [0 :: Int ..] arguments, fitsUInt size value ]
+  elements =
+    [ (place, index)
+    | (place, AbiArray len _ vs) <- zip [0 :: Int ..] arguments
+    , len <= maxStoredInArray
+    , (index, AbiUInt size _) <- zip [0 :: Int ..] (V.toList vs)
+    , fitsUInt size value
+    ]
+  filled = \case
+    AbiUInt size _ -> AbiUInt size (fromIntegral value)
+    other -> other
+  filledAt index = \case
+    AbiArray len t vs -> AbiArray len t $ V.imap (\at v -> if at == index then filled v else v) vs
+    other -> other
+injectStoredValue True value arguments
+  | not (null plain) = into plain
+  | not (null arrays) = into arrays
+  | otherwise = pure Nothing
+  where
+  plain = withRoom $ \case AbiUInt _ _ -> True; AbiTuple _ -> True; _ -> False
+  arrays = withRoom $ \case
+    AbiArray len _ _ -> len <= maxStoredInArray
+    AbiArrayDynamic _ vs -> V.length vs <= maxStoredInArray
+    _ -> False
+  -- each argument has all nodes for itself: a big one does not hide those after it
+  withRoom wanted =
+    [ place | (place, argument) <- zip [0 :: Int ..] arguments, wanted argument
+    , fst $ lookForRoom value maxStoredDepth maxStoredNodes argument ]
+  into places = do
+    place <- pick places
+    Just <$> mapM (\(at, argument) -> if at == place then descend maxStoredDepth argument else pure argument) (zip [0 ..] arguments)
+  descend depth node = case node of
+    AbiUInt size _       -> pure $ AbiUInt size (fromIntegral value)
+    AbiTuple vs          -> AbiTuple <$> within (depth - 1) (partsOf node) vs
+    AbiArray len t vs    -> AbiArray len t <$> within (depth - 1) (partsOf node) vs
+    AbiArrayDynamic t vs -> AbiArrayDynamic t <$> within (depth - 1) (partsOf node) vs
+    _                    -> pure node
+  within depth parts vs = case partsWithRoom value depth parts of
+    -- never so here: 'lookForRoom' found a place among these parts, with one node less for them
+    [] -> pure vs
+    places -> do
+      place <- pick places
+      V.imapM (\at v -> if at == place then descend depth v else pure v) vs
+
+-- | One of these, which must not be none.
+pick :: MonadRandom m => [a] -> m a
+pick xs = (xs !!) <$> getRandomR (0, length xs - 1)
+
+-- | Whether an unsigned number of so many bits can be this value. A bigger one is never cut,
+-- or a small argument that selects something would get meaningless numbers.
+fitsUInt :: Int -> W256 -> Bool
+fitsUInt size value = size >= 256 || (size > 0 && value < 2 ^ size)
+
+-- | So many structs and arrays can be around a number that gets a stored value
+maxStoredDepth :: Int
+maxStoredDepth = 4
+
+-- | So many values, with structs and arrays, are looked at in one argument. The other limits
+-- alone would allow 65,536 numbers.
+maxStoredNodes :: Int
+maxStoredNodes = 256
+
+maxStoredInTuple :: Int
+maxStoredInTuple = 32
+
+maxStoredInArray :: Int
+maxStoredInArray = 8
+
+-- | The parts of a struct or an array that can get a stored value
+partsOf :: AbiValue -> [AbiValue]
+partsOf = \case
+  AbiTuple vs          -> V.toList $ V.take maxStoredInTuple vs
+  AbiArray _ _ vs      -> V.toList $ V.take maxStoredInArray vs
+  AbiArrayDynamic _ vs -> V.toList $ V.take maxStoredInArray vs
+  _                    -> []
+
+-- | Whether a number in this value has room for the first argument, and how many nodes are
+-- left. It may look at so many, and into so many structs and arrays inside each other.
+lookForRoom :: W256 -> Int -> Int -> AbiValue -> (Bool, Int)
+lookForRoom value = look
+  where
+  look depth nodes node
+    | nodes <= 0 = (False, 0)
+    | AbiUInt size _ <- node = (fitsUInt size value, nodes - 1)
+    | depth <= 0 = (False, nodes - 1)
+    | otherwise = anyOf (depth - 1) (nodes - 1) (partsOf node)
+  anyOf _ nodes [] = (False, nodes)
+  anyOf depth nodes (part : parts) = case look depth nodes part of
+    (False, left) -> anyOf depth left parts
+    found -> found
+
+-- | Which of these parts have room, as far as the nodes for all of them together go.
+partsWithRoom :: W256 -> Int -> [AbiValue] -> [Int]
+partsWithRoom value depth = go maxStoredNodes . zip [0 ..]
+  where
+  go _ [] = []
+  go nodes ((at, part) : parts)
+    | nodes <= 0 = []
+    | otherwise = case lookForRoom value depth nodes part of
+        (True, left) -> at : go left parts
+        (False, left) -> go left parts
 
 -- | Let the workers of 'isDeep' kinds begin at the state that these calls led to from setUp
 -- on, the first of them by this way through the pool.

@@ -12,6 +12,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * A fuzz worker that crashes starts again, with what it had counted so far. **It goes on with a new seed**, because the same choices could lead to the same crash: after a restart the same `seed` does not repeat the campaign. Each worker has a budget of restarts that fills again with time, so a long campaign does not use it up. The campaign stops with an error when half of the fuzz workers are dead, or all of one kind in `cores`. The status line and the JSON output have the number of restarts
 * `echidna --evm2-selftest` shows that a panic of the evm2 engine is caught in this very program. The release workflow runs it on the program of every platform before the upload
 * A workflow, `distro-ci.yml`, runs the Rust tests and compares the copied files with Foundry, for pull requests and before every release, with the Rust version of the release builds
+* `stored: {inStructs: true}` lets `-deep` workers put the numbers that they remember from the storage also into fields of structs, into arrays inside them, and into arrays with a length of their own. It is off by default, until it has been measured. See [docs/cores.md](docs/cores.md)
 
 ### Fixed
 

@@ -137,6 +137,12 @@ data Rules = Rules
   , storedShare :: !Double
     -- ^ The share of new calls that get a value which stands in the storage, see
     -- 'Echidna.Execution.withStoredValue'. Neither Echidna nor Medusa has this.
+  , storedInStructs :: !Bool
+    -- ^ Whether such a value also goes into fields of structs and into dynamic arrays, see
+    -- 'Echidna.Execution.injectStoredValue'. Only 'isDeep' kinds can have it, by the config
+  , storedByWriteKind :: !Bool
+    -- ^ Whether a slot that is overwritten counts for more than one that was zero before.
+    -- The same kinds can have it
   , addressShare :: !(Maybe Float)
     -- ^ With 'EchidnaValues' the least share of address arguments that take a known address,
     -- if it is not that of all types, @dictFreq@
@@ -158,6 +164,8 @@ rulesOf Echidna = Rules
   , endAtFailure = False
   , pruneEvery = Nothing
   , storedShare = 0
+  , storedInStructs = False
+  , storedByWriteKind = False
   , addressShare = Nothing
   }
 -- Without a share of its own it would only begin where its own sequences did, never at
@@ -179,6 +187,8 @@ rulesOf Medusish = Rules
   , endAtFailure = True       -- fuzzing/fuzzer_worker.go:409
   , pruneEvery = Just 5       -- fuzzing/config/config_defaults.go:48
   , storedShare = 0
+  , storedInStructs = False
+  , storedByWriteKind = False
   , addressShare = Nothing    -- its values have a share of their own, 'Echidna.ABI.medusaValue'
   }
 -- The corpus has only the calls after a start. The pruner runs them after setUp, where

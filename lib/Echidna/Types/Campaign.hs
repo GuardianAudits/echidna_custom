@@ -19,6 +19,7 @@ import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany,
 import Echidna.Types.Engine (Engine)
 import Echidna.Types.SavedState (Beginning)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
+import Echidna.Types.Stored (StoredConf(..))
 import Echidna.Types.Tx (TxResult(..))
 
 -- | Maximum number of functions that can be sampled simultaneously.
@@ -236,6 +237,8 @@ data CampaignConf = CampaignConf
     -- many milliseconds a 'Foundry' worker plays there before it looks here again
   , foundryRuns :: FoundryRuns
     -- ^ Where the runs of 'Foundry' workers are played
+  , stored :: !StoredConf
+    -- ^ What is not a default yet of how 'isDeep' kinds use the numbers in the storage
   }
 
 -- | What the core of a foundry worker says about itself.
@@ -391,11 +394,15 @@ fillsDictionary worker = worker.core /= Foundry
 -- | The rules of a fuzz worker.
 rulesFor :: CampaignConf -> CoreKind -> Rules
 rulesFor conf = \case
+  Echidna -> rulesOf Echidna
+  EchidnaDeep -> withStored $ rulesOf EchidnaDeep
   Medusish -> conf.medusishRules
-  MedusishDeep -> conf.medusishRules { pruneEvery = own.pruneEvery, storedShare = own.storedShare }
+  MedusishDeep -> withStored $ conf.medusishRules { pruneEvery = own.pruneEvery, storedShare = own.storedShare }
   Foundry -> (rulesOf Foundry) { invariants = Just conf.foundryCheckInterval }
-  kind -> rulesOf kind
-  where own = rulesOf MedusishDeep
+  where
+  own = rulesOf MedusishDeep
+  -- the other kinds never get these, whatever the config says
+  withStored rules = rules { storedInStructs = conf.stored.inStructs, storedByWriteKind = conf.stored.byWriteKind }
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,
