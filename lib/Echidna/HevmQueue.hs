@@ -10,7 +10,8 @@ module Echidna.HevmQueue
   , testsWithSecond
   , isShortenedLater
   , hasWaiting
-  , hasConfirmations
+  , bumpWake
+  , bumpWakeIO
   , noteWaiting
   , waitingFolder
   ) where
@@ -50,8 +51,8 @@ later env kind failure run = case env.hevmQueue of
     Nothing -> do
       fits <- atomically $ do
         fits <- null <$> readTVar queue.waiting
-        fits <$ when fits (modifyTVar' queue.waiting (|> run))
-      unless fits run
+        fits <$ when fits (modifyTVar' queue.waiting (|> run) >> bumpWake queue)
+      unless fits $ run >> bumpWakeIO env
   _ -> run
   where
   failed queue ref file txs = do
@@ -70,17 +71,20 @@ later env kind failure run = case env.hevmQueue of
       Nothing -> do
         writeTVar queue.unsure $ Unsure { ref, txs, second = Nothing } : tests
         modifyTVar' queue.waiting (|> job)
+        bumpWake queue
         pure False
       -- the same sequence again: its file is the one that is needed
       Just known | txs `elem` known.txs : maybe [] (\second -> [second.txs]) known.second -> pure False
       Just known | isNothing known.second -> do
         writeTVar queue.unsure $ known { second = Just Second { txs, run = job, forget } } : filter ((/= ref) . (.ref)) tests
+        bumpWake queue
         pure False
       _ -> pure True
     when unneeded forget
   -- hevm has run a sequence of this test. If it refused it, the second one is
   -- next, behind those that wait. Otherwise nobody needs that one.
   next queue ref test = do
+    bumpWake queue
     tests <- readTVar queue.unsure
     let others = filter ((/= ref) . (.ref)) tests
     case (test.state, find ((== ref) . (.ref)) tests >>= (.second)) of
@@ -119,16 +123,17 @@ isShortenedLater env test = isJust env.hevmQueue && not (isOptimizationTest test
 
 -- | Whether something waits for hevm, or a thread is at that or shortens a sequence.
 hasWaiting :: Env -> IO Bool
-hasWaiting = anyWaitingOr (.underWay)
-
--- | The same without the threads that shorten.
-hasConfirmations :: Env -> IO Bool
-hasConfirmations = anyWaitingOr (.confirming)
-
-anyWaitingOr :: (HevmQueue -> TVar Int) -> Env -> IO Bool
-anyWaitingOr threads env = case env.hevmQueue of
+hasWaiting env = case env.hevmQueue of
   Nothing -> pure False
-  Just queue -> atomically $ (\jobs n -> not (null jobs) || n > 0) <$> readTVar queue.waiting <*> readTVar (threads queue)
+  Just queue -> atomically $ (\jobs n -> not (null jobs) || n > 0) <$> readTVar queue.waiting <*> readTVar queue.underWay
+
+-- | Let the threads that wait look again. In the same step as the change that they have to see,
+-- or after it, never before.
+bumpWake :: HevmQueue -> STM ()
+bumpWake queue = modifyTVar' queue.wake (+ 1)
+
+bumpWakeIO :: Env -> IO ()
+bumpWakeIO env = forM_ env.hevmQueue $ atomically . bumpWake
 
 -- | At the end, or when the program is stopped: say where the failures are that hevm has not seen.
 noteWaiting :: Env -> IO ()

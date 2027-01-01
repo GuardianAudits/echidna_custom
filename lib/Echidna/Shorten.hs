@@ -20,7 +20,7 @@ module Echidna.Shorten
   , candidate
   ) where
 
-import Control.Concurrent (forkIO, killThread, newMVar, threadDelay)
+import Control.Concurrent (forkIO, killThread, newMVar)
 import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Monad (foldM, forM, forM_, forever, unless, void, when)
@@ -42,7 +42,7 @@ import UnliftIO.Exception (bracket, bracket_, finally, mask, onException, tryAny
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Evm2 (dropMachine)
-import Echidna.HevmQueue (hasConfirmations, hasWaiting, isShortenedLater)
+import Echidna.HevmQueue (bumpWake, hasWaiting, isShortenedLater)
 import Echidna.Minimize.Replay (execFast, newQueriesWithFFI, privateEnv)
 import Echidna.Onchain (showError)
 import Echidna.Shrink (removeReverts, replaceByNoCall, shrinkTestWith, tidy)
@@ -72,8 +72,19 @@ withThreads env0 vm
       pure (env, mapM_ killThread threads)
   where
   work env queue shortens = forever $ do
+    seen <- readTVarIO queue.wake
     did <- workOnce shortens env vm queue
-    unless did $ threadDelay 100_000
+    unless did $ waitForWork shortens queue seen
+
+-- | Wait until something waits for hevm. A thread that shortens also goes on when 'wake' is
+-- not this number any more. It has to be read before the thread looks for work: what comes
+-- while it looks is not missed then.
+waitForWork :: Bool -> HevmQueue -> Word64 -> IO ()
+waitForWork shortens queue seen = atomically $ do
+  nothing <- null <$> readTVar queue.waiting
+  when nothing $ do
+    asBefore <- if shortens then (== seen) <$> readTVar queue.wake else pure True
+    when asBefore retry
 
 -- | Let hevm run the next thing that waits for it. When nothing does, make one attempt to
 -- shorten a sequence, if this thread does that. 'False' when there was nothing to do.
@@ -108,9 +119,10 @@ runWaiting env queue = do
       Nothing -> pure False
       Just job -> do
         restore (tryAny job >>= either complain pure)
-          `onException` atomically (modifyTVar' queue.waiting (job :<|) >> count (-1))
-        True <$ atomically (count (-1))
+          `onException` atomically (modifyTVar' queue.waiting (job :<|) >> ended)
+        True <$ atomically ended
   where
+  ended = count (-1) >> bumpWake queue
   count n = modifyTVar' queue.underWay (+ n) >> modifyTVar' queue.confirming (+ n)
   complain e = pushCampaignEvent env $ Failure $ "hevm could not check a sequence: " <> showError env e
 
@@ -118,13 +130,16 @@ runWaiting env queue = do
 -- with the last one.
 markWorkerFinished :: Env -> Int -> IO ()
 markWorkerFinished env workerId = forM_ env.hevmQueue $ \queue ->
-  atomically $ modifyTVar' queue.finished (Set.insert workerId)
+  atomically $ modifyTVar' queue.finished (Set.insert workerId) >> bumpWake queue
 
 -- | Whether no worker fuzzes any more. Always so without a queue.
 allFuzzersDone :: Env -> IO Bool
 allFuzzersDone env = case env.hevmQueue of
   Nothing -> pure True
-  Just queue -> (>= getNFuzzWorkers env.cfg.campaignConf) . Set.size <$> readTVarIO queue.finished
+  Just queue -> atomically $ allFinished env queue
+
+allFinished :: Env -> HevmQueue -> STM Bool
+allFinished env queue = (>= getNFuzzWorkers env.cfg.campaignConf) . Set.size <$> readTVar queue.finished
 
 -- | When to stop, on the clock of 'getMonotonicTimeNSec'. Nothing: never.
 type Deadline = Maybe Word64
@@ -170,6 +185,8 @@ waitUntilDoneFor workerId limit campaignEnv vm = do
       deadlineIn limit >>= help env queue
   where
   help env queue ownDeadline = do
+    -- before anything is looked at, see 'waitForWork'
+    seen <- readTVarIO queue.wake
     -- another worker can have found a failure since
     ran <- runWaiting env queue
     if ran then help env queue ownDeadline else do
@@ -186,10 +203,19 @@ waitUntilDoneFor workerId limit campaignEnv vm = do
              left <- microsLeft deadline
              if | left /= 0 -> do
                     did <- beforeDeadline deadline $ shortenOne env vm queue
-                    when (did == Just False) $ void $ beforeDeadline deadline $ threadDelay 100_000
+                    -- other threads have what is left
+                    when (did == Just False) $ void $ beforeDeadline deadline $ waitForNews env queue seen lastOnes
                     help env queue ownDeadline
                 | lastOnes -> stop env queue
                 | otherwise -> summarise env
+
+  -- until something waits for hevm, 'wake' goes up, or the last worker stops fuzzing: then
+  -- there is another deadline
+  waitForNews env queue seen lastOnes = atomically $ do
+    nothing <- null <$> readTVar queue.waiting
+    now <- readTVar queue.wake
+    allStopped <- allFinished env queue
+    when (nothing && now == seen && allStopped == lastOnes) retry
 
   -- other threads can still be at a failure, and the campaign must not end before them
   stop env queue = confirmAll env queue >> stopShortening env queue
@@ -204,12 +230,14 @@ waitUntilDoneFor workerId limit campaignEnv vm = do
 -- | Help hevm until nothing waits for it. Nothing ends this early.
 confirmAll :: Env -> HevmQueue -> IO ()
 confirmAll env queue = do
-  waits <- hasConfirmations env
-  when waits $ do
-    ran <- runWaiting env queue
+  ran <- runWaiting env queue
+  more <- if ran then pure True else atomically $ do
+    nothing <- null <$> readTVar queue.waiting
+    others <- readTVar queue.confirming
     -- other threads are at the last ones, and after these more can wait
-    unless ran $ threadDelay 50_000
-    confirmAll env queue
+    when (nothing && others > 0) retry
+    pure $ not nothing
+  when more $ confirmAll env queue
 
 -- | With a machine for replays that no other thread uses. They would take turns at a common
 -- one, and send it another state for every call.
@@ -263,6 +291,8 @@ stopShortening env queue = do
           Nothing -> summary failed lost
           Just other -> summary (max failed other.total) (max lost (other.total - other.shortened))
     in (Just now, ())
+  -- now the others can see that it is over, and how it ended
+  atomically $ bumpWake queue
   summarise env
   where summary total lost = ShrinkSummary { shortened = total - lost, total, timedOut = True }
 
@@ -287,8 +317,10 @@ claimTest queue places = atomically $ do
       writeTVar queue.claimed $! Set.insert place taken
       pure (Just place)
 
+-- | Another thread can have this test now. What changed in it was written before, so those
+-- that wait see that too.
 releaseTest :: HevmQueue -> Int -> IO ()
-releaseTest queue place = atomically $ modifyTVar' queue.claimed (Set.delete place)
+releaseTest queue place = atomically $ modifyTVar' queue.claimed (Set.delete place) >> bumpWake queue
 
 -- | Do something with the test that 'claimTest' gives. However it ends, others can have the
 -- test again after it.
@@ -303,7 +335,8 @@ replaceUnfinished ref after = atomicModifyIORef' ref $ \now -> case now.state of
   _ -> (now, ())
 
 -- | One attempt for the test that had the fewest, of those that no other thread has.
--- 'False' when there is none.
+-- 'False' when there is none, and then nobody is woken: threads without work would keep each
+-- other awake. Else 'releaseTest' does it at the end, after the last change of test and counts.
 shortenOne :: Env -> VM Concrete -> HevmQueue -> IO Bool
 shortenOne env vm queue = do
   tests <- sortOn (\(_, _, _, tries) -> tries) <$> toShorten env

@@ -2,11 +2,11 @@
 module Tests.Shorten (shortenTests) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently, forConcurrently)
+import Control.Concurrent.Async (concurrently, forConcurrently, poll, wait, withAsync)
 import Control.Concurrent.MVar (withMVar)
 import Control.Concurrent.STM (atomically, dupTChan, modifyTVar', readTVarIO)
 import Control.Exception (ErrorCall(..), throwIO, try)
-import Control.Monad (forM, forM_, replicateM_, void, when)
+import Control.Monad (forM, forM_, replicateM, replicateM_, void, when)
 import Control.Monad.Reader (runReaderT)
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as BL
@@ -152,6 +152,26 @@ shortenTests = testGroup "Shortening at the end of a campaign"
       runWaiting env queue >>= (@?= True)
       readIORef timesRef >>= (@?= 2)
       runWaiting env queue >>= (@?= False)
+  , testCase "who waits for a test of another thread goes on as soon as that is done with it" $ do
+      (env, vm, queue, ref, _) <- withFailure
+      failed <- readIORef ref
+      let places = [0 .. length env.testRefs - 1]
+      took <- replicateM 3 $ do
+        writeIORef ref failed
+        forM_ places $ \place -> claimTest queue [place] >>= (@?= Just place)
+        withAsync (waitUntilDoneWith (Just 5) env vm) $ \helper -> do
+          threadDelay 20_000
+          isNothing <$> poll helper >>= assertBool "it did not wait"
+          writeIORef ref (failed { state = Solved } :: EchidnaTest)
+          began <- getMonotonicTimeNSec
+          mapM_ (releaseTest queue) places
+          (_, summary) <- inTime $ wait helper
+          ended <- getMonotonicTimeNSec
+          summary @?= ShrinkSummary { shortened = 1, total = 1, timedOut = False }
+          pure $ (ended - began) `div` 1_000_000
+      -- a look every 100 ms would come some 80 ms later, each time. The fastest counts: a busy
+      -- machine can hold up one of them
+      assertBool ("it took " <> show took <> " ms") $ minimum took < 50
   , testCase "hevm runs no more than two at once" $ do
       (env, vm, queue, _, _) <- withFailureIn Hevm $ \conf -> conf { workers = Just 4, shrinkLimit = 0 }
       runningRef <- newIORef (0 :: Int)

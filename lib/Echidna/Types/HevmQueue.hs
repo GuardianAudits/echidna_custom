@@ -39,6 +39,10 @@ data HevmQueue = HevmQueue
     -- 'finished', and @Just Nothing@ when it has no end
   , hevmSlots :: QSem
     -- ^ So many threads can run a whole sequence in hevm at once. Each keeps all of its states
+  , wake :: TVar Word64
+    -- ^ Goes up with everything that can give a waiting thread something to do, or end its
+    -- wait: the tests are no 'TVar's. Who finds nothing to do waits until this is another
+    -- number than before it looked, see 'Echidna.HevmQueue.bumpWake'
   }
 
 -- | How many of the failed tests have a sequence with which the shortening was done.
@@ -78,9 +82,10 @@ newHevmQueue = do
   finished <- newTVarIO mempty
   campaignDeadline <- newTVarIO Nothing
   hevmSlots <- newQSem 2
+  wake <- newTVarIO 0
   pure HevmQueue
     { waiting, underWay, confirming, unsure, shortening, claimed, cutShort, shrinkSummary
-    , finished, campaignDeadline, hevmSlots }
+    , finished, campaignDeadline, hevmSlots, wake }
 
 -- | A failing sequence that is being made shorter. evm2 says that it still fails.
 data Shortening = Shortening
