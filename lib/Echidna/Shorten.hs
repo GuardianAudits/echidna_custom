@@ -48,6 +48,7 @@ import Echidna.Minimize.Replay (execFast, newQueriesWithFFI, privateEnv)
 import Echidna.Onchain (showError)
 import Echidna.Shrink (removeReverts, replaceByNoCall, shrinkTestWith, tidy)
 import Echidna.Test (checkETest, compactVMForReport, getResultFromVM)
+import Echidna.Types (ExecException)
 import Echidna.Types.Campaign (CampaignConf(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..))
@@ -144,7 +145,8 @@ runWaiting env queue = do
 -- first one would end them, and no failure would be confirmed any more.
 noteFailed :: Env -> String -> SomeException -> IO ()
 noteFailed env place e
-  | isJust (fromException @Evm2Error e) = pushCampaignEvent env $ Failure $ place <> ": " <> showError env e
+  | isJust (fromException @Evm2Error e) || isJust (fromException @ExecException e) =
+      pushCampaignEvent env $ Failure $ place <> ": " <> showError env e
   | otherwise = noteUnexpectedError env place e
 
 -- | This fuzz worker does not fuzz any more, or stays dead. The time to shorten begins for all
@@ -375,8 +377,8 @@ shortenOne env vm queue = do
     now <- Map.findWithDefault begin place <$> readIORef queue.shortening
     tryAny (attempt env vm test now) >>= \case
       Left e -> do
-        noteFailed env "shortening failed" e
         finish ref test
+        noteFailed env "shortening failed" e
       Right (next, simplest) -> do
         let ends = simplest || not (hasTriesLeft env (tries + 1))
         changeShortening $ Map.insert place next

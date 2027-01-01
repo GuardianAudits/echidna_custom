@@ -27,7 +27,7 @@ import Tests.Minimize (minimizeTests)
 import Tests.Onchain (onchainTests)
 import Tests.Optimization (optimizationTests)
 import Tests.Overflow (overflowTests)
-import Tests.Phase4 (phase4Tests)
+import Tests.Diagnostics (diagnosticsTests)
 import Tests.Research (researchTests)
 import Tests.Sample (sampleTests)
 import Tests.SavedState (savedStateTests)
@@ -80,6 +80,6 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
            , clusterTests
            , launchTests
            , supervisionTests
-           , phase4Tests
+           , diagnosticsTests
            , symbolicTests
            ]

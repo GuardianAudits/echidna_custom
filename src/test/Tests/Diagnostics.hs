@@ -1,6 +1,6 @@
 -- | What Echidna says about itself while it runs: errors that nobody expected, waits for an
 -- RPC, and lines of the log that come as events. None of it needs a compiler or evm2.
-module Tests.Phase4 (phase4Tests) where
+module Tests.Diagnostics (diagnosticsTests) where
 
 import Control.Concurrent.STM (TChan, atomically, modifyTVar', readTVarIO, tryReadTChan)
 import Control.Exception (AsyncException(..), ErrorCall(..), IOException, SomeException, throwIO, toException, try)
@@ -27,8 +27,8 @@ import Echidna.UI.Report (ppRpcWaits)
 import Echidna.Unconfirmed (Dispute(..), Run(..), keep)
 import Echidna.Worker (subscribeEvents)
 
-phase4Tests :: TestTree
-phase4Tests = testGroup "Diagnostics"
+diagnosticsTests :: TestTree
+diagnosticsTests = testGroup "Diagnostics"
   [ testGroup "errors that nobody expected"
       [ testCase "the class is the name of the type" $ do
           failedRead <- try (throwIO $ userError "no such file") >>= \case

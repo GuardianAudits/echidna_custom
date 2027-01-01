@@ -92,10 +92,10 @@ jobs:
             wanted=$VERSION; if [ "$program" = echidna ]; then wanted="$VERSION with evm2"; fi
             [[ "$out" == *" $wanted" ]] || { echo "not version $wanted" >&2; exit 1; }
           done
-          # a panic in the engine has to unwind in this binary too, which GHC linked
+          # a panic in the engine has to unwind in this binary too, which GHC linked, and the wire version must match
           selftest=$("./redistributable/bin/echidna" --evm2-selftest)
           echo "$selftest"
-          [[ "$selftest" == *"panic caught"* ]] || { echo "evm2 unwind selftest failed" >&2; exit 1; }
+          [[ "$selftest" == *"panic caught, same wire version"* ]] || { echo "evm2 unwind/version selftest failed" >&2; exit 1; }
           tar -czf "$NAME-$VERSION-$TUPLE.tar.gz" -C ./redistributable/bin/ echidna echidna-hub
         env:
           NIX_SYSTEM: ${{ matrix.system }}

@@ -229,9 +229,9 @@ data Env = Env
   -- | The extra slot used for deployment-time coverage, outside any agent.
   , deploymentSlot :: CovSlot
 
-  -- === Corpora and the pool of saved states. Written by 'Echidna.Execution'; 'Echidna.Prune'
-  -- and 'Echidna.MCP' change the corpora too, 'Echidna.Agent.Fuzzer' and 'Echidna.UI' the
-  -- state of the replay.
+  -- === Corpora and the pool of saved states. Written by 'Echidna.Execution' and 'Echidna.Feedback';
+  -- 'Echidna.Prune' and 'Echidna.MCP' change the corpora too, 'Echidna.Agent.Fuzzer' and 'Echidna.UI'
+  -- the state of the replay.
   , corpusRef :: IORef Corpus
     -- ^ of the 'Echidna' workers and of everything that is not a fuzz worker
   , otherCorpora :: Map CoreKind (IORef Corpus)
@@ -244,7 +244,7 @@ data Env = Env
     -- ^ While the start corpus is replayed: the calls of what was kept, see
     -- 'Echidna.Execution.shareCalls'
 
-  -- === Feedback and interactions. Written by 'Echidna.Execution'.
+  -- === Feedback and interactions. Written by 'Echidna.Execution' and 'Echidna.Feedback'.
   , strategies :: !(Map CoreKind Strategy)
     -- ^ What the feedback of the campaign means for each kind of worker, made once. Read it with
     -- 'strategyOf'
