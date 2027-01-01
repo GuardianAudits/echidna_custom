@@ -52,7 +52,7 @@ cores: [echidna-deep, medusish-deep, foundry]
 switchesOff: []
 #whether workers other than echidna call functions test* and table*, for a suite that
 #has its handlers under such names. With filterBlacklist: false they call the listed ones
-callTestFunctions: true
+callTestFunctions: false
 #sourceNumbers puts the numbers and strings of the sources into the dictionary of echidna
 #workers, as Slither does. null: when cores names several kinds and Slither gave none
 sourceNumbers: null
@@ -216,7 +216,7 @@ foundryInvariantReverts: false
 foundryCallsViews: null
 #whether workers other than echidna call functions test* and table*, for a suite that
 #has its handlers under such names. With filterBlacklist: false they call the listed ones
-callTestFunctions: true
+callTestFunctions: false
 #foundry workers use the numbers and strings of the source as arguments, as in Foundry
 #those of the folders src and test in foundry.toml without the unit tests that the
 #tested contract does not import, and those of the folder of the tested contract.

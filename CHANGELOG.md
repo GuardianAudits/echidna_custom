@@ -18,7 +18,6 @@ it, and [CHANGELOG-distro.md](https://github.com/GuardianAudits/echidna_custom/b
 
 * `engine` is `evm2`
 * `cores` is `[echidna-deep, medusish-deep, foundry]` with evm2, `coverage: true` and `allEvents: false`. `cores: []` gives Echidna's own fuzzer only
-* `callTestFunctions` is `true`: functions `test*` and `table*` are called like any other. Set it to `false` for a suite whose handlers have other names
 * `maxTimeDelay` is 2147483648 seconds (about 68 years), and most waits stay within a week. Set it to 604800 for the old limit
 * `activeContracts`, `contractInteractions`, `smallSteps` and `knownAddresses` are on
 

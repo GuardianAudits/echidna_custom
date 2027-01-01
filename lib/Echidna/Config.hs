@@ -172,7 +172,7 @@ instance FromJSON EConfigWithUsage where
           <*> v ..:? "foundryCheckInterval" ..!= 1
           <*> v ..:? "foundryInvariantReverts" ..!= False
           <*> v ..:? "foundryCallsViews"
-          <*> v ..:? "callTestFunctions" ..!= True
+          <*> v ..:? "callTestFunctions" ..!= False
           <*> v ..:? "foundryLiteralsFrom" ..!= []
           <*> savedStates
           <*> (DictionaryLimits <$> limitOf "Values" <*> limitOf "Addresses" <*> limitOf "Literals")
