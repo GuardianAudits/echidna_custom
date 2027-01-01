@@ -14,8 +14,55 @@ on:
 permissions: {}
 
 jobs:
+  # The same steps as in distro-ci.yml, so that a broken engine or a changed copy
+  # of Foundry ends the release before the long Nix builds. Without a cache:
+  # a release starts from nothing.
+  rustChecks:
+    name: Rust tests & Foundry vendor check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        run: |
+          rustup set profile minimal
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Test the evm2 engine
+        working-directory: evm2
+        run: cargo test --locked
+
+      - name: Test the Foundry core
+        working-directory: foundry-core
+        run: cargo test --locked
+
+      - name: Check the files copied from Foundry
+        run: |
+          repo=$(sed -n 's/^repository: //p' foundry-core/UPSTREAM)
+          commit=$(sed -n 's/^commit: //p' foundry-core/UPSTREAM)
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          git init --quiet "$tmpdir"
+          git -C "$tmpdir" remote add origin "$repo"
+          git -C "$tmpdir" fetch --quiet --depth 1 origin "$commit"
+          git -C "$tmpdir" checkout --quiet --detach FETCH_HEAD
+          ./foundry-core/vendor.sh --check "$tmpdir"
+
   nixBuild:
     name: Build ${{ matrix.name }} binaries
+    needs: [rustChecks]
     timeout-minutes: ${{ matrix.timeout || 30 }}
     runs-on: ${{ matrix.os }}
     permissions:

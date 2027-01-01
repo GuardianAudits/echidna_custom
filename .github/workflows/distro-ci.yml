@@ -1,0 +1,78 @@
+name: "distro-evm2 CI"
+# The fast checks of the Rust side: the evm2 engine, the Foundry core, and that
+# the files copied from Foundry are still Foundry's plus our patches. The job
+# rustChecks of distro-release.yml has the same steps: change both together.
+on:
+  push:
+    branches:
+      - "distro-evm2"
+  pull_request:
+    branches:
+      - "distro-evm2"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # a new push to a pull request ends its old run; runs of the branch finish
+  cancel-in-progress: ${{ github.ref != 'refs/heads/distro-evm2' }}
+
+jobs:
+  rust-tests:
+    name: Rust tests & Foundry vendor check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0" # of no use in CI, and large in the cache
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        id: rust
+        run: |
+          rustup set profile minimal
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+          echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo registry and build
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            evm2/target
+            foundry-core/target
+          key: ${{ runner.os }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('evm2/Cargo.lock', 'foundry-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ steps.rust.outputs.version }}-
+
+      - name: Test the evm2 engine
+        working-directory: evm2
+        run: cargo test --locked
+
+      - name: Test the Foundry core
+        working-directory: foundry-core
+        run: cargo test --locked
+
+      - name: Check the files copied from Foundry
+        run: |
+          repo=$(sed -n 's/^repository: //p' foundry-core/UPSTREAM)
+          commit=$(sed -n 's/^commit: //p' foundry-core/UPSTREAM)
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          git init --quiet "$tmpdir"
+          git -C "$tmpdir" remote add origin "$repo"
+          git -C "$tmpdir" fetch --quiet --depth 1 origin "$commit"
+          git -C "$tmpdir" checkout --quiet --detach FETCH_HEAD
+          ./foundry-core/vendor.sh --check "$tmpdir"
