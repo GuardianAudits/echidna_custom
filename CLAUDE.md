@@ -1,101 +1,180 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code (claude.ai/code) and other agents that work in this repository.
 
-## About Echidna
+## About this repository
 
-Echidna is a Haskell-based smart contract fuzzer designed for property-based testing of Ethereum smart contracts. It uses sophisticated grammar-based fuzzing campaigns to find bugs and verify invariants in Solidity code.
+Echidna 5.0, branch `distro-evm2`: a property-based fuzzer for Ethereum smart contracts that uses many
+cores and, if wanted, many hosts. It has four parts:
 
-## Development Commands
+- **Haskell Echidna** (`lib/`, `src/`): config, compilation, campaigns, corpus, shrinking, reports. It
+  deploys with `hevm` and confirms failures there.
+- **evm2 engine** (`evm2/`): a Rust static library that runs most calls, called over a C interface.
+- **Foundry core** (`foundry-core/`): Foundry's invariant fuzzer, vendored at a pinned commit. It chooses
+  the calls of `foundry` workers.
+- **Cluster hub** (`echidna-hub`, `src/hub/`): shares proven sequences and breaks between shards.
 
-### Building
+User documentation: `docs/cores.md` (kinds of workers), `docs/cluster.md` (many hosts, the engine,
+unconfirmed failures). Changes: `CHANGELOG.md` for releases, `CHANGELOG-distro.md` for the builds between.
+
+This repository is public. Never put internal host names, private paths, client or audit names, or tokens
+into code, docs, workflows or commit messages.
+
+## Invariants of the architecture
+
+Do not break these. If a task seems to need it, stop and ask.
+
+1. **hevm is the judge.** A failure found in evm2 is reported only after hevm confirms it. What the engines
+   disagree on is kept in the folder `unconfirmed/` of the corpus folder, never dropped. What evm2 cannot do
+   exactly as hevm does, it refuses, and hevm runs that call. `engine: compare` runs every call in both and
+   reports differences; `engineCheck` does so for a sample of the sequences.
+2. **Cores are data.** `lib/Echidna/Types/Core.hs` has the kinds `Echidna`, `EchidnaDeep`, `Medusish`,
+   `MedusishDeep` and `Foundry`, and `rulesOf` gives each a record of `Rules`. Add a behaviour as a field
+   there, not as a test for the kind somewhere else. Rules taken from Medusa cite its file and lines at the
+   commit named at the top of the module; keep the citations right.
+3. **The hub is a pure state machine.** `step` in `lib/Echidna/Cluster/Hub/State.hs` takes an input and gives
+   the new state and a list of effects, without IO. `Persist` effects are on disk before anything is sent.
+   State that has to survive a restart changes only in `applyRecord`, so replaying the log rebuilds it.
+4. **Vendored Foundry is pinned.** Files copied by `foundry-core/vendor.sh` change only through
+   `foundry-core/patches/`, never by hand. `vendor.sh --check` has to pass, and every difference in behaviour
+   from Foundry is listed in `foundry-core/UPSTREAM`.
+5. **Heuristics earn their default.** A new rule for fuzzing or feedback becomes a default only with all of:
+   (a) a config flag of its own, (b) unit tests, (c) an entry in the docs, (d) an A/B ablation that measures
+   what it is worth. Until then it is off by default.
+
+## Map
+
+### Haskell: `lib/Echidna/`
+
+| Module | What it does |
+|---|---|
+| `Config.hs`, `Types/Config.hs` | Parses the YAML config and sets defaults; `EConfig` and the shared `Env` |
+| `Types/Core.hs` | Kinds of workers and their rules |
+| `Types/SavedState.hs` | The pool of states at which `-deep` workers begin sequences |
+| `Agent/Fuzzer.hs` | The loop of a fuzz worker: chooses the start, makes sequences |
+| `Execution.hs` | Runs sequences, checks tests, updates coverage and corpus; corpus replay |
+| `Exec.hs` | Runs one transaction, in hevm or through the chosen engine |
+| `Evm2.hs` | Runs calls in evm2 and writes the changes back into the hevm `VM` |
+| `Evm2/Words.hs`, `Evm2/Foreign.hs` | The 64-bit word format of the C interface; the foreign imports |
+| `Evm2/Precompiles.hs` | Gives hevm the precompiles that it lacks, from evm2 |
+| `FoundryRuns.hs`, `FoundryBatch.hs` | Whole runs of `foundry` workers in Rust; what goes in and comes out |
+| `HevmQueue.hs`, `Shorten.hs` | Failures that wait for hevm; the threads that confirm and shorten them |
+| `Unconfirmed.hs` | Writes sequences on which the engines disagree, and where they part |
+| `UI.hs` | Starts the workers; interactive UI and status line |
+| `MCP.hs` | MCP tools to inspect a running campaign |
+| `Cluster/Hub/State.hs` | The decisions of the hub, pure |
+| `Cluster/Hub/Server.hs` | The WebSocket server around them |
+| `Cluster/Hub/Log.hs` | The append-only log of the hub |
+| `Cluster/Launch.hs` | Starts a cluster on the hosts of a pool file |
+
+Programs: `src/Main.hs` (`echidna`) and `src/hub/Main.hs` (`echidna-hub`).
+
+### Rust engine: `evm2/src/`
+
+| File | What it does |
+|---|---|
+| `lib.rs` | The machine: state in, one call, changes out |
+| `ffi.rs` | C interface of the machine; `Reader` and `Writer` for words |
+| `cheats.rs` | Cheatcodes, with the meaning that hevm gives them |
+| `check.rs` | Asks tests after a call without leaving a trace in the state |
+| `precompiles.rs` | Precompiles for hevm |
+| `coverage.rs` | Coverage by blocks of straight code, and hit counts |
+| `history.rs` | What is new by Medusa's rule |
+| `cores.rs` | C interface of the Foundry core |
+| `cores/runs.rs` | Whole runs of a `foundry` worker without a step to Haskell |
+| `exchange.rs` | The start corpus and finds that `foundry` workers share |
+
+### Vendored Foundry: `foundry-core/`
+
+- `fuzz/`: Foundry's `foundry-evm-fuzz`, copied
+- `shim/`: one crate in place of the other Foundry crates that `fuzz/` names
+- `core/`: the interface and the loop that chooses calls; partly copied, partly rewritten beside Foundry
+- `driver/`: the core with one machine and no Echidna, for tests and comparisons with `forge`
+- `vendor.sh`, `patches/`, `UPSTREAM`: how the copy is made, our changes, commit and known differences
+
+### Tests
+
+- `src/test/Spec.hs` lists all groups, `src/test/Tests/` has them. They run inside `tests/solidity/`, so
+  paths of contracts are relative to it.
+- Rust tests stand beside the code, for example `evm2/src/cores/tests.rs`, `foundry-core/driver/src/tests.rs`.
+- `.github/workflows/distro-ci.yml` runs the Rust tests and the vendor check, and `distro-release.yml` runs
+  them before its builds. Neither runs the Haskell tests: run those yourself.
+
+## Build and test
+
+### Rust
+
+Needs Rust 1.85 or newer (edition 2024). `flake.nix` pins the version of release builds.
+
 ```bash
-# Enter the Nix development shell first
-nix develop
+(cd evm2 && cargo test --locked)
+(cd foundry-core && cargo test --locked)
 
-# Build the project using Cabal
+# the library that Haskell links: evm2/target/release/libechidna_evm2.a
+(cd evm2 && cargo rustc --release --lib --crate-type staticlib)
+```
+
+Prove that the copied files are Foundry's plus our patches. The checkout has to be at the commit that
+`foundry-core/UPSTREAM` names:
+
+```bash
+./foundry-core/vendor.sh --check /path/to/foundry-at-upstream-commit
+```
+
+### Haskell
+
+Work inside `nix develop`. It has the patched hevm (`nix/patches/`, applied in `flake.nix`), but no Rust.
+`echidna.cabal` is generated and not in git. Never edit it: change `package.yaml` and run `hpack -f`.
+
+```bash
+hpack -f
 cabal build
-
-# Build with profiling enabled (for performance debugging)
-cabal --enable-profiling build
-```
-
-### Running Tests
-```bash
-# Run the full test suite
-cabal run tests
-
-# Run tests in a specific directory context
 cabal test
+cabal run echidna-testsuite -- -p Cluster      # one group of tests
+cabal run echidna -- contract.sol --config config.yaml
 ```
 
-### Running Echidna
+Without the cabal flag `evm2` the program has only `engine: hevm`, and many tests that need evm2 pass without
+checking anything. After any change to the engine or to workers, build the library as above and use the flag:
+
 ```bash
-# Run Echidna on a contract
-cabal run echidna -- contract.sol
+cabal test -f evm2 --extra-lib-dirs="$PWD/evm2/target/release"
+```
 
-# Run with config file
-cabal run echidna -- contract.sol --config config.yaml
+Release programs: `nix build .#echidna-redistributable`, slow and with much memory. Profiling:
 
-# Run with profiling for performance analysis
+```bash
+cabal --enable-profiling build
 cabal --enable-profiling run echidna -- contract.sol +RTS -p -s
 ```
 
-### Development Environment
-- Uses Nix for dependency management and development environment
-- Primary build system is Cabal (not Stack, despite stack.yaml presence)
-- **Important:** Always work inside `nix develop` shell for consistent environment
+## Code style
 
-## Architecture Overview
+### Haskell
 
-### Core Components
-- **lib/Echidna.hs**: Main entry point for contract preparation and setup
-- **lib/Echidna/Campaign.hs**: Fuzzing campaign logic and execution
-- **lib/Echidna/Types/**: Core type definitions (Config, Test, Tx, World, etc.)
-- **lib/Echidna/Solidity.hs**: Solidity compilation and contract handling
-- **lib/Echidna/ABI.hs**: ABI encoding/decoding for transaction generation
+GHC2021 with the extensions of `package.yaml`. `-Wall` is on. Lint with `hlint lib src`: CI does it only for `master`.
 
-### Key Workflows
-1. **Contract Preparation** (`prepareContract`): Compiles contracts, extracts tests, creates VM
-2. **Test Generation**: Uses Slither for static analysis to guide fuzzing
-3. **Campaign Execution**: Generates random transaction sequences to test invariants
-4. **Coverage Analysis**: Tracks code coverage to guide fuzzing toward unexplored paths
+Imports stand in three groups with an empty line between them, each in alphabetical order:
+system and third-party modules, then `EVM.*` from hevm, then `Echidna.*`.
 
-### Testing Framework
-- Uses Tasty for test organization
-- Tests are located in `src/test/Tests/`
-- Integration tests in `tests/solidity/` cover various Solidity patterns
-- Test runner automatically changes to `./tests/solidity` directory
-
-### Configuration System
-- YAML-based configuration files (see `tests/solidity/basic/default.yaml`)
-- Main config types in `lib/Echidna/Types/Config.hs`
-- Supports campaign, UI, transaction, and Solidity-specific settings
-
-## Code Style
-
-### Import Organization
-Imports should be organized into three groups, separated by blank lines, with imports **alphabetically ordered** within each group:
-
-1. **System and 3rd-party imports**: Standard library and external dependencies (alphabetically ordered)
-2. **EVM imports**: Modules from `hevm` (e.g., `EVM.*`, `EVM.Types.*`) (alphabetically ordered)
-3. **Echidna imports**: Internal modules from this project (e.g., `Echidna.*`) (alphabetically ordered)
-
-Example:
 ```haskell
 import Control.Monad (when)
 import Data.Text (Text)
 
-import EVM (VM)
 import EVM.Types (Addr)
 
 import Echidna.ABI (genAbiCall)
-import Echidna.Types.Campaign (Campaign)
+import Echidna.Types.Campaign (CampaignConf)
 ```
 
-## Important Development Notes
+Campaigns run for days: keep long-lived state strict, or its thunks fill the heap.
 
-- The project uses GHC2021 language standard with several extensions enabled
-- Profiling builds available for performance analysis of fuzzing campaigns
-- Static analysis integration with Slither for enhanced test generation
-- Supports multiple output formats (text, JSON, interactive UI)
+### Rust
+
+- Edition 2024. `evm2/Cargo.toml` explicitly sets `panic = "unwind"` in `[profile.release]`: with `abort`,
+  `catch_unwind` does nothing and one bad call ends the whole campaign.
+- No panic may reach the edge of an `extern "C"` function, where it aborts the process. Every C entry point
+  wraps its body in `ffi_guard`, `ffi_guard_with`, or `answer_of` (`evm2/src/ffi.rs`) and answers with a safe
+  sentinel or error code that Haskell understands.
+- A change to the words of the C interface needs the same change in `evm2/src/` and in `lib/Echidna/`, in one
+  commit. Nothing checks the format at compile time.
