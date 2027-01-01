@@ -347,7 +347,7 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
         size <- peek len
         answers <- flip evalStateT out $ word64 >>= \case
           0 -> times getOne
-          _ -> none <$ lift (hold worker shared.start)
+          _ -> none <$ lift (machineBroke evm2 shared worker)
         answers <$ c_free out size
   _ -> pure none
   where
@@ -555,7 +555,7 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     lift $ hold worker shared.start
     pure $ Left CoreFailed
   _ -> do
-    lift $ hold worker shared.start
+    lift $ machineBroke evm2 shared worker
     pure $ Left $ Refused "evm2 panicked"
 
 -- | What the machine lacks: 1 an account, 2 a slot of the live chain. The action
@@ -725,7 +725,7 @@ entryLike coverage entry = Map.lookup place <$> readIORef coverage.covered >>= \
 settle :: Evm2 -> Worker -> Word64 -> IO ()
 settle evm2 worker todo = do
   when (testBit todo 1) $ takeCounts evm2 worker
-  when (startAgain todo) $ writeIORef worker.units IntMap.empty >> writeIORef worker.codes IntMap.empty
+  when (startAgain todo) $ forgetCodes worker
 
 startAgain :: Word64 -> Bool
 startAgain todo = testBit todo 0
