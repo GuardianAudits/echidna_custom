@@ -265,6 +265,7 @@ reviveState number most since saved pool
 data Beginning
   = OwnState     -- ^ where the sequence of the corpus began that it takes calls from
   | BeforeIt     -- ^ at a state before that one, which is gone, with the calls in between
+  | Revived      -- ^ the same, but only to make a state again that had left the pool
   | OnTheWay     -- ^ without the corpus: at a state on the way to one of the pool, or there
   | AfterSetUp   -- ^ after setUp, with the corpus or without it
   | PassedOver   -- ^ besides one of these: too many calls to where the first choice began

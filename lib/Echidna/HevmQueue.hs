@@ -10,6 +10,8 @@ module Echidna.HevmQueue
   , testsWithSecond
   , isShortenedLater
   , hasWaiting
+  , hasConfirmations
+  , noteWaiting
   , waitingFolder
   ) where
 
@@ -33,6 +35,8 @@ import Echidna.Types.Core (CoreKind(..), coreOf)
 import Echidna.Types.HevmQueue
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), isOptimizationTest)
 import Echidna.Types.Tx (Tx)
+import Echidna.Types.Worker (CampaignEvent(..))
+import Echidna.Worker (pushCampaignEvent)
 
 -- | Run this beside the workers, or at once where nobody does that. For the
 -- failure of a test the test and the sequence are given too: the sequence lies in
@@ -113,7 +117,23 @@ isShortenedLater :: Env -> EchidnaTest -> Bool
 isShortenedLater env test = isJust env.hevmQueue && not (isOptimizationTest test)
   && maybe False (goesBeside env . coreOf env.cfg.campaignConf.cores) test.workerId
 
+-- | Whether something waits for hevm, or a thread is at that or shortens a sequence.
 hasWaiting :: Env -> IO Bool
-hasWaiting env = case env.hevmQueue of
+hasWaiting = anyWaitingOr (.underWay)
+
+-- | The same without the threads that shorten.
+hasConfirmations :: Env -> IO Bool
+hasConfirmations = anyWaitingOr (.confirming)
+
+anyWaitingOr :: (HevmQueue -> TVar Int) -> Env -> IO Bool
+anyWaitingOr threads env = case env.hevmQueue of
   Nothing -> pure False
-  Just queue -> atomically $ (\jobs n -> not (null jobs) || n > 0) <$> readTVar queue.waiting <*> readTVar queue.underWay
+  Just queue -> atomically $ (\jobs n -> not (null jobs) || n > 0) <$> readTVar queue.waiting <*> readTVar (threads queue)
+
+-- | At the end, or when the program is stopped: say where the failures are that hevm has not seen.
+noteWaiting :: Env -> IO ()
+noteWaiting env = do
+  unsure <- length <$> unsureTests env
+  when (unsure > 0) $ pushCampaignEvent env $ Failure $
+    "stopped before hevm could confirm " <> show unsure <> " failures of evm2, "
+      <> maybe "and there is no corpusDir to keep them in" (\dir -> "they are in " <> dir <> "/" <> waitingFolder <> " and run again at the next start") env.cfg.campaignConf.corpusDir

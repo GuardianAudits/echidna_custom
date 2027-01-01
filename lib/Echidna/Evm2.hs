@@ -9,6 +9,7 @@ module Echidna.Evm2
   , newEvm2
   , startWorker
   , resetWorkerMachine
+  , dropMachine
   , callEvm2
   -- * When the library cannot go on
   , Evm2Error(..)

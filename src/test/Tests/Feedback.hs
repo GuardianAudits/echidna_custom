@@ -19,7 +19,7 @@ import EVM.Types (Addr)
 import Echidna.Config (defaultConfig, parseConfig)
 import Echidna.Exec (initialVM)
 import Echidna.Execution (computeShareWeight, maxInteractionsPerFn, maxSeenInteractions, stepInteraction)
-import Echidna.Types.Campaign (CampaignConf(..), strategyFor)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState, ppCampaignFeedback, strategyFor)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..))
 import Echidna.Types.Core (CoreKind(..), isMedusish)
 import Echidna.Types.Corpus (Corpus)
@@ -27,13 +27,14 @@ import Echidna.Types.Feedback
   ( CorpusSelectionMode(..), EpochRefreshMode(..), FeedbackConf(..), FoundryHooksMode(..), ShareWeightMode(..), Strategy(..)
   , allowHooksFor, defaultFeedbackConf, feedbackFromLegacy, ppFeedbackSummary, resolveStrategy )
 import Echidna.Types.SavedState
-  ( FrontierLane(..), Link(..), Revival(..), SavedState(..), StartPool(..), addStateWith, emptyPool, nearest, ofNoPool
+  ( Beginning(..), FrontierLane(..), Link(..), Revival(..), SavedState(..), StartPool(..), addStateWith, emptyPool, nearest, ofNoPool
   , refreshPoolPartial, reviveState, reviveWithin, stepRefresh )
 import Echidna.Types.Tx (Tx, basicTx, maxGasPerBlock)
+import Echidna.UI.Report (crossShares, ppUsedStarts)
 
 feedbackTests :: TestTree
 feedbackTests = testGroup "Feedback"
-  [ configTests, strategyTests, weightTests, refreshTests, revivalTests, interactionTests ]
+  [ configTests, strategyTests, weightTests, refreshTests, revivalTests, interactionTests, reportTests ]
 
 -- * The config
 
@@ -52,6 +53,9 @@ configTests = testGroup "Config"
       file <- (.econfig.campaignConf) <$> parseConfig "basic/default.yaml"
       file.feedback @?= defaultFeedbackConf
       file.shrinkTimeout @?= defaultConfig.campaignConf.shrinkTimeout
+      -- what the workers make of it, with the mutConsts of the file
+      forM_ [ (starts, kind) | starts <- [False, True], kind <- [minBound .. maxBound] ] $ \(starts, kind) ->
+        strategyFor file starts kind @?= strategyFor defaultConfig.campaignConf starts kind
 
   , testCase "contractInteractions: false turns all of it off" $ do
       off <- feedbackOf "contractInteractions: false"
@@ -105,6 +109,15 @@ configTests = testGroup "Config"
       forM_ [defaultFeedbackConf, changed] $ \conf -> length (lines $ ppFeedbackSummary conf) @?= 1
       forM_ ["off none", "epochRefresh legacy after 900s", "corpusSelection hybrid"] $ has (ppFeedbackSummary defaultFeedbackConf)
       forM_ ["off swarmOnBreak", "epochRefresh revive after 900 sequences"] $ has (ppFeedbackSummary changed)
+
+  , testCase "the line at the start says which mutConsts are in use, and why" $ do
+      has (ppCampaignFeedback defaultConfig.campaignConf) "; mutConsts [1,1,1,75] (raised)"
+      has (ppCampaignFeedback defaultConfig.campaignConf) $ ppFeedbackSummary defaultFeedbackConf
+      forM_ [ ("", "[1,1,1,75] (raised)"), ("mutConsts: [1, 1, 1, 1]", "[1,1,1,1] (explicit)")
+            , ("mutConsts: [1, 1, 1, 75]", "[1,1,1,75] (explicit)"), ("feedback:\n  repeatMutation: false", "[1,1,1,1] (default)") ] $
+        \(yaml, wanted) -> campaign yaml >>= \conf -> do
+          has (ppCampaignFeedback conf) $ "; mutConsts " <> wanted
+          length (lines $ ppCampaignFeedback conf) @?= 1
   ]
   where
   has :: String -> String -> Assertion
@@ -295,7 +308,7 @@ revivalTests = testGroup "Revival"
       Map.keys second.states @?= [2]
       found second way @?= (Just 2, [call 4])
       wayOf 2 second @?= wayOf 2 pool
-      assertBool "the clock did not go forward" $ second.clock > gone.clock
+      assertBool "the clock has to go forward" $ second.clock > gone.clock
       third <- again 3 way second
       found third way @?= (Just 3, [])
       wayOf 3 third @?= way
@@ -353,6 +366,31 @@ interactionTests = testGroup "Interactions"
   where
   addrs :: Int -> Int -> [Addr]
   addrs from count = fromIntegral <$> take count [from ..]
+
+-- * The report
+
+reportTests :: TestTree
+reportTests = testGroup "Report"
+  [ testCase "which kinds learn from each other" $ do
+      let off = feedbackFromLegacy False False
+          novelty hooks = off { interactionNovelty = True, foundryHooks = hooks } :: FeedbackConf
+          shares feedback = map (crossShares feedback)
+            [[EchidnaDeep, Foundry], [Echidna, Foundry], [Echidna, Medusish], [Echidna, EchidnaDeep]]
+      shares defaultFeedbackConf @?= [True, False, True, True]
+      shares off @?= [False, False, False, False]
+      shares (novelty FoundryHooksDefault) @?= [True, False, True, True]
+      shares (novelty FoundryHooksNever) @?= [False, False, True, True]
+      shares (novelty FoundryHooksAlways) @?= [True, True, True, True]
+      -- sequences go to the deep kinds whatever the hooks are
+      forM_ [off { crossShareCoverage = True }, off { swarmOnBreak = True }] $ \feedback ->
+        shares (feedback { foundryHooks = FoundryHooksNever } :: FeedbackConf) @?= [True, False, False, True]
+
+  , testCase "sequences that make a state again have a count of their own" $ do
+      let worker = initialWorkerState { core = EchidnaDeep, beginnings = Map.fromList [(BeforeIt, 3), (Revived, 2)] } :: WorkerState
+          text = unlines $ ppUsedStarts [worker]
+      forM_ ["before that with the calls in between 3", "reviving a state 2"] $ \part ->
+        assertBool (part <> " is not in " <> text) $ part `isInfixOf` text
+  ]
 
 -- * Helpers
 

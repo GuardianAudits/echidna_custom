@@ -24,7 +24,8 @@ stopOnFail: false
 seqLen: 100
 #shrinkLimit determines how much effort is spent shrinking failing sequences
 shrinkLimit: 5000
-#shrinkTimeout: after how many seconds the shrinking of a test ends, 0 or null for no limit
+#shrinkTimeout: how many seconds the sequences of failed tests can still get shorter once all
+#workers have stopped fuzzing, 0 or null for no limit
 shrinkTimeout: 120
 #coverage controls coverage guided testing
 coverage: true
@@ -76,7 +77,8 @@ fairCorpus: false
 #activeContracts: prioritize storage-active contracts as address args, add log-scale uints, and save pool state at the finding call
 activeContracts: true
 #contractInteractions: keep first storage-writing calls targeting active initial contracts (bounded) and boost splice/interleave.
-#It sets all keys of feedback that are not given there
+#It sets only the keys of feedback that are not given there. Here all of them are given, so they go
+#first and a change of contractInteractions alone does nothing
 contractInteractions: true
 #feedback: what counts as new besides coverage, and what is made of it, each rule by itself.
 #What is missing here follows from contractInteractions and fairCorpus, as in version 5.0
@@ -169,9 +171,10 @@ coverageFormats: ["txt","html","lcov"]
 # patterns are matched against relative paths from the common project root
 # examples: ["lib/**/*.sol", "test/mocks/**/*"]
 coverageExcludes: []
-# constants for corpus mutations (for experimentation only). If they are given, as here, nothing
-# changes them. Without them the last one is 75 with feedback.repeatMutation
-mutConsts: [1, 1, 1, 1]
+# constants for corpus mutations (for experimentation only). [1, 1, 1, 75] is what 5.0 uses by
+# default: without this key [1, 1, 1, 1] is raised to it when feedback.repeatMutation is true.
+# Numbers that are given here are used exactly as they are
+mutConsts: [1, 1, 1, 75]
 # maximum value to send to payable functions
 maxValue: 100000000000000000000 # 100 eth
 # URL to fetch contracts over RPC

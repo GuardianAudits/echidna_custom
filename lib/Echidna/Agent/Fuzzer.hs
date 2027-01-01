@@ -50,8 +50,8 @@ import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutationWith, selectEntry, selectEntryByRank, selectEntryHybrid, selectEntryUniform, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBaseActive, medusishBaseWith)
-import Echidna.HevmQueue (isShortenedLater)
-import Echidna.Shorten (waitUntilDoneWith)
+import Echidna.HevmQueue (isShortenedLater, noteWaiting)
+import Echidna.Shorten (allFuzzersDone, markWorkerFinished, waitUntilDoneFor)
 import Echidna.Shrink (shrinkTest)
 import Echidna.Transaction (changeTx, genTx, genTxFromPrototype)
 import Echidna.Types.Random (rElem)
@@ -164,7 +164,7 @@ runFuzzerAgent replayDone agent bus env = do
              maybe (replayCorpus callback vm) (replayAsRuns callback vm) foundry corpus
              unless (null corpus) $ liftIO replayDone
              workerChan <- liftIO $ atomically $ dupTChan bus
-             fuzzerLoop foundry callback vm limit workerChan
+             fuzzerLoop foundry callback vm limit agent.emitStopEvent workerChan
 
   when agent.emitStopEvent $
     liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (WorkerStopped reason))
@@ -192,9 +192,10 @@ fuzzerLoop
   -> m () -- ^ Callback
   -> VM Concrete
   -> Int -- ^ Test limit
+  -> Bool -- ^ Whether it helps the others at the end. One that only shrinks does that later
   -> Bus
   -> m WorkerStopReason
-fuzzerLoop foundry callback vm testLimit bus = do
+fuzzerLoop foundry callback vm testLimit helps bus = do
   -- Check for messages
   -- TODO: Properly handle messages. For now we just check if we should stop?
   -- But runAgent doesn't return until done.
@@ -231,7 +232,7 @@ fuzzerLoop foundry callback vm testLimit bus = do
           _ -> test
 
     if | stopOnFail && any final tests ->
-         callback >> pure FastFailed
+         liftIO (markWorkerFinished env workerId) >> callback >> pure FastFailed
 
        -- we shrink first before going back to fuzzing
        | any (toShrink env workerId shrinkLimit) tests ->
@@ -251,7 +252,16 @@ fuzzerLoop foundry callback vm testLimit bus = do
        -- no more work to do, means we reached the test limit, exit
        | otherwise -> do
          core <- gets (.core)
-         when (core /= Echidna) $ void $ liftIO $ waitUntilDoneWith env.cfg.campaignConf.shrinkTimeout env vm
+         liftIO $ do
+           markWorkerFinished env workerId
+           -- an echidna worker has shortened its own failures and leaves the rest to the other
+           -- kinds. But these go after a while when it still fuzzes, so the last one stays
+           lastOne <- allFuzzersDone env
+           when (helps && (core /= Echidna || lastOne)) $ do
+             void $ waitUntilDoneFor workerId env.cfg.campaignConf.shrinkTimeout env vm
+             -- while others fuzz, what waits is not left behind
+             ended <- allFuzzersDone env
+             when ended $ noteWaiting env
          callback >> pure TestLimitReached
 
   fuzz lastSyncedRef = case foundry of
@@ -558,7 +568,7 @@ chooseStart = do
             | isJust start = OwnState
             | otherwise = AfterSetUp
     if | 2 * length between <= own.room -> begin start between (Make material) how
-       | Just again <- revival -> begin again.reviveFrom again.reviveBy (LeaveAgain again) BeforeIt
+       | Just again <- revival -> begin again.reviveFrom again.reviveBy (LeaveAgain again) Revived
        | otherwise -> count PassedOver >> withoutCorpus
 
 -- | Generate a new sequences of transactions, either using the corpus or with

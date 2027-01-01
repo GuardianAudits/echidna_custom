@@ -1,6 +1,6 @@
 -- | What happens to a worker that crashes, see 'runSupervised', and which kind
 -- of worker each number is.
-module Tests.Supervision (supervisionTests) where
+module Tests.Supervision (supervisionTests, drain, failures, keepingHandlers) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, myThreadId, threadDelay, throwTo)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
@@ -241,7 +241,7 @@ supervisionTests = testGroup "Supervision of workers"
       unreadRef <- newIORef True
       told <- atomically $ dupTChan env.eventQueue
       let once = atomicModifyIORef' unreadRef (False,) >>= (`when` crash 1) >> pure Nothing
-      states <- inTime $ runReaderT (ui vm dict [("once", once), ("other", pure Nothing)] Nothing) env
+      (_, states) <- inTime $ runReaderT (ui vm dict [("once", once), ("other", pure Nothing)] Nothing) env
       events <- drain told
       map (.diedOf) states @?= [Nothing, Nothing]
       assertBool "not all calls were made" $ all ((>= 100) . (.ncalls)) states

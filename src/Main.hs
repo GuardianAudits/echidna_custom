@@ -51,6 +51,7 @@ import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
 import Echidna.Evm2 (evm2Selftest, noteTotals)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.HevmQueue (unsureTests)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageByCore, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
 import Echidna.Output.Corpus
@@ -140,7 +141,7 @@ fuzz opts@Options{..} = do
 
   initialCorpus <- loadInitialCorpus env
   -- start ui and run tests
-  campaignStates <- withClusterAgent env $
+  (campaignEnv, campaignStates) <- withClusterAgent env $
     runReaderT (ui vm dict initialCorpus cliSelectedContract) env
   mapM_ noteTotals env.evm2
 
@@ -222,7 +223,10 @@ fuzz opts@Options{..} = do
           LBS.writeFile (dir </> "coverage_exec_counts.json")
             (encode $ coverageLineExecutions buildOutput.sources env.runnableLines snapshot.units snapshot.hits contracts excludes)
 
-  if isSuccessful tests then exitSuccess else exitWith (ExitFailure 1)
+  -- a failure that hevm has not looked at is not known to be none. Only the environment of the
+  -- campaign knows of these
+  pending <- unsureTests campaignEnv
+  if isSuccessful tests && null pending then exitSuccess else exitWith (ExitFailure 1)
 
 data Options = Options
   { cliFilePath         :: NE.NonEmpty FilePath

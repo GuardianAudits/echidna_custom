@@ -16,7 +16,7 @@ import Data.Functor ((<&>))
 import Data.List (nub, (\\))
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isNothing, mapMaybe)
 import Data.Sequence ((|>))
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -50,16 +50,14 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..), markReplayed, runFuzzerAgent)
 import Echidna.Agent.Symbolic (SymbolicAgent(..))
 import Echidna.MCP (runStreamableMCPServer)
 import Echidna.Onchain (showError)
-import Echidna.HevmQueue (isShortenedLater, unsureTests, waitingFolder)
-import Echidna.Shorten (beforeDeadline, deadlineIn, waitUntilDoneBy, withThreads)
+import Echidna.HevmQueue (isShortenedLater, noteWaiting, unsureTests)
+import Echidna.Shorten (allFuzzersDone, beforeDeadline, deadlineIn, markWorkerFinished, waitUntilDoneFor, withThreads)
 import Echidna.Prune (startPruning)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(Foundry), coreOf, nameOf, placeOf, splitAmong)
 import Echidna.Types.Coverage (coverageStats)
-import Echidna.Types.Feedback (ppFeedbackSummary)
-import Echidna.Types.HevmQueue (ShrinkSummary(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail, isOpen, isOptimizationTest, needsShrinking)
 import Echidna.Types.Tx (Tx)
 import Echidna.Types.Worker
@@ -358,17 +356,18 @@ superviseWorker life = mask_ $ do
     _ -> pure ()
 
 -- | Set up and run an Echidna 'Campaign' and display interactive UI or
--- print non-interactive output in desired format at the end
+-- print non-interactive output in desired format at the end. The environment that comes back
+-- also has what waits for hevm, see 'withThreads'
 ui
   :: (MonadCatch m, MonadReader Env m, MonadUnliftIO m)
   => VM Concrete -- ^ Initial VM state
   -> GenDict
   -> [(FilePath, IO (Maybe [Tx]))]
   -> Maybe Text
-  -> m [WorkerState]
+  -> m (Env, [WorkerState])
 ui vm dict initialCorpus cliSelectedContract = do
   (env, stopBeside) <- liftIO . flip withThreads vm =<< ask
-  local (const env) $ campaign env stopBeside vm dict initialCorpus cliSelectedContract
+  fmap (env,) $ local (const env) $ campaign env stopBeside vm dict initialCorpus cliSelectedContract
 
 campaign
   :: (MonadCatch m, MonadReader Env m, MonadUnliftIO m)
@@ -413,7 +412,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
   deadRef <- liftIO $ newIORef Set.empty
   abortRef <- liftIO $ newIORef Nothing
   workersVar <- newEmptyMVar
-  -- for the first worker that reaches the deadline of the shortening
+  -- for the first worker that ends with failures that hevm has not seen
   noteWaitingOnce <- liftIO $ onceIf True $ noteWaiting env
 
   let
@@ -421,6 +420,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
     -- and the end of the log come after what is said here. The others are
     -- stopped from another thread, which waits for all to be there.
     buryFuzzer workerId = do
+      markWorkerFinished env workerId
       dead <- atomicModifyIORef' deadRef $ \before -> let now = Set.insert workerId before in (now, now)
       forM_ (belowWorkerFloor conf.campaignConf.cores nFuzzWorkers dead) $ \reason -> do
         first <- atomicModifyIORef' abortRef $ \case
@@ -456,7 +456,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       -- Attach the log/event forwarder before workers start so early worker
       -- events (like startup logs) are not lost by dupTChan.
       uiEventsForwarderStopVar <- spawnListener forwardEvent
-      liftIO $ pushCampaignEvent env $ ServerLog $ ppFeedbackSummary conf.campaignConf.feedback
+      liftIO $ pushCampaignEvent env $ ServerLog $ ppCampaignFeedback conf.campaignConf
       workers <- spawnWorkers
 
       when conf.mcpConf.enabled $ do
@@ -540,7 +540,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
       -- Attach the log/event forwarder before workers start so early worker
       -- events (like startup logs) are not lost by dupTChan.
       uiEventsForwarderStopVar <- spawnListener forwardEvent
-      liftIO $ pushCampaignEvent env $ ServerLog $ ppFeedbackSummary conf.campaignConf.feedback
+      liftIO $ pushCampaignEvent env $ ServerLog $ ppCampaignFeedback conf.campaignConf
       workers <- spawnWorkers
 
       -- Handles ctrl-c
@@ -620,15 +620,19 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
               SymbolicWorker ->
                 runAgent (SymbolicAgent workerId vm dict' initialCorpus cliSelectedContract stateRef) bus env
         , shrink = do
+            markWorkerFinished env workerId
             tests <- traverse readIORef env.testRefs
             deadline <- deadlineIn env.cfg.campaignConf.shrinkTimeout
             let
               -- the same agent loop: testLimit=0 means no fuzzing, only shrink
-              shrinkAsAgent = void $ beforeDeadline deadline $ do
-                -- a state of its own: the agent starts from an empty one, and
-                -- the calls and logical coverage of the campaign must stay
-                shrinkRef <- newIORef initialWorkerState
-                runAgent (FuzzerAgent workerId workerId vm dict [] 0 shrinkRef False) bus env
+              shrinkAsAgent = do
+                ended <- beforeDeadline deadline $ do
+                  -- a state of its own: the agent starts from an empty one, and
+                  -- the calls and logical coverage of the campaign must stay
+                  shrinkRef <- newIORef initialWorkerState
+                  runAgent (FuzzerAgent workerId workerId vm dict [] 0 shrinkRef False) bus env
+                -- the line in the report is only for what the threads beside the workers shorten
+                when (isNothing ended) $ pushCampaignEvent env $ Failure "Shortening deadline reached (shrinkTimeout)"
               -- what the threads beside the workers leave to this one: the failures of an
               -- echidna worker, and optimization tests, which the first worker closes
               isOwn test = needsShrinking test && not (isShortenedLater env test)
@@ -637,8 +641,11 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
               Nothing -> when (any needsShrinking tests) shrinkAsAgent
               Just _ -> do
                 when (any isOwn tests) shrinkAsAgent
-                summary <- waitUntilDoneBy deadline env vm
-                when summary.timedOut noteWaitingOnce
+                void $ waitUntilDoneFor workerId env.cfg.campaignConf.shrinkTimeout env vm
+                -- while others fuzz, what waits is not left behind
+                ended <- allFuzzersDone env
+                unsure <- unsureTests env
+                when (ended && not (null unsure)) noteWaitingOnce
         , resetMachine = resetWorkerMachine env workerId
         , replayDone
         , staysDead = when (workerType == FuzzWorker) $ buryFuzzer workerId
@@ -648,14 +655,6 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
         }
     threadId <- mask_ $ forkIO $ superviseWorker life
     pure (threadId, stateRef)
-
--- | When the program is stopped: say where the failures are that hevm has not seen.
-noteWaiting :: Env -> IO ()
-noteWaiting env = do
-  unsure <- length <$> unsureTests env
-  when (unsure > 0) $ pushCampaignEvent env $ Failure $
-    "stopped before hevm could confirm " <> show unsure <> " failures of evm2, "
-      <> maybe "and there is no corpusDir to keep them in" (\dir -> "they are in " <> dir <> "/" <> waitingFolder <> " and run again at the next start") env.cfg.campaignConf.corpusDir
 
  -- | Order the workers to stop immediately
 stopWorkers :: MonadIO m => [(ThreadId, IORef WorkerState)] -> m ()

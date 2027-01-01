@@ -16,9 +16,11 @@ import EVM.Dapp (DappInfo)
 import Echidna.ABI (ppAbiValue, GenDict(..))
 import Echidna.Encoding (hexText)
 import Echidna.Events (Events, extractEvents)
+import Echidna.HevmQueue (unsureTests)
 import Echidna.Types.Campaign (WorkerState(..))
 import Echidna.Types.Config (Env(..))
 import Echidna.Types.Coverage (CoverageInfo, mergeCoverageMaps)
+import Echidna.Types.HevmQueue (HevmQueue(..), ShrinkSummary(..))
 import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Test qualified as T
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult)
@@ -33,7 +35,11 @@ data Campaign = Campaign
   , restarts :: Int
     -- ^ How often workers were started again after a crash
   , unconfirmed :: Int
-    -- ^ How often the engines did not agree, see 'countUnconfirmed'. Left out when it is 0
+    -- ^ How often the engines did not agree, see 'countUnconfirmed'
+  , shrinkSummary :: Maybe ShrinkSummary
+    -- ^ Nothing when the deadline has cut no sequence short. Left out then
+  , pendingConfirmations :: Int
+    -- ^ Failures that hevm has not looked at. Left out when it is 0
   }
 
 instance ToJSON Campaign where
@@ -44,7 +50,13 @@ instance ToJSON Campaign where
     , "seed" .= seed
     , "coverage" .= coverage
     , "restarts" .= restarts
-    ] <> [ "unconfirmed" .= unconfirmed | unconfirmed > 0 ]
+    , "unconfirmed" .= unconfirmed
+    ] <> cut <> [ "pendingConfirmations" .= pendingConfirmations | pendingConfirmations > 0 ]
+    where
+    cut = case shrinkSummary of
+      Just summary | summary.timedOut ->
+        [ "shrinkTimedOut" .= True, "shortened" .= summary.shortened, "failedTotal" .= summary.total ]
+      _ -> []
 
 data Test = Test
   { contract :: Text
@@ -114,6 +126,8 @@ encodeCampaign env restarts workerStates = do
   tests <- traverse readIORef env.testRefs
   frozenCov <- mergeCoverageMaps env.dapp env.coverageRefInit env.coverageRefRuntime
   unconfirmed <- countUnconfirmed env
+  shrinkSummary <- maybe (pure Nothing) (readIORef . (.shrinkSummary)) env.hevmQueue
+  pendingConfirmations <- Prelude.length <$> unsureTests env
   -- TODO: this is ugly, refactor seed to live in Env
   let workerSeed [] = 0
       workerSeed (state:_) = state.genDict.defSeed
@@ -126,6 +140,8 @@ encodeCampaign env restarts workerStates = do
     , coverage = Map.mapKeys (("0x" ++) . (`showHex` "")) $ VU.toList <$> frozenCov
     , restarts = restarts
     , unconfirmed = unconfirmed
+    , shrinkSummary = shrinkSummary
+    , pendingConfirmations = pendingConfirmations
     }
 
 mapTest :: DappInfo -> EchidnaTest -> Test

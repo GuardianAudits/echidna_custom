@@ -5,13 +5,13 @@
 module Echidna.Shorten
   ( withThreads
   , runWaiting
-  , waitUntilDone
+  , markWorkerFinished
+  , allFuzzersDone
+  , waitUntilDoneFor
   , waitUntilDoneWith
-  , waitUntilDoneBy
   , Deadline
   , deadlineIn
   , beforeDeadline
-  , defaultShrinkTimeoutSec
   , claimTest
   , releaseTest
   , withClaim
@@ -20,13 +20,14 @@ module Echidna.Shorten
   , candidate
   ) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent (forkIO, killThread, newMVar, threadDelay)
+import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Monad (foldM, forM, forM_, forever, unless, void, when)
 import Control.Monad.Random.Strict (runRandT)
 import Control.Monad.Reader (liftIO, runReaderT)
 import Data.Hashable (hash)
-import Data.IORef (IORef, atomicModifyIORef', readIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (find, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isNothing)
@@ -36,18 +37,20 @@ import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Random (mkStdGen)
 import System.Timeout (timeout)
-import UnliftIO.Exception (bracket, bracket_, finally, mask, tryAny)
+import UnliftIO.Exception (bracket, bracket_, finally, mask, onException, tryAny)
 
 import EVM.Types (VM, VMType(Concrete))
 
-import Echidna.HevmQueue (hasWaiting, isShortenedLater)
+import Echidna.Evm2 (dropMachine)
+import Echidna.HevmQueue (hasConfirmations, hasWaiting, isShortenedLater)
 import Echidna.Minimize.Replay (execFast, newQueriesWithFFI, privateEnv)
 import Echidna.Onchain (showError)
 import Echidna.Shrink (removeReverts, replaceByNoCall, shrinkTestWith, tidy)
 import Echidna.Test (checkETest, compactVMForReport, getResultFromVM)
-import Echidna.Types.Campaign (CampaignConf(..))
+import Echidna.Types.Campaign (CampaignConf(..), getNFuzzWorkers)
 import Echidna.Types.Config (EConfig(..), Env(..))
 import Echidna.Types.Core (CoreKind(..))
+import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.HevmQueue
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..))
@@ -58,7 +61,7 @@ import Echidna.Worker (pushCampaignEvent)
 -- | The environment for a campaign with these threads, and what ends them. It is
 -- the same as before without other cores or evm2. Two threads: a failure
 -- that hevm looks at for a minute does not hold up the others. More would take
--- more memory. Only one of them shortens, until the workers help, see 'waitUntilDoneBy'.
+-- more memory. Only one of them shortens, until the workers help, see 'waitUntilDoneFor'.
 withThreads :: Env -> VM Concrete -> IO (Env, IO ())
 withThreads env0 vm
   | isNothing env0.evm2 || all (== Echidna) env0.cfg.campaignConf.cores = pure (env0, pure ())
@@ -83,38 +86,50 @@ underWayIn :: HevmQueue -> IO a -> IO a
 underWayIn queue = bracket_ (change 1) (change (-1))
   where change n = atomically $ modifyTVar' queue.underWay (+ n)
 
--- | 'False' when nothing waits.
+-- | Run a whole sequence in hevm, when not too many others do.
+withHevmSlot :: HevmQueue -> IO a -> IO a
+withHevmSlot queue = bracket_ (waitQSem queue.hevmSlots) (signalQSem queue.hevmSlots)
+
+-- | 'False' when nothing waits. What is interrupted waits again, before all others.
 runWaiting :: Env -> HevmQueue -> IO Bool
--- masked: the deadline of a worker must not fall between the count and what takes it back
-runWaiting env queue = mask $ \restore -> do
-  next <- atomically $ readTVar queue.waiting >>= \case
-    Empty -> pure Nothing
-    job :<| rest -> do
-      writeTVar queue.waiting rest
-      -- in the same step, so that nobody thinks that all is done
-      modifyTVar' queue.underWay (+ 1)
-      pure (Just job)
-  case next of
-    Nothing -> pure False
-    Just job -> True <$ restore (tryAny job >>= either complain pure) `finally` atomically (modifyTVar' queue.underWay (subtract 1))
-  where complain e = pushCampaignEvent env $ Failure $ "hevm could not check a sequence: " <> showError env e
+runWaiting env queue = do
+  nothing <- null <$> readTVarIO queue.waiting
+  -- first the slot: what nobody can run yet stays in the queue
+  if nothing then pure False else withHevmSlot queue $ mask $ \restore -> do
+    -- masked: nothing may fall between the counts and what takes them back
+    next <- atomically $ readTVar queue.waiting >>= \case
+      Empty -> pure Nothing
+      job :<| rest -> do
+        writeTVar queue.waiting rest
+        -- in the same step, so that nobody thinks that all is done
+        count 1
+        pure (Just job)
+    case next of
+      Nothing -> pure False
+      Just job -> do
+        restore (tryAny job >>= either complain pure)
+          `onException` atomically (modifyTVar' queue.waiting (job :<|) >> count (-1))
+        True <$ atomically (count (-1))
+  where
+  count n = modifyTVar' queue.underWay (+ n) >> modifyTVar' queue.confirming (+ n)
+  complain e = pushCampaignEvent env $ Failure $ "hevm could not check a sequence: " <> showError env e
 
--- | For a worker that ends: the campaign ends when the last one does, and until
--- then hevm has to see every failure and the sequences have to be short. It only waits,
--- without a deadline.
-waitUntilDone :: Env -> IO ()
-waitUntilDone env = do
-  done <- allDone env
-  unless done $ threadDelay 100_000 >> waitUntilDone env
+-- | This fuzz worker does not fuzz any more, or stays dead. The time to shorten begins for all
+-- with the last one.
+markWorkerFinished :: Env -> Int -> IO ()
+markWorkerFinished env workerId = forM_ env.hevmQueue $ \queue ->
+  atomically $ modifyTVar' queue.finished (Set.insert workerId)
 
--- | The same for a worker that helps, for so many seconds at most. Without a number, or
--- with one below 1, there is no deadline.
-waitUntilDoneWith :: Maybe Int -> Env -> VM Concrete -> IO ShrinkSummary
-waitUntilDoneWith seconds env vm = deadlineIn seconds >>= \deadline -> waitUntilDoneBy deadline env vm
+-- | Whether no worker fuzzes any more. Always so without a queue.
+allFuzzersDone :: Env -> IO Bool
+allFuzzersDone env = case env.hevmQueue of
+  Nothing -> pure True
+  Just queue -> (>= getNFuzzWorkers env.cfg.campaignConf) . Set.size <$> readTVarIO queue.finished
 
 -- | When to stop, on the clock of 'getMonotonicTimeNSec'. Nothing: never.
 type Deadline = Maybe Word64
 
+-- | In so many seconds. Without a number, or with one below 1, there is no deadline.
 deadlineIn :: Maybe Int -> IO Deadline
 deadlineIn = \case
   Just seconds | seconds > 0 -> Just . (+ fromIntegral seconds * 1_000_000_000) <$> getMonotonicTimeNSec
@@ -132,26 +147,79 @@ microsLeft (Just end) = do
 beforeDeadline :: Deadline -> IO a -> IO (Maybe a)
 beforeDeadline deadline act = microsLeft deadline >>= (`timeout` act)
 
--- | Help until nothing waits for hevm and all sequences are short, or until the deadline.
--- Then the failed tests keep the sequences that hevm has confirmed, and count as done: the
--- deadline of the first worker that reaches it is that of all others.
-waitUntilDoneBy :: Deadline -> Env -> VM Concrete -> IO ShrinkSummary
-waitUntilDoneBy deadline env vm = do
-  done <- allDone env
-  left <- microsLeft deadline
-  reached <- any (.timedOut) <$> recordedSummary env
-  -- those of echidna workers too: nobody waits for them, but at the deadline they are cut as well
-  allShort <- null <$> unfinishedTests env
-  if | done, left /= 0 || allShort -> summarise env
-     | reached || left == 0 -> stopShortening env
-     | otherwise -> do
-         helped <- maybe (pure $ Just False) (beforeDeadline deadline . workOnce True env vm) env.hevmQueue
-         case helped of
-           -- what it was at has left the queue, so the next look would find that all is done
-           Nothing -> stopShortening env
-           Just did -> do
-             unless did $ void $ beforeDeadline deadline $ threadDelay 100_000
-             waitUntilDoneBy deadline env vm
+-- | 'waitUntilDoneFor' when no worker fuzzes any more.
+waitUntilDoneWith :: Maybe Int -> Env -> VM Concrete -> IO ShrinkSummary
+waitUntilDoneWith limit env vm = do
+  mapM_ (markWorkerFinished env) [0 .. getNFuzzWorkers env.cfg.campaignConf - 1]
+  waitUntilDoneFor 0 limit env vm
+
+-- | For a worker that does not fuzz any more: the campaign ends when the last one does, and
+-- until then hevm has to see every failure and the sequences have to be short. So it helps.
+--
+-- First with what waits for hevm, however long that takes: a failure must not get lost. Then
+-- it shortens, for so many seconds at most. While others still fuzz, it only leaves after
+-- them. Once all have stopped, they have the same deadline, and at that the failed tests keep
+-- the sequences that hevm has confirmed and count as done.
+waitUntilDoneFor :: Int -> Maybe Int -> Env -> VM Concrete -> IO ShrinkSummary
+waitUntilDoneFor workerId limit campaignEnv vm = do
+  markWorkerFinished campaignEnv workerId
+  case campaignEnv.hevmQueue of
+    Nothing -> summarise campaignEnv
+    Just queue -> withOwnReplayer campaignEnv $ \env -> do
+      confirmAll env queue
+      deadlineIn limit >>= help env queue
+  where
+  help env queue ownDeadline = do
+    -- another worker can have found a failure since
+    ran <- runWaiting env queue
+    if ran then help env queue ownDeadline else do
+      done <- allDone env
+      reached <- any (.timedOut) <$> recordedSummary env
+      -- an echidna worker that was just shrinking its test opens it again after the deadline
+      allShort <- null <$> unfinishedTests env
+      if | done, not reached || allShort -> summarise env
+         | reached -> stop env queue
+         | otherwise -> do
+             -- asked again each time: the last of the others can have stopped since
+             lastOnes <- allFuzzersDone env
+             deadline <- if lastOnes then sharedDeadline queue else pure ownDeadline
+             left <- microsLeft deadline
+             if | left /= 0 -> do
+                    did <- beforeDeadline deadline $ shortenOne env vm queue
+                    when (did == Just False) $ void $ beforeDeadline deadline $ threadDelay 100_000
+                    help env queue ownDeadline
+                | lastOnes -> stop env queue
+                | otherwise -> summarise env
+
+  -- other threads can still be at a failure, and the campaign must not end before them
+  stop env queue = confirmAll env queue >> stopShortening env queue
+
+  -- that of the first worker that asks for it
+  sharedDeadline queue = do
+    new <- deadlineIn limit
+    atomically $ readTVar queue.campaignDeadline >>= \case
+      Just known -> pure known
+      Nothing -> new <$ writeTVar queue.campaignDeadline (Just new)
+
+-- | Help hevm until nothing waits for it. Nothing ends this early.
+confirmAll :: Env -> HevmQueue -> IO ()
+confirmAll env queue = do
+  waits <- hasConfirmations env
+  when waits $ do
+    ran <- runWaiting env queue
+    -- other threads are at the last ones, and after these more can wait
+    unless ran $ threadDelay 50_000
+    confirmAll env queue
+
+-- | With a machine for replays that no other thread uses. They would take turns at a common
+-- one, and send it another state for every call.
+withOwnReplayer :: Env -> (Env -> IO a) -> IO a
+withOwnReplayer env act = case env.evm2 of
+  Nothing -> act env
+  Just evm2 -> do
+    machine <- newIORef Nothing
+    replayer <- newMVar machine
+    act env { evm2 = Just (evm2 { replayer } :: Evm2) } `finally` dropMachine machine
 
 allDone :: Env -> IO Bool
 allDone env = do
@@ -177,28 +245,26 @@ unfinishedTests env = do
   tests <- traverse readIORef env.testRefs
   pure [ tries | Large tries <- (.state) <$> tests, hasTriesLeft env tries ]
 
--- | The deadline is over: no sequence gets shorter any more. Several workers can come here,
--- and hevm can confirm another failure between two of them.
-stopShortening :: Env -> IO ShrinkSummary
-stopShortening env = do
+-- | The deadline is over: no sequence gets shorter any more. Several workers can come here.
+-- When all sequences were short already, there is nothing to report about it.
+stopShortening :: Env -> HevmQueue -> IO ShrinkSummary
+stopShortening env queue = do
   cut <- fmap catMaybes $ forM (zip [0 ..] env.testRefs) $ \(place, ref) ->
     atomicModifyIORef' ref $ \test -> case test.state of
       Large tries -> (test { state = Solved } :: EchidnaTest, if hasTriesLeft env tries then Just place else Nothing)
       _ -> (test, Nothing)
   failed <- length . filter didFail <$> traverse readIORef env.testRefs
-  let summary total lost = ShrinkSummary { shortened = total - lost, total, timedOut = True }
-  case env.hevmQueue of
-    Nothing -> pure $ summary failed (length cut)
-    Just queue -> do
-      -- by their places: an echidna worker that is just shrinking its test opens it again,
-      -- and then it is cut a second time
-      lost <- atomicModifyIORef' queue.cutShort $ \before -> let now = before <> Set.fromList cut in (now, Set.size now)
-      atomicModifyIORef' queue.shrinkSummary $ \before ->
-        -- another worker may have been faster with higher numbers
-        let now = case before of
-              Nothing -> summary failed lost
-              Just other -> summary (max failed other.total) (max lost (other.total - other.shortened))
-        in (Just now, now)
+  -- by their places: an echidna worker that is just shrinking its test opens it again,
+  -- and then it is cut a second time
+  lost <- atomicModifyIORef' queue.cutShort $ \before -> let now = before <> Set.fromList cut in (now, Set.size now)
+  when (lost > 0) $ atomicModifyIORef' queue.shrinkSummary $ \before ->
+    -- another worker may have been faster with higher numbers
+    let now = case before of
+          Nothing -> summary failed lost
+          Just other -> summary (max failed other.total) (max lost (other.total - other.shortened))
+    in (Just now, ())
+  summarise env
+  where summary total lost = ShrinkSummary { shortened = total - lost, total, timedOut = True }
 
 -- | The failed tests whose sequences can still get shorter, with their places.
 toShorten :: Env -> IO [(Int, IORef EchidnaTest, EchidnaTest, Int)]
@@ -270,7 +336,7 @@ shortenOne env vm queue = do
   settle ref test next state
     | next.txs == test.reproducer = replaceUnfinished ref (test { state } :: EchidnaTest)
     | otherwise = do
-        (hevm, answer) <- askHevm env vm next.txs $ \end -> (end,) <$> checkETest test end
+        (hevm, answer) <- withHevmSlot queue $ askHevm env vm next.txs $ \end -> (end,) <$> checkETest test end
         case answer of
           Right (end, (value@(BoolValue False), vm')) -> replaceUnfinished ref (test
             { state, reproducer = next.txs, value, vm = Just (compactVMForReport end), result = getResultFromVM vm' } :: EchidnaTest)

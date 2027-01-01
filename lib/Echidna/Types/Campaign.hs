@@ -16,7 +16,7 @@ import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
 import Echidna.Types
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany, Rules(..), rulesOf)
 import Echidna.Types.Engine (Engine)
-import Echidna.Types.Feedback (FeedbackConf, Strategy, resolveStrategy)
+import Echidna.Types.Feedback (FeedbackConf, Strategy(..), ppFeedbackSummary, resolveStrategy)
 import Echidna.Types.SavedState (Beginning)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
 import Echidna.Types.Stored (StoredConf(..), StoredPool, StoredStats, emptyStoredPool)
@@ -206,11 +206,14 @@ data CampaignConf = CampaignConf
   , knownAddresses :: Bool
     -- ^ Whether medusish workers take addresses as 'Echidna.ABI.knownAddresses' says
   , fairCorpus :: Bool
-    -- ^ Avoid starving early corpus entries and keep worker dictionaries bounded
+    -- ^ Avoid starving early corpus entries and keep worker dictionaries bounded. How entries
+    -- are chosen goes into 'feedback' when the config is read: a change here comes too late for that
   , activeContracts :: Bool
     -- ^ Prioritize contracts with recent storage writes, log-scale uints, and save pool state at find
   , contractInteractions :: Bool
-    -- ^ What 'feedback' is where the config does not say it, see 'Echidna.Types.Feedback.feedbackFromLegacy'
+    -- ^ What 'feedback' is where the config does not say it, see 'Echidna.Types.Feedback.feedbackFromLegacy'.
+    -- It goes into 'feedback' when the config is read, and nothing asks for it after that: to
+    -- change a rule later, change 'feedback'
   , sourceNumbers :: Maybe Bool
     -- ^ Whether numbers and strings of the sources go into the dictionary of the workers
     -- without a core. Nothing: with several kinds of workers, when Slither gave none
@@ -244,8 +247,8 @@ data CampaignConf = CampaignConf
   , explicitMutConsts :: !Bool
     -- ^ No key in the config: whether 'mutConsts' stands there. Then nothing changes them
   , shrinkTimeout :: !(Maybe Int)
-    -- ^ After how many seconds the shrinking of a test ends. Nothing: only at 'shrinkLimit'.
-    -- So far it is only read from the config
+    -- ^ How many seconds the shortening can take once no worker fuzzes any more, see
+    -- 'Echidna.Shorten.waitUntilDoneFor'. Nothing: until 'shrinkLimit'
   }
 
 -- | What the core of a foundry worker says about itself.
@@ -425,6 +428,18 @@ strategyFor
   -> Strategy
 strategyFor conf = resolveStrategy conf.feedback conf.fairCorpus conf.explicitMutConsts (fromInteger <$> [c1, c2, c3, c4])
   where (c1, c2, c3, c4) = conf.mutConsts
+
+-- | The feedback of the campaign in one line, for its start, with the 'mutConsts' that the
+-- workers use and where they come from
+ppCampaignFeedback :: CampaignConf -> String
+ppCampaignFeedback conf = ppFeedbackSummary conf.feedback <> "; mutConsts " <> show used <> " (" <> how <> ")"
+  where
+  (c1, c2, c3, c4) = conf.mutConsts
+  -- they are the same for all kinds, with and without a pool
+  used = (strategyFor conf False Echidna).mutationConsts
+  how | conf.explicitMutConsts = "explicit"
+      | used /= map fromInteger [c1, c2, c3, c4] = "raised"
+      | otherwise = "default"
 
 -- | Get number of fuzzing workers (doesn't include sym exec worker)
 -- Defaults to `N` if set to Nothing, where `N` is Haskell's -N value,

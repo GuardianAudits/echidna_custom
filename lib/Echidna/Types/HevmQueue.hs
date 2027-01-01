@@ -1,11 +1,13 @@
 -- | What waits for hevm while workers go on, see "Echidna.HevmQueue".
 module Echidna.Types.HevmQueue where
 
+import Control.Concurrent.QSem (QSem, newQSem)
 import Control.Concurrent.STM (TVar, newTVarIO)
 import Data.IORef (IORef, newIORef)
 import Data.Map.Strict (Map)
 import Data.Sequence (Seq)
 import Data.Set (Set)
+import Data.Word (Word64)
 import System.Random (StdGen)
 
 import Echidna.Types.Test (EchidnaTest)
@@ -16,6 +18,8 @@ data HevmQueue = HevmQueue
     -- ^ Sequences that hevm has to run
   , underWay :: TVar Int
     -- ^ How many threads are at one of these, or shorten a sequence
+  , confirming :: TVar Int
+    -- ^ How many of them are at one of these. No deadline ends that
   , unsure :: TVar [Unsure]
     -- ^ The tests that failed in evm2 and of which hevm has not said yet whether
     -- it is so. They stay open until then
@@ -27,7 +31,14 @@ data HevmQueue = HevmQueue
   , cutShort :: IORef (Set Int)
     -- ^ The tests whose sequences could still have got shorter at the deadline
   , shrinkSummary :: IORef (Maybe ShrinkSummary)
-    -- ^ Nothing as long as no worker has reached the deadline
+    -- ^ Nothing as long as the deadline has cut no sequence short
+  , finished :: TVar (Set Int)
+    -- ^ The fuzz workers that do not fuzz any more, or stay dead
+  , campaignDeadline :: TVar (Maybe (Maybe Word64))
+    -- ^ When the shortening ends, the same for all workers. Nothing until all of them are
+    -- 'finished', and @Just Nothing@ when it has no end
+  , hevmSlots :: QSem
+    -- ^ So many threads can run a whole sequence in hevm at once. Each keeps all of its states
   }
 
 -- | How many of the failed tests have a sequence with which the shortening was done.
@@ -37,10 +48,6 @@ data ShrinkSummary = ShrinkSummary
   , timedOut :: !Bool
     -- ^ The deadline came first
   } deriving (Eq, Show)
-
--- | So many seconds after the time limit of the campaign the workers still shorten.
-defaultShrinkTimeoutSec :: Int
-defaultShrinkTimeoutSec = 120
 
 data Unsure = Unsure
   { ref :: IORef EchidnaTest
@@ -62,12 +69,18 @@ newHevmQueue :: IO HevmQueue
 newHevmQueue = do
   waiting <- newTVarIO mempty
   underWay <- newTVarIO 0
+  confirming <- newTVarIO 0
   unsure <- newTVarIO []
   shortening <- newIORef mempty
   claimed <- newTVarIO mempty
   cutShort <- newIORef mempty
   shrinkSummary <- newIORef Nothing
-  pure HevmQueue { waiting, underWay, unsure, shortening, claimed, cutShort, shrinkSummary }
+  finished <- newTVarIO mempty
+  campaignDeadline <- newTVarIO Nothing
+  hevmSlots <- newQSem 2
+  pure HevmQueue
+    { waiting, underWay, confirming, unsure, shortening, claimed, cutShort, shrinkSummary
+    , finished, campaignDeadline, hevmSlots }
 
 -- | A failing sequence that is being made shorter. evm2 says that it still fails.
 data Shortening = Shortening

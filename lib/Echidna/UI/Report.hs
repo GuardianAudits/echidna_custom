@@ -20,6 +20,7 @@ import EVM.Types (W256, VM(labels), VMType(Concrete), Addr, Expr (LitAddr), Cont
 
 import Echidna.ABI (GenDict(..), encodeSig)
 import Echidna.Cluster.Breaks (failsAnAssertion, lastOutcome)
+import Echidna.HevmQueue (unsureTests)
 import Echidna.Onchain (rpcWaits)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalCoverageReport)
 import Echidna.Pretty (ppTxCall)
@@ -83,7 +84,7 @@ ppCampaign workerStates = do
   let callsPrinted = ppTotalCalls workerStates
   kindsPrinted <- (<>) <$> ppKinds workerStates tests <*> liftIO (ppFoundBy env)
   shortenedPrinted <- liftIO $ ppShortened env
-  unconfirmedPrinted <- liftIO $ ppUnconfirmed env
+  unconfirmedPrinted <- liftIO $ (<>) <$> ppPendingHevm env <*> ppUnconfirmed env
   logicalCoveragePrinted <- ppLogicalCoverage workerStates
   pure $ unlines $
     [ testsPrinted
@@ -100,6 +101,12 @@ ppShortened env = do
   recorded <- maybe (pure Nothing) (readIORef . (.shrinkSummary)) env.hevmQueue
   pure [ "Shortening deadline reached: partially shortened (" <> show summary.shortened <> "/" <> show summary.total <> ")"
        | Just summary <- [recorded], summary.timedOut ]
+
+-- | The failures that hevm has not looked at. Their tests still count as open.
+ppPendingHevm :: Env -> IO [String]
+ppPendingHevm env = do
+  n <- length <$> unsureTests env
+  pure [ "Unconfirmed evm2 failures waiting for hevm: " <> show n | n > 0 ]
 
 ppUnconfirmed :: Env -> IO [String]
 ppUnconfirmed env = do
@@ -119,6 +126,7 @@ countUnconfirmed env = case env.evm2 of
   -- how these notes begin. Behind that they have names of the suite, which can be anything
   disagreements =
     [ "evm2: hevm does not confirm "
+    , "evm2: hevm fails, evm2 does not"
     , "evm2: DIFFERENT: "
     , "evm2: sequences checked in hevm, DIFFERENT"
     , "evm2: a run of a foundry worker ends differently" ]
@@ -144,9 +152,8 @@ ppKinds workerStates tests = do
       ]
 
 -- | With several kinds of workers: which of them found each failure by themselves, and
--- after how many calls of the worker that was the first of its kind. With
--- 'contractInteractions' the kinds learn from each other, so the sums do not say what each
--- would find alone.
+-- after how many calls of the worker that was the first of its kind. Where the kinds learn
+-- from each other, see 'crossShares', the sums do not say what each would find alone.
 ppFoundBy :: Env -> IO [String]
 ppFoundBy env = forM env.foundBy readIORef >>= \case
   Just found | length (kindsIn env.cfg.campaignConf.cores) > 1 -> do
@@ -162,15 +169,23 @@ ppFoundBy env = forM env.foundBy readIORef >>= \case
         only kind = length [ () | (_, [(kind', _)]) <- tests, kind' == kind ]
         several = length [ () | (_, _ : _ : _) <- tests ]
         kinds = kindsIn conf.cores
-        hasDeep = any isDeep kinds
-        fb = conf.feedback
-        crossSharing = (hasDeep && (fb.crossShareCoverage || fb.swarmOnBreak))
-          || (fb.interactionNovelty && (length (filter (/= Foundry) kinds) > 1
-              || (Foundry `elem` kinds && (hasDeep || fb.foundryHooks == FoundryHooksAlways))))
-        sharing = if crossSharing then " (cross-sharing active)" else ""
+        sharing = if crossShares conf.feedback kinds then " (cross-sharing active)" else ""
     pure $ map line tests
       <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kinds ] <> ["several " <> show several]) <> sharing ]
   _ -> pure []
+
+-- | Whether these kinds of workers, which are several, learn from each other by the rules of
+-- the feedback. Workers of 'isDeep' kinds get sequences of all others. Interactions go to all
+-- but the foundry workers, whose calls count for them only as 'foundryHooks' says.
+crossShares :: FeedbackConf -> [CoreKind] -> Bool
+crossShares feedback kinds = (hasDeep && (feedback.crossShareCoverage || feedback.swarmOnBreak))
+  || (feedback.interactionNovelty && (length (filter (/= Foundry) kinds) > 1 || foundryTells))
+  where
+  hasDeep = any isDeep kinds
+  foundryTells = Foundry `elem` kinds && case feedback.foundryHooks of
+    FoundryHooksDefault -> hasDeep
+    FoundryHooksNever   -> False
+    FoundryHooksAlways  -> True
 
 -- | How often each kind began at states that each kind left, when there was a pool of them.
 ppUsedStarts :: [WorkerState] -> [String]
@@ -183,7 +198,7 @@ ppUsedStarts workerStates = [ "Began at states: " <> intercalate ", " (map line 
   began = Map.unionsWith (Map.unionWith (+)) [ Map.singleton state.core state.beginnings | state <- workerStates ]
   ways =
     [ (OwnState, "where a sequence of the corpus did"), (BeforeIt, "before that with the calls in between")
-    , (OnTheWay, "on the way to a state"), (AfterSetUp, "after setUp"), (PassedOver, "sequences passed over") ]
+    , (Revived, "reviving a state"), (OnTheWay, "on the way to a state"), (AfterSetUp, "after setUp"), (PassedOver, "sequences passed over") ]
   line ((kind, leftBy), (times, new)) = nameOf kind <> " at those of " <> nameOf leftBy <> " " <> show times <> " (" <> show new <> " with new coverage)"
 
 -- | What all workers did with numbers of the storage, if they counted it.

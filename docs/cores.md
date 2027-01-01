@@ -179,7 +179,11 @@ With `contractInteractions: true`, the default, the kinds are not isolated beyon
   `echidna-deep` and `medusish-deep` workers, once its worker has made 500 sequences. So does
   the sequence of a new failure. The states after them get places of their own in the pool,
   and up to one in five sequences of `-deep` workers begins at one of these.
-- Calls of foundry workers count for this only beside `-deep` ones.
+- Calls of foundry workers count for this only beside `-deep` ones. `foundryHooks` under
+  `feedback:` changes that: `never` for none, `always` for all. But only calls that Haskell makes
+  or repeats are looked at: with `foundryRuns: step` all of them, else those that are replayed
+  there. Runs that stay in Rust, as most do with `foundryRuns: fast`, never count, with `always`
+  neither. To measure what `always` is worth, use `foundryRuns: step`.
 
 So the numbers of a kind in a mixed campaign do not say what it would find alone. To compare
 kinds, give each a campaign of its own. `contractInteractions: false` ends this exchange, but
@@ -190,7 +194,10 @@ makes the same calls beside other kinds as alone. Single rules for feedback have
 (`legacy`, `keepWays`, `revive`, `partial`, `off`), `epochRefreshSeqs`, `corpusSelection`
 (`hybrid`, `weighted`, `rank`, `uniform`), `repeatMutation`, `freshShareCap`, `foundryHooks`
 (`default`, `never`, `always`), and `shareWeight` (`maxPlusOne`, `median`). Keys omitted
-under `feedback:` inherit the version 5.0 defaults from `contractInteractions` and `fairCorpus`.
+under `feedback:` inherit the version 5.0 defaults from `contractInteractions` and `fairCorpus`;
+keys that are given go before these two. One line at the start of the log has all of them, and the
+`mutConsts` that are in use: `explicit` from the config, `raised` from `[1, 1, 1, 1]` to
+`[1, 1, 1, 75]` by `repeatMutation`, or `default`.
 
 What all kinds share with every setting:
 
@@ -222,14 +229,21 @@ So all but echidna workers go on, and two threads beside them do this work:
    result that fails there replaces the sequence before.
 
 `hevm has to confirm: 2` in the status line says how many failures wait. When the
-time or test limit is up, the workers stop fuzzing and help with both, each with another
-failure, until none waits and all are short, for `shrinkTimeout` seconds at most (120, and 0
-or null is no limit). After that each failed test keeps the last sequence that hevm confirmed,
-and the report says `Shortening deadline reached: partially shortened (3/5)`: three of five
-were done. What still waits for hevm then, or when the campaign is stopped by hand, stays in
-`waiting`, and the next start runs it again. Echidna workers shorten their own failures, within
-the same time after the time limit; in a campaign with only such workers a test that was not
-done says `shrinking 37/5000`.
+time or test limit is up, the workers stop fuzzing and help with both. First hevm runs all
+failures that wait, two at a time and however long that takes. Then the workers make the
+sequences shorter, each that of another failure, for `shrinkTimeout` seconds at most (120, and 0
+or null is no limit). That time begins for all when the last worker has stopped fuzzing. One that
+stops earlier helps for as long and then leaves, without an end for the others. After the deadline
+each failed test keeps the last sequence that hevm confirmed, and the report says `Shortening
+deadline reached: partially shortened (3/5)`: three of five were done. The JSON output has
+`"shrinkTimedOut": true`, `"shortened": 3` and `"failedTotal": 5` then.
+
+What still waits for hevm when the campaign is stopped by hand stays in `waiting`, and the next
+start runs it again. The report says `Unconfirmed evm2 failures waiting for hevm: 2`, the JSON
+output has `"pendingConfirmations": 2`, and the exit code is 1, as for a failed test.
+
+Echidna workers shorten their own failures, for as long after the time limit. If that was not
+enough, the log says `Shortening deadline reached (shrinkTimeout)`, and the test `shrinking 37/5000`.
 
 `Unconfirmed engine disagreements: 7` in the report, and `unconfirmed` in the JSON output, count
 how often hevm did not confirm what evm2 found, or a call or sequence ended differently. One
@@ -311,8 +325,10 @@ Found by: withdraw(uint256): foundry after 5210 calls of a worker, echidna after
 Failures found by: only echidna 2, only foundry 1, several 14 (cross-sharing active)
 ```
 
-`(cross-sharing active)` stands there with `contractInteractions: true`: the kinds learned from
-each other, so "only foundry" does not mean that foundry workers alone would have found it.
+`(cross-sharing active)` stands there when the kinds learned from each other, so "only foundry"
+does not mean that foundry workers alone would have found it. That is so when `interactionNovelty`
+is on for two kinds besides foundry or for foundry workers that `foundryHooks` lets take part, and
+when `crossShareCoverage` or `swarmOnBreak` is on beside `-deep` workers.
 
 With `-deep` workers the first line also says who left the state at which the
 sequence of the failure began, as in `echidna-deep after 71185 calls of a worker, from a
