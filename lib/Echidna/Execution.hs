@@ -547,10 +547,14 @@ noteStored :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m ()
 noteStored = asks (.evm2) >>= mapM_ (\evm2 -> do
   slot <- gets (.covSlot)
   wrote <- liftIO $ writtenBy evm2 slot
-  let new = List.nub $ take maxStored wrote
-  -- each value once, at the place of its last write
-  unless (null new) $ modify' $ \worker ->
-    (worker { storedValues = force $ take maxStored $ new <> filter (`notElem` new) worker.storedValues } :: WorkerState))
+  unless (null wrote) $ modify' $ \worker ->
+    (worker { storedValues = rememberStored wrote worker.storedValues } :: WorkerState))
+
+-- | The remembered values after a call that wrote the first ones, the newest first. Each
+-- value is there once, at the place of its last write.
+rememberStored :: [W256] -> [W256] -> [W256]
+rememberStored wrote before = force $ take maxStored $ new <> filter (`notElem` new) before
+  where new = List.nub $ take maxStored wrote
 
 -- | Remember which contracts the last non-reverting call wrote storage to.
 noteTouched :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m [Addr]
@@ -646,7 +650,10 @@ checkStorageExtrema = asks (.evm2) >>= \case
       if null clean then pure False else do
         core <- gets (.core)
         ref <- asks (.slotExtrema)
-        hit <- liftIO $ atomicModifyIORef' ref $ \allMap ->
+        -- All workers share the reference. With the budget spent nothing can count until the
+        -- next refresh, which also forgets the slots, so none of them has to change it
+        spent <- liftIO $ maybe False ((>= maxExtremaPerCore) . fst) . MapStrict.lookup core <$> readIORef ref
+        hit <- if spent then pure False else liftIO $ atomicModifyIORef' ref $ \allMap ->
           let (tot, smap) = MapStrict.findWithDefault (0, MapStrict.empty) core allMap
               step (!t, !m, !found) (a, k, !b) = case MapStrict.lookup (a, k) m of
                 Nothing

@@ -472,13 +472,14 @@ shrinkAbiValue = \case
   AbiBytes n b        -> AbiBytes n <$> addNulls b
   AbiBytesDynamic b   -> fmap AbiBytesDynamic $ addNulls =<< shrinkBS b
   AbiString b         -> fmap AbiString       $ addNulls =<< shrinkBS b
-  AbiArray n t l      -> AbiArray n t <$> traverse shrinkAbiValue l
+  AbiArray n t l      -> AbiArray n t <$> traverse shrinkAbiValue' l
   AbiArrayDynamic t l -> getRandomR (0, 9 :: Int) >>=
-    -- 10% of chance of shrinking all elements
-    \case 0 -> AbiArrayDynamic t <$> traverse shrinkAbiValue l
+    -- 10% of chance of shrinking elements
+    \case 0 -> AbiArrayDynamic t <$> traverse shrinkAbiValue' l
           _ -> AbiArrayDynamic t <$> shrinkV l
   AbiTuple v          -> AbiTuple <$> traverse shrinkAbiValue' v
   AbiFunction a sel   -> pure $ AbiFunction a sel
+  -- each part by a coin of its own, so that one that has to stay can while the others shrink
   where shrinkAbiValue' x = liftM3 bool (pure x) (shrinkAbiValue x) getRandom
 
 -- | Given a 'SolCall', generate a random \"smaller\" (simpler) call.

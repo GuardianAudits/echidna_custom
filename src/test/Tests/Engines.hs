@@ -38,7 +38,7 @@ import Common (overrideQuiet, passed, runContract, runContractOn, solcV, solved,
 import Echidna (loadInitialCorpus, prepareContract)
 import Echidna.Config (parseConfig)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
-import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, untilKnown, workerOf)
+import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, slotWritesBy, touchedBy, untilKnown, workerOf, writtenBy)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
@@ -49,7 +49,7 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..), Shared(..), Worker(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestValue(..), didFail, isOptimizationTest)
-import Echidna.Types.Tx (Tx, basicTx)
+import Echidna.Types.Tx (Tx, TxResult(..), basicTx, getResult)
 import Echidna.Types.Worker (WorkerType(..))
 
 engineTests :: TestTree
@@ -283,6 +283,31 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
       ]
+  , testCase "only a call that evm2 ran to its end has written something" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+      conf <- failuresConf "assertion"
+      let file = "basic/engines-failures.sol" :| []
+          with = conf { campaignConf = conf.campaignConf { engine = FastEvm } } :: EConfig
+          target = testConfig.solConf.contractAddr
+      build <- compileContracts with.solConf file
+      (vm, env, _) <- prepareContract with file build (Just "Failures") 7
+      Just evm2 <- pure env.evm2
+      let play tx = callEvm2 env evm2 (workerOf evm2 0) Nothing Nothing (const (pure Nothing)) tx vm
+          wrote = (,,) <$> writtenBy evm2 0 <*> touchedBy evm2 0 <*> slotWritesBy evm2 0
+          ends how tx = play tx >>= \case
+            Right (_, result, _, _) -> getResult result @?= how
+            Left why -> assertFailure $ "evm2 did not run the call: " <> why
+      -- both write their argument to slot 0, and this one reverts after it
+      ends Stop $ call "real" 1
+      wrote >>= (@?= ([1], [target], [(target, 0, 1)]))
+      ends ErrorRevert $ call "realRevert" 7
+      wrote >>= (@?= ([], [], []))
+      -- a call that goes to hevm before the machine is asked does not leave those of the one before
+      ends Stop $ call "real" 4
+      wrote >>= (@?= ([4], [target], [(target, 0, 4)]))
+      play (basicTx "real" [AbiUInt 256 1] 0x10000 0x1234 12500000 (0, 0)) >>= \case
+        Left _ -> pure ()
+        Right _ -> assertFailure "evm2 ran a call of an address without a contract"
+      wrote >>= (@?= ([], [], []))
   , testGroup "what the library answers when it cannot go on"
       [ testCase "a panic of the library is caught in this program" $
           evm2Selftest >>= assertBool "the panic was not caught"

@@ -512,6 +512,11 @@ callEvm2
   -> IO (Either String (VM Concrete, VMResult Concrete, VM Concrete, Bool))
 callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
   started <- maybe (pure Nothing) readIORef machineOf
+  -- first of all: a call that ends before the machine runs it wrote nothing that is known here
+  forM_ started $ \worker -> do
+    writeIORef worker.wrote []
+    writeIORef worker.touched []
+    writeIORef worker.slotWrites []
   -- of a call that a core chose; the call itself is not decoded yet
   calldata <- maybe (pure Nothing) (fmap (fmap snd) . readIORef . (.asked)) started
   callWith calldata
@@ -535,9 +540,6 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
       writeIORef worker.alone alone
       -- until the answer is in, nothing is known about the machine's state
       hold worker Map.empty
-      writeIORef worker.wrote []
-      writeIORef worker.touched []
-      writeIORef worker.slotWrites []
       let run = untilKnown $ withWords (input ready forget) $ \p n -> alloca $ \len -> do
             when forget $ writeIORef worker.units IntMap.empty
             asked <- readIORef worker.asked
