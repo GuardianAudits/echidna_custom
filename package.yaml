@@ -12,8 +12,6 @@ ghc-options:
   - -feager-blackholing
   # https://github.com/haskell/cabal/issues/4739
   - -optP-Wno-nonportable-include-path
-  - -fspecialize-aggressively
-  - -fexpose-all-unfoldings
   - -Wunused-packages
 
 dependencies:

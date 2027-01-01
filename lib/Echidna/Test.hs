@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 {-# LANGUAGE GADTs #-}
 
 module Echidna.Test where

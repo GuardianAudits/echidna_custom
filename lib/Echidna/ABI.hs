@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 module Echidna.ABI where
 
 import Control.Monad (liftM2, liftM3, foldM, replicateM, zipWithM)

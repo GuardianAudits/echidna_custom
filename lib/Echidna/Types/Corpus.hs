@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 -- | The sequences that a kind of worker kept, with an index that finds those that began at
 -- one state without a look at the others.
 --

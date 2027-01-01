@@ -31,6 +31,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * The line `[EpochRefresh #N]`, when the pool of states is refreshed, is an event of the campaign like the other lines of the log, and no longer goes straight to stderr
 * Stored-number pooling (`noteStoredPool`) uses fewer temporary sets and `bitBucket` uses leading-zero bit counts instead of `Integer` division
 * Confirmation and shortening threads wait via STM `retry` instead of polling every 100 ms, and Foundry's shared replay queue (`Exchange.done`) compacts entries once all workers have read them while retaining start-corpus edges for restarted workers (replayed sequences imported after startup are not retained after all workers read them)
+* Aggressive GHC specialization and unfolding flags (`-fspecialize-aggressively -fexpose-all-unfoldings`) are now scoped to the hot fuzzing modules rather than applied globally, lowering compiler memory usage without throughput loss
 
 ### Fixed
 

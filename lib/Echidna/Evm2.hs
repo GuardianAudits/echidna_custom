@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 {-# LANGUAGE GADTs #-}
 
 -- | Runs calls in evm2, a fast EVM written in Rust (see @evm2/@), in place of

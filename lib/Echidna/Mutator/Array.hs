@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 module Echidna.Mutator.Array where
 
 import Control.Monad.Random.Strict (fromList, MonadRandom, getRandomR)
