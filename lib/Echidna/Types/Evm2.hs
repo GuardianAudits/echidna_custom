@@ -53,6 +53,8 @@ data Shared = Shared
     -- ^ The starting state, as 'base' has it
   , learned   :: IORef (Map Addr Contract)
     -- ^ Accounts of the live chain that calls asked for
+  , learnedSlots :: IORef (Map (Addr, W256) W256)
+    -- ^ And slots. The contracts of a 'VM' do not have them until a call writes to them
   , coverageOf :: Map CoreKind KindCoverage
     -- ^ For the kinds that need one of their own, see 'Echidna.Evm2.judgeIn'
   }
@@ -77,14 +79,12 @@ data Worker = Worker
     -- to hear what it did, and the calldata. Always 'Nothing' for other calls and other workers.
   , advice  :: IORef Advice
     -- ^ What the core said about the state after the last call that it chose
-  , wrote   :: IORef [W256]
-    -- ^ The values that the last call wrote to the storage and that are not zero. Nothing
-    -- after a call that reverted or that hevm made
   , touched :: IORef [Addr]
     -- ^ Accounts whose storage the last call modified. Nothing after a call that reverted or
     -- that hevm made
-  , slotWrites :: IORef [(Addr, W256, W256)]
-    -- ^ (contract, slot, value) writes of the last call, with the same exceptions
+  , slotWrites :: IORef [(Addr, W256, W256, W256)]
+    -- ^ The slots that are different after the last call: contract, slot, value before it,
+    -- value after it. With the same exceptions
   }
 
 -- | Which states a core wants to begin later runs at, by its own numbers.

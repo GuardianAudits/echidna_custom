@@ -68,6 +68,7 @@ import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.SavedState (Beginning(..), SavedState(..), StartPool(..), addState, emptyPool, nearest, ofNoPool, useState)
+import Echidna.Types.Stored (emptyStoredPool)
 import Echidna.Types.Test (EchidnaTest(..), FailsOn(..), TestState(..), TestType(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..))
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
@@ -251,7 +252,7 @@ coreTests = testGroup "Kinds of workers"
       made@(env, _, _) <- campaign 7 [Echidna, EchidnaDeep] 1
       fuzzAs 0 made
       left <- statesOf env
-      assertBool "states without values" $ not (null left) && any (not . null . (.storedValues)) left
+      assertBool "states without values" $ not (null left) && any ((/= emptyStoredPool) . (.storedValues)) left
       any didFail <$> mapM readIORef env.testRefs >>= (@?= False)
       fuzzAs 1 made
       any didFail <$> mapM readIORef env.testRefs >>= (@?= True)

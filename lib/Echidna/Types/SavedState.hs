@@ -6,9 +6,10 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Ord (comparing)
 
-import EVM.Types (VM, VMType(Concrete), W256)
+import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Types.Core (CoreKind)
+import Echidna.Types.Stored (StoredPool, emptyStoredPool)
 import Echidna.Types.Tx (Tx)
 
 -- | A state that a sequence left, for later ones to begin at. It shares with the
@@ -21,7 +22,7 @@ data SavedState = SavedState
   , leftBy :: Maybe CoreKind
     -- ^ In the pool of all workers the kind of the one that left it. Nothing for a state
     -- that a foundry core keeps for itself
-  , storedValues :: ![W256]
+  , storedValues :: !StoredPool
     -- ^ In the pool: values that the calls wrote to the storage, see 'WorkerState'
   , way :: ![Link]
     -- ^ In the pool: the states that lead there from setUp, this one first
@@ -37,7 +38,7 @@ data Link = Link
 
 -- | A state that no pool has
 ofNoPool :: VM Concrete -> [Tx] -> SavedState
-ofNoPool state calls = SavedState { state, calls, leftBy = Nothing, storedValues = [], way = [], lastUse = 0 }
+ofNoPool state calls = SavedState { state, calls, leftBy = Nothing, storedValues = emptyStoredPool, way = [], lastUse = 0 }
 
 -- | The pool at whose states the workers of 'isDeep' kinds begin
 data StartPool = StartPool

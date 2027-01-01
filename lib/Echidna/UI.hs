@@ -189,6 +189,7 @@ withEarlier maxReasons earlier worker = worker
   , totalGas = earlier.totalGas + worker.totalGas
   , usedStarts = Map.unionWith (\(began, found) (began', found') -> (began + began', found + found')) earlier.usedStarts worker.usedStarts
   , beginnings = Map.unionWith (+) earlier.beginnings worker.beginnings
+  , storedStats = earlier.storedStats <> worker.storedStats
   , sampledFunctions = Map.unionWith mergeSampleStats earlier.sampledFunctions worker.sampledFunctions
   , logicalCoverage = mergeLogicalCoverage maxReasons [earlier.logicalCoverage, worker.logicalCoverage]
     -- the reports name the seed of the campaign, not the one it went on with
@@ -203,6 +204,7 @@ withoutCounts worker = worker
   , totalGas = 0
   , usedStarts = mempty
   , beginnings = mempty
+  , storedStats = mempty <$ worker.storedStats
   , sampledFunctions = mempty
   , logicalCoverage = initialWorkerState.logicalCoverage
   }

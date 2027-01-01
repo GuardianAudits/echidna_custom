@@ -13,6 +13,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * `echidna --evm2-selftest` shows that a panic of the evm2 engine is caught in this very program. The release workflow runs it on the program of every platform before the upload
 * A workflow, `distro-ci.yml`, runs the Rust tests and compares the copied files with Foundry, for pull requests and before every release, with the Rust version of the release builds
 * `stored: {inStructs: true}` lets `-deep` workers put the numbers that they remember from the storage also into fields of structs, into arrays inside them, and into arrays with a length of their own. It is off by default, until it has been measured. See [docs/cores.md](docs/cores.md)
+* `stored: {byWriteKind: true}` tells numbers that were overwritten in place from new entries, such as elements of lists that only grow. New entries get a fifth of the 200 numbers that `-deep` workers remember, and no place among the 512 slots whose lowest and highest values count as new. Off by default too. `ECHIDNA_STORED_STATS=1` in the environment adds two lines about stored numbers to the report at the end
 
 ### Fixed
 

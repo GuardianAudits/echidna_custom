@@ -66,6 +66,7 @@ import Echidna.Types.Corpus (Corpus)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), FuzzerCmd(..))
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.SavedState (Beginning(..), Link(..), SavedState(..), StartPool(..), emptyPool, nearest, useState)
+import Echidna.Types.Stored (emptyStoredPool)
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), isOpen, isOptimizationTest)
 import Echidna.Types.Tx (Tx, TxResult(..), getResult)
 import Echidna.Types.Worker (WorkerEvent(..), WorkerType(..), CampaignEvent(..), WorkerStopReason(..))
@@ -131,7 +132,8 @@ runFuzzerAgent replayDone agent bus env = do
         , beganAt = Nothing
         , usedStarts = mempty
         , beginnings = mempty
-        , storedValues = []
+        , storedValues = emptyStoredPool
+        , storedStats = if env.storedStatsEnabled then Just mempty else Nothing
         , newCoverage = False
         , ncallseqs = 0
         , ncalls = 0

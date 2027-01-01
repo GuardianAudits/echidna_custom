@@ -4,27 +4,35 @@ module Tests.StoredNumbers (storedNumbersTests) where
 
 import Control.Monad (forM_, replicateM)
 import Control.Monad.Random.Strict (MonadRandom, Rand, StdGen, evalRand, getRandom, getRandomR, mkStdGen)
-import Control.Monad.State.Strict (evalStateT)
+import Control.Monad.State.Strict (evalStateT, runStateT)
 import Data.ByteString (ByteString)
 import Data.Either (isLeft)
+import Data.List (foldl')
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Vector qualified as V
 import Data.Yaml qualified as Y
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
-import Test.Tasty.QuickCheck (Gen, chooseInt, conjoin, counterexample, elements, forAll, oneof, testProperty, vectorOf, (===))
+import Test.Tasty.QuickCheck (Gen, chooseInt, conjoin, counterexample, elements, forAll, listOf, oneof, testProperty, vectorOf, (===))
 
+import EVM (cheatCode)
 import EVM.ABI (AbiType(..), AbiValue(..), abiValueType)
-import EVM.Types (W256)
+import EVM.Types (Addr, Contract(..), Expr(ConcreteStore), W256)
 
 import Echidna.ABI (GenDict(..), emptyDict, shrinkAbiValue)
 import Echidna.Config (defaultConfig)
-import Echidna.Execution (injectStoredValue, maxStoredDepth, rememberStored, withStoredValue)
+import Echidna.Evm2 (slotBefore)
+import Echidna.Execution (injectStoredValue, maxStoredDepth, withStoredValue)
+import Echidna.SymExec.Symbolic (forceAddr)
+import Echidna.Types (emptyAccount)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState, rulesFor)
 import Echidna.Types.Config (EConfig(..))
 import Echidna.Types.Core (CoreKind(..), Rules(..), isDeep, rulesOf)
-import Echidna.Types.Stored (StoredConf(..), defaultStoredConf)
+import Echidna.Types.Stored
 import Echidna.Types.Tx (Tx, basicTx)
+import Echidna.UI (withEarlier, withoutCounts)
 
 storedNumbersTests :: TestTree
 storedNumbersTests = testGroup "Stored numbers"
@@ -39,6 +47,141 @@ storedNumbersTests = testGroup "Stored numbers"
           rememberStored [1000 .. 1299] [1, 2, 3] @?= [1000 .. 1199]
           -- the cut comes before doubles are taken out
           rememberStored (replicate 199 7 <> [8, 9]) [1, 2] @?= [7, 8, 1, 2]
+      , testCase "zeros never, and without stored.byWriteKind all in one list, in the order of the writes" $
+          noteStoredPool False 200 [(0, 5), (7, 0), (3, 4), (0, 6), (9, 5)] StoredPool { updated = [4, 1], fresh = [] }
+            @?= StoredPool { updated = [5, 4, 6, 1], fresh = [] }
+      ]
+
+  , testGroup "What is remembered, with stored.byWriteKind"
+      [ testCase "what was overwritten and what is new, apart" $ do
+          let note = noteStoredPool True 200
+          note [] emptyStoredPool @?= emptyStoredPool
+          note [(0, 5), (7, 0), (3, 4), (0, 6), (0, 5), (1, 4)] emptyStoredPool @?= StoredPool { updated = [4], fresh = [5, 6] }
+          note [(0, 7), (1, 2)] StoredPool { updated = [3, 2], fresh = [6, 5] } @?= StoredPool { updated = [2, 3], fresh = [7, 6, 5] }
+          -- a value is in one of them only
+          note [(1, 5)] StoredPool { updated = [3], fresh = [6, 5] } @?= StoredPool { updated = [5, 3], fresh = [6] }
+          note [(0, 3)] StoredPool { updated = [3], fresh = [6] } @?= StoredPool { updated = [3], fresh = [6] }
+      , testCase "four fifths of the places for one, a fifth for the other, and what is left for both" $
+          forM_ [ ((0, 100), (0, 100)), ((100, 0), (100, 0)), ((0, 300), (0, 200)), ((300, 0), (200, 0))
+                , ((170, 100), (160, 40)), ((100, 30), (100, 30)), ((190, 20), (180, 20)), ((50, 190), (50, 150)) ] $ \((overwritten, new), wanted) -> do
+            let writes = [ (1, n) | n <- take overwritten [1000 .. 1999] ] <> [ (0, n) | n <- take new [5000 .. 5999] ]
+                -- at once, and one by one from the last
+                atOnce = noteStoredPool True 200 writes emptyStoredPool
+                oneByOne = foldr (\write -> noteStoredPool True 200 [write]) emptyStoredPool writes
+            sizes atOnce @?= wanted
+            sizes oneByOne @?= wanted
+            atOnce @?= StoredPool { updated = take (fst wanted) [1000 .. 1999], fresh = take (snd wanted) [5000 .. 5999] }
+      , testCase "a value that has no place among the overwritten ones can be a new one" $ do
+          let pool = noteStoredPool True 200 ((0, 200) : [ (0, n) | n <- [1001 .. 1039] ]) StoredPool { updated = [1 .. 200], fresh = [] }
+          pool @?= StoredPool { updated = [1 .. 160], fresh = 200 : [1001 .. 1039] }
+      , testProperty "never too many, never twice, never zero" $
+          forAll (listOf $ listOf $ (,) <$> chooseInt (0, 3) <*> chooseInt (0, 30)) $ \calls ->
+            let note pool call = noteStoredPool True 10 [ (fromIntegral old, fromIntegral new) | (old, new) <- call ] pool
+                every = [ pool.updated <> pool.fresh | pool <- scanl note emptyStoredPool calls ]
+            in conjoin [ counterexample (show values) $ length values <= 10 && 0 `notElem` values && Map.size (Map.fromList $ (, ()) <$> values) == length values | values <- every ]
+      ]
+
+  , testGroup "What is drawn"
+      [ testCase "one overwritten value is not most of what is drawn beside 40 new ones" $ do
+          let shares pool = length $ filter (== Just True) $ fmap snd <$> many 2000 (drawStoredValue pool)
+          -- 4 of 44, where a fixed share of four fifths would be 1600
+          shares StoredPool { updated = [1], fresh = [1001 .. 1040] } `isBetween` (100, 280)
+          -- as many of both: four fifths
+          shares StoredPool { updated = [1 .. 40], fresh = [1001 .. 1040] } `isBetween` (1500, 1700)
+      , testCase "with values of one sort only these, and with none nothing" $ do
+          many 100 (drawStoredValue emptyStoredPool) @?= replicate 100 Nothing
+          (fmap snd <$> many 100 (drawStoredValue StoredPool { updated = [1 .. 9], fresh = [] })) @?= replicate 100 (Just True)
+          (fmap snd <$> many 100 (drawStoredValue StoredPool { updated = [], fresh = [1 .. 9] })) @?= replicate 100 (Just False)
+      , testCase "half from the newest 50, for new ones too" $
+          forM_ [StoredPool { updated = [1 .. 200], fresh = [] }, StoredPool { updated = [], fresh = [1 .. 200] }] $ \pool ->
+            -- a half, and a quarter of the other half
+            length [ () | Just (n, _) <- many 2000 $ drawStoredValue pool, n <= 50 ] `isBetween` (1150, 1350)
+      , testCase "a sum or a difference is of two values of one sort" $ do
+          let big' = 2 ^ (100 :: Int)
+              made = many 5000 $ drawStoredValueWith True StoredPool { updated = [big', 2 * big'], fresh = [1 .. 40] }
+              ofBig = [ n | Just (n, True) <- made ]
+              ofSmall = [ n | Just (n, False) <- made ]
+          assertBool "mixed" $ all ((== 0) . (`mod` big')) ofBig && all (<= 80) ofSmall
+          assertBool "no sum" $ 3 * big' `elem` ofBig && any (> 40) ofSmall
+      ]
+
+  , testGroup "New lowest and highest values"
+      [ testProperty "without stored.byWriteKind as in version 5.0" $
+          forAll (listOf writesOf) $ \calls ->
+            conjoin $ zipWith (===)
+              (ended <$> scanl (\(st, _) -> stepSlotExtrema False 6 3 12 st) (noSlotExtrema, False) calls)
+              (ended <$> scanl (\(st, _) -> extrema50 6 3 12 st) (noSlotExtrema, False) calls)
+      , testProperty "the limits hold, whatever is written" $
+          forAll (elements [False, True]) $ \byWriteKind -> forAll (listOf writesOf) $ \calls ->
+            conjoin
+              [ counterexample (show slots) $ Map.size slots <= 6 && total <= 12 && total == sum [ count | (_, _, count) <- Map.elems slots ]
+                  && and [ low <= high && count <= 3 | (low, high, count) <- Map.elems slots ]
+                  && and [ addr /= cheats | (addr, _) <- Map.keys slots ]
+              | (slots, total) <- scanl (\st -> fst . stepSlotExtrema byWriteKind 6 3 12 st) noSlotExtrema calls ]
+      , testProperty "with the budget spent nothing changes" $
+          forAll writesOf $ \writes -> let spent = (Map.singleton (1, 1) (5, 5, 12), 12) in
+            conjoin [ stepSlotExtrema byWriteKind 6 20 12 spent writes === (spent, False) | byWriteKind <- [False, True] ]
+      , testProperty "with it new entries never take a place" $
+          forAll (listOf $ (,) <$> chooseInt (0, 5000) <*> chooseInt (1, 1000)) $ \entries ->
+            stepSlotExtrema True 512 48 384 noSlotExtrema [ (1, fromIntegral slot, 0, fromIntegral new) | (slot, new) <- entries ] === (noSlotExtrema, False)
+      , testCase "so a slot that is overwritten after many of them still gets one" $ do
+          let flood = [ (1, slot, 0, 7) | slot <- [1 .. 600] ]
+              late = [(2, 1, 4, 300)]
+              after byWriteKind = fst $ stepSlotExtrema byWriteKind 512 48 384 (fst $ stepSlotExtrema byWriteKind 512 48 384 noSlotExtrema flood) late
+          Map.lookup (2, 1) (fst $ after False) @?= Nothing
+          Map.size (fst $ after False) @?= 512
+          -- with the orders of both values
+          after True @?= (Map.singleton (2, 1) (3, 9, 0), 0)
+      , testCase "one that is known goes on with every kind of write" $ do
+          let known = fst $ step noSlotExtrema (4, 5)
+              step st (old, new) = stepSlotExtrema True 512 48 384 st [(1, 1, old, new)]
+          known @?= (Map.singleton (1, 1) (3, 3, 0), 0)
+          step known (5, 6) @?= (known, False)
+          step known (5, 0) @?= ((Map.singleton (1, 1) (0, 3, 1), 1), True)
+          step (fst $ step known (5, 0)) (0, 300) @?= ((Map.singleton (1, 1) (0, 9, 2), 2), True)
+          -- one that is not does not come in by being cleared
+          step noSlotExtrema (5, 0) @?= (noSlotExtrema, False)
+      , testCase "orders of magnitude" $
+          map bitBucket [0, 1, 2, 3, 4, 255, 256, maxBound] @?= [0, 1, 2, 2, 3, 8, 9, 256]
+      , testCase "what a slot held: in the contract, else on the live chain, else zero" $ do
+          let contract = emptyAccount { storage = ConcreteStore $ Map.fromList [(1, 11), (2, 0)] } :: Contract
+              live slot = Map.lookup slot $ Map.fromList [(1, 21), (2, 22), (3, 23)]
+          map (slotBefore (Just contract) live) [1 .. 4] @?= [11, 0, 23, 0]
+          map (slotBefore Nothing (const Nothing)) [1, 2] @?= [0, 0]
+      ]
+
+  , testGroup "Counters"
+      [ testCase "writes by their kind, without those of cheatcodes" $
+          countWrites [(1, 1, 0, 5), (1, 2, 0, 5), (1, 3, 4, 5), (1, 4, 4, 0), (cheats, 1, 0, 1)] mempty
+            @?= mempty { writesNew = 2, writesUpdate = 1, writesClear = 1 }
+      , testCase "draws, and they change nothing" $ do
+          let calls stats pool arguments =
+                drawn 1 $ runStateT (replicateM 400 $ withStoredValue $ txOf arguments) (worker stats pool)
+              worker stats pool = (deepWorker 0.5 True) { storedValues = pool, storedStats = stats } :: WorkerState
+              small = StoredPool { updated = [300], fresh = [400] }
+              counted pool arguments = do
+                let (made, end) = calls (Just mempty) pool arguments
+                    (made', end') = calls Nothing pool arguments
+                made @?= made'
+                end'.storedStats @?= Nothing
+                maybe (assertFailure "nothing was counted") pure end.storedStats
+          fits <- counted small [uint 256 1]
+          (fits.drawsInjected + fits.drawsMissedFit) `isBetween` (150, 250)
+          fits.drawsUpdated + fits.drawsFresh @?= fits.drawsInjected
+          assertBool "only one sort" $ fits.drawsUpdated > 0 && fits.drawsFresh > 0
+          (fits.drawsMissedFit, fits.drawsFull, fits.drawsEmpty) @?= (0, 0, 0)
+          none <- counted small [uint 8 1]
+          (none.drawsInjected, none.drawsMissedFit) @?= (0, none.drawsUpdated + none.drawsFresh)
+          full <- counted StoredPool { updated = [1 .. 160], fresh = [1001 .. 1040] } [uint 256 1]
+          full.drawsFull @?= full.drawsInjected
+          nothing <- counted emptyStoredPool [uint 256 1]
+          nothing @?= mempty { drawsEmpty = 400 }
+      , testCase "what a worker counted before a crash stays" $ do
+          let before = initialWorkerState { storedStats = Just mempty { writesNew = 3, extremaBudgetHits = 1 } } :: WorkerState
+              after = initialWorkerState { storedStats = Just mempty { writesNew = 4, drawsFresh = 2 } } :: WorkerState
+          (withEarlier 10 before after).storedStats @?= Just mempty { writesNew = 7, extremaBudgetHits = 1, drawsFresh = 2 }
+          (withEarlier 10 before $ withoutCounts after).storedStats @?= before.storedStats
+          (withEarlier 10 initialWorkerState initialWorkerState).storedStats @?= Nothing
       ]
 
   , testGroup "Where a remembered value goes"
@@ -173,6 +316,8 @@ storedNumbersTests = testGroup "Stored numbers"
   staysAlone = \case
     [a, b] -> a == uint 256 big && b /= a
     _ -> False
+  sizes (pool :: StoredPool) = (length pool.updated, length pool.fresh)
+  ended ((slots, total), hit) = (Map.toList slots, total, hit)
   isStruct = \case AbiTuple _ -> True; _ -> False
   given `elem'` wanted = counterexample (show given) $ given `elem` wanted
 
@@ -238,6 +383,11 @@ valueOf = \case
 txOf :: [AbiValue] -> Tx
 txOf arguments = basicTx "f" arguments 0x10000 0x20000 1000000 (0, 0)
 
+-- | The values after a call that wrote these, without @stored.byWriteKind@
+rememberStored :: [W256] -> [W256] -> [W256]
+rememberStored wrote before = pool.updated
+  where pool = noteStoredPool False maxStored ((0,) <$> wrote) StoredPool { updated = before, fresh = [] }
+
 -- | A new call of a worker with this share of 'storedShare', with and without
 -- @activeContracts@, that remembers these values.
 injected :: Double -> Bool -> [W256] -> [AbiValue] -> Rand StdGen Tx
@@ -245,11 +395,44 @@ injected = injectedBy id
 
 -- | The same with a change of the rules
 injectedBy :: (Rules -> Rules) -> Double -> Bool -> [W256] -> [AbiValue] -> Rand StdGen Tx
-injectedBy change storedShare activeContracts storedValues arguments = evalStateT (withStoredValue $ txOf arguments) worker
+injectedBy change storedShare activeContracts values arguments = evalStateT (withStoredValue $ txOf arguments) worker
   where
-  worker = initialWorkerState { rules, genDict, storedValues } :: WorkerState
-  rules = change (rulesOf EchidnaDeep) { storedShare } :: Rules
+  worker = before { rules = change before.rules, storedValues = StoredPool { updated = values, fresh = [] } } :: WorkerState
+  before = deepWorker storedShare activeContracts
+
+deepWorker :: Double -> Bool -> WorkerState
+deepWorker storedShare activeContracts = initialWorkerState { rules, genDict }
+  where
+  rules = (rulesOf EchidnaDeep) { storedShare } :: Rules
   genDict = emptyDict { activeContracts } :: GenDict
+
+-- | The account of the cheatcodes, which is no part of a protocol
+cheats :: Addr
+cheats = forceAddr cheatCode
+
+-- | The writes of a call, to few slots: contract, slot, value before, value after
+writesOf :: Gen [(Addr, W256, W256, W256)]
+writesOf = listOf $ (,,,) <$> elements [1, 2, cheats] <*> (fromIntegral <$> chooseInt (1, 5)) <*> value <*> value
+  where value = oneof [pure 0, (2 ^) <$> chooseInt (0, 255), fromIntegral <$> chooseInt (1, 1000)]
+
+-- | What 'Echidna.Execution.checkStorageExtrema' did in version 5.0, kept here to compare
+-- with. Do not change it. Only the check at the start is new: with the budget spent it took in
+-- slots that could not matter any more.
+extrema50 :: Int -> Int -> Int -> CoreSlotExtrema -> [(Addr, W256, W256, W256)] -> (CoreSlotExtrema, Bool)
+extrema50 maxSlots maxPerSlot maxTotal (smap, tot) writes
+  | tot >= maxTotal = ((smap, tot), False)
+  | otherwise = ((smap', tot'), foundAny)
+  where
+  clean = [ (a, k, bitBucket v) | (a, k, _, v) <- writes, a /= forceAddr cheatCode ]
+  (tot', smap', foundAny) = foldl' step (tot, smap, False) clean
+  step :: (Int, Map (Addr, W256) (Int, Int, Int), Bool) -> (Addr, W256, Int) -> (Int, Map (Addr, W256) (Int, Int, Int), Bool)
+  step (t, m, found) (a, k, b) = case Map.lookup (a, k) m of
+    Nothing
+      | Map.size m < maxSlots -> (t, Map.insert (a, k) (b, b, 0) m, found)
+      | otherwise -> (t, m, found)
+    Just (lo, hi, cnt)
+      | t < maxTotal && cnt < maxPerSlot && (b < lo || b > hi) -> (t + 1, Map.insert (a, k) (min lo b, max hi b, cnt + 1) m, True)
+      | otherwise -> (t, m, found)
 
 -- | Around the 50 values that are drawn more often, and around the limit
 pools :: [[W256]]

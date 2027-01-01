@@ -36,6 +36,7 @@ import EVM.Solidity (SolcContract(..), Method(..))
 import EVM.Dapp (DappInfo(..))
 
 import Echidna.Types.Solidity (SolConf(..))
+import Echidna.Types.Stored (emptyStoredPool)
 import Echidna.ABI (GenDict(..))
 import Echidna.Evm2 (handInCounts)
 import qualified Echidna.Exec
@@ -100,7 +101,8 @@ instance Agent SymbolicAgent where
           , beganAt = Nothing
           , usedStarts = mempty
           , beginnings = mempty
-          , storedValues = []
+          , storedValues = emptyStoredPool
+          , storedStats = Nothing
           , newCoverage = False
           , ncallseqs = 0
           , ncalls = 0

@@ -10,7 +10,6 @@ import GHC.Conc (numCapabilities)
 
 import EVM.Solvers (Solver(..))
 import EVM.ABI (AbiValue(..))
-import EVM.Types (W256)
 
 import Echidna.ABI (GenDict, emptyDict)
 import Echidna.LogicalCoverage.Types (LogicalCoverage, emptyLogicalCoverage)
@@ -19,7 +18,7 @@ import Echidna.Types.Core (CoreKind(..), DictionaryLimits, FoundryRuns, HowMany,
 import Echidna.Types.Engine (Engine)
 import Echidna.Types.SavedState (Beginning)
 import Echidna.Types.Coverage (CoverageFileType, HitCountsMode)
-import Echidna.Types.Stored (StoredConf(..))
+import Echidna.Types.Stored (StoredConf(..), StoredPool, StoredStats, emptyStoredPool)
 import Echidna.Types.Tx (TxResult(..))
 
 -- | Maximum number of functions that can be sampled simultaneously.
@@ -300,9 +299,11 @@ data WorkerState = WorkerState
     -- new coverage
   , beginnings  :: !(Map Beginning Int)
     -- ^ How often each way to begin was taken, by a worker of a deep kind
-  , storedValues :: ![W256]
+  , storedValues :: !StoredPool
     -- ^ With a pool of states: what the calls of the sequence of now, and those before the
-    -- state where it began, wrote to the storage. The newest first, see 'maxStored'
+    -- state where it began, wrote to the storage, see 'Echidna.Types.Stored.noteStoredPool'
+  , storedStats :: !(Maybe StoredStats)
+    -- ^ What was done with these, if it is counted, see 'storedStatsEnabled' in the 'Env'
   , newCoverage :: !Bool
     -- ^ Flag to indicate new coverage found
   , ncallseqs   :: !Int
@@ -337,7 +338,8 @@ initialWorkerState =
               , beganAt = Nothing
               , usedStarts = Map.empty
               , beginnings = Map.empty
-              , storedValues = []
+              , storedValues = emptyStoredPool
+              , storedStats = Nothing
               , newCoverage = False
               , ncallseqs = 0
               , ncalls = 0

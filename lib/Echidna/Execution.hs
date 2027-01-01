@@ -40,7 +40,7 @@ import Echidna.ABI
 import Echidna.Cluster.Breaks (onlyFor, collectBreak, collectFalsified, collectMissed, describeFailure, failedCall)
 import Echidna.Cluster.Hooks (finishSequence, isOwnCall)
 import Echidna.Events (extractEventValues)
-import Echidna.Evm2 (noteCause, noteChecked, slotWritesBy, touchedBy, writtenBy)
+import Echidna.Evm2 (noteCause, noteChecked, slotWritesWithPrevBy, touchedBy)
 import Echidna.Exec
 import Echidna.FoundBy (noteFound, stillLooks)
 import Echidna.HevmQueue (goesBeside, later, testsWithSecond, unsureTests)
@@ -57,6 +57,9 @@ import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(
 import Echidna.SymExec.Symbolic (forceAddr)
 import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addDiverseFrontierState, addFrontierState, addState, refreshPool)
 import Echidna.Types.Signature (FunctionName)
+import Echidna.Types.Stored
+  ( StoredConf(..), StoredPool, StoredStats(..), countDraw, countWrites, drawStoredValueWith, emptyStoredPool, isEmptyPool
+  , maxExtremaPerCore, maxExtremaPerSlot, maxStored, maxTrackedSlotsPerCore, noSlotExtrema, noteStoredPool, stepSlotExtrema )
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
 import Echidna.Transaction (removeCallTx, setupTx)
@@ -219,7 +222,7 @@ callseqWith coreRun origin publishState vm choices = do
       way = foldMap (.way) saved
       -- the corpus of a deep worker is for the calls after a state of the pool, the file has all
       afterStart = if isJust stateOf then drop (length before) else id
-  modify' $ \worker -> worker { beganAt = stateOf, storedValues = foldMap (.storedValues) saved }
+  modify' $ \worker -> worker { beganAt = stateOf, storedValues = maybe emptyStoredPool (.storedValues) saved }
   -- in a cluster it matters which calls found something, and each failed
   -- assertion counts
   foundRef <- liftIO $ newIORef (length before, [])
@@ -546,15 +549,18 @@ keepSequenceFrom way txs = do
 noteStored :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m ()
 noteStored = asks (.evm2) >>= mapM_ (\evm2 -> do
   slot <- gets (.covSlot)
-  wrote <- liftIO $ writtenBy evm2 slot
-  unless (null wrote) $ modify' $ \worker ->
-    (worker { storedValues = rememberStored wrote worker.storedValues } :: WorkerState))
+  writes <- liftIO $ slotWritesWithPrevBy evm2 slot
+  countStored $ countWrites writes
+  -- Not by the rules of this worker: its states are for workers of deep kinds, whatever left
+  -- them, and only these read the values. A foundry worker would put all into one list
+  byWriteKind <- asks (.cfg.campaignConf.stored.byWriteKind)
+  unless (null writes) $ modify' $ \worker ->
+    (worker { storedValues = noteStoredPool byWriteKind maxStored [ (old, new) | (_, _, old, new) <- writes ] worker.storedValues } :: WorkerState))
 
--- | The remembered values after a call that wrote the first ones, the newest first. Each
--- value is there once, at the place of its last write.
-rememberStored :: [W256] -> [W256] -> [W256]
-rememberStored wrote before = force $ take maxStored $ new <> filter (`notElem` new) before
-  where new = List.nub $ take maxStored wrote
+-- | Change the counters of stored numbers, if this worker has them.
+countStored :: MonadState WorkerState m => (StoredStats -> StoredStats) -> m ()
+countStored count = gets (.storedStats) >>= mapM_ (\before ->
+  let !stats = count before in modify' $ \worker -> (worker { storedStats = Just stats } :: WorkerState))
 
 -- | Remember which contracts the last non-reverting call wrote storage to.
 noteTouched :: (MonadIO m, MonadReader Env m, MonadState WorkerState m) => m [Addr]
@@ -614,27 +620,6 @@ checkInteraction tx _ = case tx.call of
       pure added
   _ -> pure False
 
--- | So many values of the storage are remembered. The chance to pick the right one falls
--- with their number, and an early one is lost when there are too few.
--- | Order-of-magnitude bucket of a 256-bit unsigned value: 0 for exact zero, 1..256 for bit-length.
-bitBucket :: W256 -> Int
-bitBucket 0 = 0
-bitBucket w = go (toInteger w) 0 128
-  where
-    go x acc 0 = acc + if x > 0 then 1 else 0
-    go x acc step =
-      let shifted = x `div` (2 ^ step)
-      in if shifted > 0 then go shifted (acc + step) (step `div` 2) else go x acc (step `div` 2)
-
-maxTrackedSlotsPerCore :: Int
-maxTrackedSlotsPerCore = 512
-
-maxExtremaPerSlot :: Int
-maxExtremaPerSlot = 48
-
-maxExtremaPerCore :: Int
-maxExtremaPerCore = 384
-
 -- | Treat a non-reverting storage write that pushes an already-tracked slot to a strictly new
 -- global min or max bit-bucket (including exact 0) as novel, so coverage-blind gradual state
 -- drift (e.g. capped rebases, repeated partial drains, compounding indices) keeps chaining.
@@ -645,39 +630,21 @@ checkStorageExtrema = asks (.evm2) >>= \case
     nseqs <- gets (.ncallseqs)
     if nseqs <= 50 then pure False else do
       slot <- gets (.covSlot)
-      writes <- liftIO $ slotWritesBy evm2 slot
-      let clean = [ (a, k, bitBucket v) | (a, k, v) <- writes, a /= forceAddr cheatCode ]
-      if null clean then pure False else do
+      writes <- liftIO $ slotWritesWithPrevBy evm2 slot
+      if null writes then pure False else do
         core <- gets (.core)
+        byWriteKind <- gets (.rules.storedByWriteKind)
         ref <- asks (.slotExtrema)
         -- All workers share the reference. With the budget spent nothing can count until the
         -- next refresh, which also forgets the slots, so none of them has to change it
-        spent <- liftIO $ maybe False ((>= maxExtremaPerCore) . fst) . MapStrict.lookup core <$> readIORef ref
-        hit <- if spent then pure False else liftIO $ atomicModifyIORef' ref $ \allMap ->
-          let (tot, smap) = MapStrict.findWithDefault (0, MapStrict.empty) core allMap
-              step (!t, !m, !found) (a, k, !b) = case MapStrict.lookup (a, k) m of
-                Nothing
-                  | MapStrict.size m < maxTrackedSlotsPerCore ->
-                      let !initTriple = (b, b, 0 :: Int)
-                      in (t, MapStrict.insert (a, k) initTriple m, found)
-                  | otherwise -> (t, m, found)
-                Just (lo, hi, cnt)
-                  | t < maxExtremaPerCore && cnt < maxExtremaPerSlot && (b < lo || b > hi) ->
-                      let !t' = t + 1
-                          !lo' = min lo b
-                          !hi' = max hi b
-                          !cnt' = cnt + 1
-                          !triple = (lo', hi', cnt')
-                      in (t', MapStrict.insert (a, k) triple m, True)
-                  | otherwise -> (t, m, found)
-              (!tot', !smap', !foundAny) = List.foldl' step (tot, smap, False) clean
-              !coreEntry = (tot', smap')
-          in (MapStrict.insert core coreEntry allMap, foundAny)
-        when hit $ modify' $ \ws -> ws { newCoverage = True }
-        pure hit
-
-maxStored :: Int
-maxStored = 200
+        spent <- liftIO $ maybe False ((>= maxExtremaPerCore) . snd) . MapStrict.lookup core <$> readIORef ref
+        if spent then False <$ countStored (\stats -> stats { extremaBudgetHits = stats.extremaBudgetHits + 1 }) else do
+          hit <- liftIO $ atomicModifyIORef' ref $ \extrema ->
+            let (new, found) = stepSlotExtrema byWriteKind maxTrackedSlotsPerCore maxExtremaPerSlot maxExtremaPerCore
+                  (MapStrict.findWithDefault noSlotExtrema core extrema) writes
+            in (MapStrict.insert core new extrema, found)
+          when hit $ modify' $ \ws -> ws { newCoverage = True }
+          pure hit
 
 -- | Put a value that stands in the storage into a new call right before it runs, now and
 -- then: some calls need a number that an earlier one worked out, and no event or returned
@@ -685,29 +652,22 @@ maxStored = 200
 -- Other workers than those with the rule throw no dice for it.
 withStoredValue :: (MonadRandom m, MonadState WorkerState m) => Tx -> m Tx
 withStoredValue tx = do
-  share <- gets (.rules.storedShare)
-  inStructs <- gets (.rules.storedInStructs)
-  values <- gets (.storedValues)
+  rules <- gets (.rules)
+  pool <- gets (.storedValues)
   activeOn <- gets (.genDict.activeContracts)
   case tx.call of
-    SolCall (name, arguments) | share > 0, not (null values) -> do
-      now <- (< share) <$> getRandom
-      if not now then pure tx else do
-        let n = length values
-        poolLen <- if n > 50 then (\recent -> if recent then 50 else n) <$> getRandom else pure n
-        v1 <- (values !!) <$> getRandomR (0, poolLen - 1)
-        value <- if activeOn && poolLen >= 2
-          then getRandomR (0 :: Int, 9) >>= \case
-            0 -> do
-              v2 <- (values !!) <$> getRandomR (0, poolLen - 1)
-              let tot = toInteger v1 + toInteger v2
-              pure $ if tot < 2 ^ (256 :: Int) then fromInteger tot else v1
-            1 -> do
-              v2 <- (values !!) <$> getRandomR (0, poolLen - 1)
-              pure $ if v1 >= v2 then v1 - v2 else v2 - v1
-            _ -> pure v1
-          else pure v1
-        maybe tx (\changed -> tx { call = SolCall (name, changed) } :: Tx) <$> injectStoredValue inStructs value arguments
+    SolCall (name, arguments)
+      | rules.storedShare <= 0 -> pure tx
+      | isEmptyPool pool -> tx <$ countStored (\stats -> stats { drawsEmpty = stats.drawsEmpty + 1 })
+      | otherwise -> do
+          now <- (< rules.storedShare) <$> getRandom
+          drawn <- if now then drawStoredValueWith activeOn pool else pure Nothing
+          case drawn of
+            Nothing -> pure tx
+            Just (value, wasUpdated) -> do
+              changed <- injectStoredValue rules.storedInStructs value arguments
+              countStored $ countDraw pool wasUpdated (isJust changed)
+              pure $ maybe tx (\new -> tx { call = SolCall (name, new) } :: Tx) changed
     _ -> pure tx
 
 -- | The arguments with this value in one place that has room for it, or 'Nothing' when none has.
@@ -833,18 +793,18 @@ partsWithRoom value depth = go maxStoredNodes . zip [0 ..]
 
 -- | Let the workers of 'isDeep' kinds begin at the state that these calls led to from setUp
 -- on, the first of them by this way through the pool.
-leaveStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveStart :: Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
 leaveStart = leaveStartWith addState
 
-leaveFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
 leaveFrontierStart = leaveStartWith addFrontierState
 
-leaveDiverseFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+leaveDiverseFrontierStart :: Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
 leaveDiverseFrontierStart = leaveStartWith addDiverseFrontierState
 
 leaveStartWith
   :: (Int -> [Tx] -> SavedState -> StartPool -> StartPool)
-  -> Env -> CoreKind -> [Link] -> [Tx] -> [W256] -> VM Concrete -> IO ()
+  -> Env -> CoreKind -> [Link] -> [Tx] -> StoredPool -> VM Concrete -> IO ()
 leaveStartWith addFn env kind way txs storedValues vm = forM_ env.starts $ \starts ->
   -- with the calls after it no sequence is longer than those of foundry workers
   when (length txs <= 4 * env.cfg.campaignConf.seqLen) $ do

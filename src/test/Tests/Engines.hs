@@ -4,7 +4,7 @@ module Tests.Engines (engineTests) where
 import Control.Concurrent.MVar (readMVar, withMVar)
 import Control.Concurrent.STM (readTVarIO)
 import Control.Exception (displayException, try)
-import Control.Monad (forM, forM_, unless)
+import Control.Monad (forM, forM_, unless, void)
 import Data.Aeson (FromJSON(..), eitherDecodeFileStrict, withObject, (.:))
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
@@ -38,7 +38,7 @@ import Common (overrideQuiet, passed, runContract, runContractOn, solcV, solved,
 import Echidna (loadInitialCorpus, prepareContract)
 import Echidna.Config (parseConfig)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
-import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, slotWritesBy, touchedBy, untilKnown, workerOf, writtenBy)
+import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, slotWritesBy, slotWritesWithPrevBy, touchedBy, untilKnown, workerOf, writtenBy)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
@@ -291,7 +291,8 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       build <- compileContracts with.solConf file
       (vm, env, _) <- prepareContract with file build (Just "Failures") 7
       Just evm2 <- pure env.evm2
-      let play tx = callEvm2 env evm2 (workerOf evm2 0) Nothing Nothing (const (pure Nothing)) tx vm
+      let playFrom before tx = callEvm2 env evm2 (workerOf evm2 0) Nothing Nothing (const (pure Nothing)) tx before
+          play = playFrom vm
           wrote = (,,) <$> writtenBy evm2 0 <*> touchedBy evm2 0 <*> slotWritesBy evm2 0
           ends how tx = play tx >>= \case
             Right (_, result, _, _) -> getResult result @?= how
@@ -308,6 +309,19 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
         Left _ -> pure ()
         Right _ -> assertFailure "evm2 ran a call of an address without a contract"
       wrote >>= (@?= ([], [], []))
+      -- with what the slot held before the call: zero, a number, and that it is cleared
+      let writesFrom before tx wanted = playFrom before tx >>= \case
+            Right (_, _, after, _) -> after <$ (slotWritesWithPrevBy evm2 0 >>= (@?= wanted))
+            Left why -> assertFailure $ "evm2 did not run the call: " <> why
+      one <- writesFrom vm (call "real" 1) [(target, 0, 0, 1)]
+      five <- writesFrom one (call "real" 5) [(target, 0, 1, 5)]
+      writtenBy evm2 0 >>= (@?= [5])
+      -- the same number again is no write
+      same <- writesFrom five (call "real" 5) []
+      cleared <- writesFrom same (call "real" 0) [(target, 0, 5, 0)]
+      writtenBy evm2 0 >>= (@?= [])
+      slotWritesBy evm2 0 >>= (@?= [(target, 0, 0)])
+      void $ writesFrom cleared (call "real" 6) [(target, 0, 0, 6)]
   , testGroup "what the library answers when it cannot go on"
       [ testCase "a panic of the library is caught in this program" $
           evm2Selftest >>= assertBool "the panic was not caught"

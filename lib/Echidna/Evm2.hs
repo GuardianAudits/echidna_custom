@@ -21,6 +21,8 @@ module Echidna.Evm2
   , writtenBy
   , touchedBy
   , slotWritesBy
+  , slotWritesWithPrevBy
+  , slotBefore
   -- * For the runs that a foundry worker plays in Rust
   , blockWords
   , forgetState
@@ -230,9 +232,9 @@ resetWorkerMachine env slot = forM_ env.evm2 $ \evm2 -> forM_ (workerOf evm2 slo
 dropMachine :: IORef (Maybe Worker) -> IO ()
 dropMachine ref = mask_ $ atomicModifyIORef' ref (Nothing,) >>= mapM_ (\worker -> c_machineFree worker.machine)
 
--- | What the last call of this fuzz worker wrote to the storage.
+-- | The values that the last call of this fuzz worker wrote to the storage and that are not zero.
 writtenBy :: Evm2 -> Int -> IO [W256]
-writtenBy evm2 slot = maybe (pure Nothing) readIORef (workerOf evm2 slot) >>= maybe (pure []) (readIORef . (.wrote))
+writtenBy evm2 slot = (\writes -> [ new | (_, _, _, new) <- writes, new /= 0 ]) <$> slotWritesWithPrevBy evm2 slot
 
 -- | Accounts whose storage the last non-reverting call of this worker modified.
 touchedBy :: Evm2 -> Int -> IO [Addr]
@@ -240,7 +242,11 @@ touchedBy evm2 slot = maybe (pure Nothing) readIORef (workerOf evm2 slot) >>= ma
 
 -- | (contract, slot, newValue) writes of the last non-reverting call of this worker.
 slotWritesBy :: Evm2 -> Int -> IO [(Addr, W256, W256)]
-slotWritesBy evm2 slot = maybe (pure Nothing) readIORef (workerOf evm2 slot) >>= maybe (pure []) (readIORef . (.slotWrites))
+slotWritesBy evm2 slot = (\writes -> [ (addr, key, new) | (addr, key, _, new) <- writes ]) <$> slotWritesWithPrevBy evm2 slot
+
+-- | (contract, slot, oldValue, newValue), the same with what the slot held before the call.
+slotWritesWithPrevBy :: Evm2 -> Int -> IO [(Addr, W256, W256, W256)]
+slotWritesWithPrevBy evm2 slot = maybe (pure Nothing) readIORef (workerOf evm2 slot) >>= maybe (pure []) (readIORef . (.slotWrites))
 
 -- | The first call decides which state is the starting state.
 sharedFor :: Env -> Evm2 -> VM Concrete -> IO Shared
@@ -256,8 +262,9 @@ sharedFor env evm2 vm = readMVar evm2.shared >>= \case
       base <- withWords ((fromIntegral vm.env.chainId :) . (live :) . accounts encoded) c_baseNew
       when (base == nullPtr) $ fail "evm2: evm2_base_new panicked"
       learned <- newIORef Map.empty
+      learnedSlots <- newIORef Map.empty
       coverageOf <- coverageByKind env
-      let shared = Shared { base, start = contracts, learned, coverageOf }
+      let shared = Shared { base, start = contracts, learned, learnedSlots, coverageOf }
       pure (Just shared, shared)
 
 -- | For each kind of worker what is covered now, by setUp, when there are
@@ -304,7 +311,6 @@ workerFor shared ref counts rule = readIORef ref >>= \case
     alone <- newIORef False
     asked <- newIORef Nothing
     advice <- newIORef noAdvice
-    wrote <- newIORef []
     touched <- newIORef []
     slotWrites <- newIORef []
     -- nobody else knows the machine yet
@@ -316,7 +322,7 @@ workerFor shared ref counts rule = readIORef ref >>= \case
           Just (kind, MedusaNew) -> Just $ BySteps $ coveragesOf shared kind
           Just (kind, _) -> ByCoverage <$> nonEmpty (coveragesOf shared kind)
           Nothing -> Nothing
-        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, wrote, touched, slotWrites }
+        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, touched, slotWrites }
     writeIORef ref (Just worker)
     pure worker
 
@@ -514,7 +520,6 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
   started <- maybe (pure Nothing) readIORef machineOf
   -- first of all: a call that ends before the machine runs it wrote nothing that is known here
   forM_ started $ \worker -> do
-    writeIORef worker.wrote []
     writeIORef worker.touched []
     writeIORef worker.slotWrites []
   -- of a call that a core chose; the call itself is not decoded yet
@@ -616,9 +621,17 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     logs <- getLogs
     learned <- lift $ readIORef shared.learned
     changes <- times getChange
-    lift $ writeIORef worker.wrote [ value | change <- changes, (_, value) <- change.slots, value /= 0 ]
     lift $ writeIORef worker.touched $ if reverted then [] else [ change.changedAt | change <- changes, not (null change.slots) ]
-    lift $ writeIORef worker.slotWrites $ if reverted then [] else [ (change.changedAt, k, v) | change <- changes, (k, v) <- change.slots ]
+    liveSlots <- lift $ readIORef shared.learnedSlots
+    let writes =
+          [ (change.changedAt, slot, slotBefore known live slot, value)
+          | not reverted, change <- changes
+          , let isNew = testBit change.flags 1
+                known = if isNew then Nothing else contractBefore learned vm.env.contracts change
+                live slot = if isNew then Nothing else Map.lookup (change.changedAt, slot) liveSlots
+          , (slot, value) <- change.slots ]
+    -- evaluated, or the list could refer to the state before the call
+    lift $ writeIORef worker.slotWrites $! foldl' (\() (!_, !_, !_, !_) -> ()) () writes `seq` writes
     let !contracts = foldl' (applyChange learned) vm.env.contracts changes
         result = if reverted then VMFailure (Revert output) else VMSuccess output
         !earlier = ready.logs
@@ -669,6 +682,8 @@ getMissingKey env shared kind = getAddress >>= \a -> case kind of
     atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
   _ -> getNum <&> \slot -> (MissingSlot a slot,) $ do
     value <- fetchSlot env a slot
+    -- here first: as soon as the machines have it another worker can write to it
+    atomicModifyIORef' shared.learnedSlots $ \m -> (Map.insert (a, slot) value m, ())
     withWords (address a . num slot . num value) (\p _ -> c_learnSlot shared.base p) >>= checkStatus "evm2_learn_slot"
 
 -- | An account that a call changed: what is new of it.
@@ -691,12 +706,23 @@ getChange = do
   slots <- times $ (,) <$> getNum <*> getNum
   pure Change { changedAt, flags, balance, nonce, code, slots }
 
+-- | The account before a change, if there was one. The first argument is what was learned
+-- from the live chain.
+contractBefore :: Map Addr Contract -> Contracts -> Change -> Maybe Contract
+contractBefore learned contracts change = Map.lookup (LitAddr change.changedAt) contracts <|> Map.lookup change.changedAt learned
+
+-- | What a slot of this contract held. The second argument says what the live chain has
+-- there, if a call asked for it: that is not in the contract until something is written.
+slotBefore :: Maybe Contract -> (W256 -> Maybe W256) -> W256 -> W256
+slotBefore contract live slot = fromMaybe 0 $ Map.lookup slot written <|> live slot
+  where written = maybe Map.empty (fromRight Map.empty . stored) contract
+
 -- | The contracts after a change. The first argument is what was learned from the live chain.
 applyChange :: Map Addr Contract -> Contracts -> Change -> Contracts
 applyChange learned contracts change = Map.insert (LitAddr change.changedAt) new contracts
   where
   fresh = initialContract (RuntimeCode (ConcreteRuntimeCode change.code))
-  known = fromMaybe emptyAccount $ Map.lookup (LitAddr change.changedAt) contracts <|> Map.lookup change.changedAt learned
+  known = fromMaybe emptyAccount $ contractBefore learned contracts change
   old | testBit change.flags 1 = fresh
       | testBit change.flags 0 = fresh { storage = known.storage } :: Contract
       | otherwise = known

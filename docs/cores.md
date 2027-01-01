@@ -47,7 +47,8 @@ one at which nobody began for the longest time leaves first.
   argument that has room for the value gets it, right before the call runs. The worker
   picks from the newest 200 values that the calls of its sequence wrote (half from the
   newest 50, half from all 200), those before its start included, including exact values
-  and sum/difference combinations into scalar or small fixed-size unsigned array arguments. Calls from the corpus stay as they are, and so do parts of packed slots:
+  and sum/difference combinations into scalar or small fixed-size unsigned array arguments,
+  see [Stored numbers](#stored-numbers). Calls from the corpus stay as they are, and so do parts of packed slots:
   only whole slots are remembered, and not those that a call in hevm wrote. The other kinds
   do without this, like the programs that they follow.
 - An `echidna-deep` worker takes a known address for three of four address arguments. For
@@ -56,11 +57,73 @@ one at which nobody began for the longest time leaves first.
 - In a cluster the end of each sequence that came from another shard is such a state too.
   An `echidna-deep` worker also makes sequences with these pieces as an echidna worker does,
   and those begin after `setUp`.
+- A sequence is also kept when one of its calls takes a storage slot to an order of
+  magnitude that it never had, see [New lowest and highest values](#new-lowest-and-highest-values).
 - Without a `-deep` kind in the list no state is kept, and everything runs as before.
 
 A `medusish-deep` worker is the same for the rules of Medusa: a medusish worker (see below)
 whose sequences begin at such states, from the same pool. Its corpus is not pruned, because
 it has only the calls after a start, and those cannot be judged from `setUp`.
+
+### Stored numbers
+
+Two more rules for the numbers that `-deep` workers remember are off by default. Nobody has
+measured yet what they are worth. The other kinds never go by them.
+
+```yaml
+stored:
+  inStructs: false
+  byWriteKind: false
+```
+
+`inStructs: true` puts a number also into fields of structs, into arrays inside them, and into
+arrays with a length of their own. Without it a handler whose arguments are all in a struct
+never gets one. First one of the arguments is drawn, a number or a struct that has room, then
+one of its fields, and so on. So a struct with many fields counts as much as one plain number
+beside it. Arrays that are arguments themselves get a number only when no number and no struct
+has room. A handler with a number that has room and without structs does the same with the key
+as without it. Limits: 4 structs or arrays inside each other, 32 fields of a struct, 8 elements
+of an array, 256 values of one argument.
+
+`byWriteKind: true` looks at what a slot held before the call:
+
+| Before → after | What it mostly is | In the 200 numbers | In the 512 slots below |
+|---|---|---|---|
+| 0 → X | a new entry: an element of a list, a new key, a first use | 40 places | comes in only later, when it is overwritten |
+| X → Y | a number that is kept up to date | 160 places | comes in, with both values |
+| X → 0 | something that is cleared | never | counts for a slot that is known |
+
+What one sort does not use of its places the other gets. When a call takes a number, each one
+that was overwritten counts for four new entries. So a suite that writes long notes with every
+call no longer pushes out the few numbers that matter. This is for all states of the pool,
+whatever kind of worker left them.
+
+`ECHIDNA_STORED_STATS=1` in the environment adds two lines to the report at the end, for
+measurements: how many writes were of each sort, where the numbers that calls took came from,
+how many found no argument with room, and how many calls wrote after the last extremum that
+counts. All workers are counted together, also while they replay the start corpus. Without
+`byWriteKind` all numbers that are drawn count as overwritten, for they are in one list.
+
+### New lowest and highest values
+
+Coverage does not see a number that grows or falls slowly: an index that compounds, a pool that
+is drained in parts. So with `contractInteractions: true`, the default, a call also counts as
+new when it takes a storage slot to an order of magnitude (a number of bits, 0 for zero) below
+the lowest or above the highest one that it had. The sequence goes into the corpus and its
+state into the pool, if there is one, where the last four of this sort leave after the others.
+Only calls in evm2 count that did not revert, after the first 50 sequences of a worker and not
+while the start corpus is replayed. This holds for every kind of worker, for foundry workers only
+beside `-deep` ones.
+
+Each kind of worker has limits of its own, which all its workers share:
+
+- 512 slots. The first ones that are written get the places, and keep them.
+- 48 times for each slot.
+- 384 times in all. Then the rule is off for that kind.
+
+All of this starts again when a campaign with `-deep` workers has found no new failure and fewer
+than 500 new instructions for 15 minutes, together with the pool of states. A campaign that goes
+on finding code never gets there, so for it these limits are for the whole run.
 
 ## Foundry workers
 

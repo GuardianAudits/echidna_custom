@@ -50,6 +50,7 @@ Do not break these. If a task seems to need it, stop and ask.
 |---|---|
 | `Config.hs`, `Types/Config.hs` | Parses the YAML config and sets defaults; `EConfig` and the shared `Env` |
 | `Types/Core.hs` | Kinds of workers and their rules |
+| `Types/Stored.hs` | Numbers remembered from the storage, and the lowest and highest values of slots, pure |
 | `Types/SavedState.hs` | The pool of states at which `-deep` workers begin sequences |
 | `Agent/Fuzzer.hs` | The loop of a fuzz worker: chooses the start, makes sequences |
 | `Execution.hs` | Runs sequences, checks tests, updates coverage and corpus; corpus replay |

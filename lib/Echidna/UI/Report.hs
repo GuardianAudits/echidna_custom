@@ -31,6 +31,7 @@ import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
 import Echidna.Types.SavedState (Beginning(..))
+import Echidna.Types.Stored (StoredStats(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail, isOptimizationTest)
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxConf(..), TxResult)
 import Echidna.Types.Worker
@@ -85,7 +86,7 @@ ppCampaign workerStates = do
     , corpusPrinted
     , seedPrinted
     , callsPrinted
-    ] ++ kindsPrinted ++ ppUsedStarts workerStates ++ toList (ppFoundryCores env workerStates) ++
+    ] ++ kindsPrinted ++ ppUsedStarts workerStates ++ ppStoredStats workerStates ++ toList (ppFoundryCores env workerStates) ++
     [ logicalCoveragePrinted ]
 
 -- | A line for each kind of fuzz worker, when there are several.
@@ -141,6 +142,18 @@ ppUsedStarts workerStates = [ "Began at states: " <> intercalate ", " (map line 
     [ (OwnState, "where a sequence of the corpus did"), (BeforeIt, "before that with the calls in between")
     , (OnTheWay, "on the way to a state"), (AfterSetUp, "after setUp"), (PassedOver, "sequences passed over") ]
   line ((kind, leftBy), (times, new)) = nameOf kind <> " at those of " <> nameOf leftBy <> " " <> show times <> " (" <> show new <> " with new coverage)"
+
+-- | What all workers did with numbers of the storage, if they counted it.
+ppStoredStats :: [WorkerState] -> [String]
+ppStoredStats workerStates = case foldMap (.storedStats) workerStates of
+  Nothing -> []
+  Just stats ->
+    [ "Stored numbers written: new " <> show stats.writesNew <> ", overwritten " <> show stats.writesUpdate
+        <> ", cleared " <> show stats.writesClear <> ", calls after the last extremum that counts " <> show stats.extremaBudgetHits
+    , "Stored numbers drawn: overwritten " <> show stats.drawsUpdated <> ", new " <> show stats.drawsFresh
+        <> ", used " <> show stats.drawsInjected <> ", no room " <> show stats.drawsMissedFit
+        <> ", with a full pool " <> show stats.drawsFull <> ", new calls with an empty pool " <> show stats.drawsEmpty
+    ]
 
 ppLogicalCoverage :: (MonadIO m, MonadReader Env m) => [WorkerState] -> m String
 ppLogicalCoverage workerStates = do
