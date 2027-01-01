@@ -28,7 +28,7 @@ it, and [CHANGELOG-distro.md](https://github.com/GuardianAudits/echidna_custom/b
 * hevm no longer keeps the input of every keccak until the end of a call. Only symbolic execution of hevm itself reads that set, and Echidna cleared it between transactions, but a long `setUp` held several gigabytes. A suite that took 8.6 GB with one worker now takes 2.6 GB
 * With `maxGasprice` above 0, a sender no longer gets the price of the unused gas at the end of each call. Echidna never takes money for gas, so senders became richer with every call.
 
-There is no Docker image of this release, because the image is built without evm2.
+The Docker image `ghcr.io/guardianaudits/echidna_custom/echidna:v5.0` has the same Linux programs as the archives, with evm2 and `echidna-hub`.
 
 ## 4.5.2
 

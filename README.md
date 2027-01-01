@@ -219,9 +219,8 @@ Echidna on. It provides a pre-built version of `echidna`, as well as
 `slither`, `crytic-compile`, `solc-select`, `nvm`, and `foundry` (including
 `forge`, `cast`, `anvil`, and `chisel`) under 200 MB.
 
-Note that the container images currently only build on x86 systems. Running them
-on ARM devices, such as Mac M1 systems, is not recommended due to the performance
-loss incurred by the CPU emulation.
+The images are for x86_64 and arm64. They have the Linux programs of the release,
+with the evm2 engine and `echidna-hub`.
 
 Different tags are available for the Docker container image:
 
@@ -229,8 +228,6 @@ Different tags are available for the Docker container image:
 |---------------|-------------
 | `vx.y.z`      | Build corresponding to release `vx.y.z`
 | `latest`      | Latest Echidna tagged release.
-| `edge`        | Most recent commit on the default branch.
-| `testing-foo` | Testing build based on the `foo` branch.
 
 To run the container with the latest Echidna version interactively, you can use
 something like the following command. It will map the current directory as
@@ -238,7 +235,7 @@ something like the following command. It will map the current directory as
 `echidna`:
 
 ```sh
-$ docker run --rm -it -v "$(pwd)":/src ghcr.io/crytic/echidna/echidna
+$ docker run --rm -it -v "$(pwd)":/src ghcr.io/guardianaudits/echidna_custom/echidna
 ```
 
 Otherwise, if you want to locally build the latest version of Echidna, we
@@ -248,6 +245,10 @@ following command to build the Docker container image:
 ```sh
 $ docker build -t echidna -f docker/Dockerfile --target final-ubuntu .
 ```
+
+This compiles Echidna with Stack, without evm2. For an image with evm2, put the
+programs of a release into `programs/root/.local/bin` and add
+`--build-context builder-echidna=./programs`.
 
 Then, you can run the `echidna` image locally. For example, to install solc
 0.5.7 and check `tests/solidity/basic/flags.sol`, you can run:

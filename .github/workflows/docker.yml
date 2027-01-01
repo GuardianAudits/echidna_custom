@@ -1,14 +1,12 @@
 name: Docker
 
+# The image has the Linux programs of a published release, so evm2 and echidna-hub
+# are in it. After publishing v5.0, push the tag docker-v5.0: it makes the images
+# v5.0 and latest.
 on:
   push:
-    branches:
-      - master
     tags:
-      - '*'
-      # the image is built without evm2, the engine of these releases
-      - '!distro-echidna-v*'
-      - '!v*'
+      - 'docker-v*'
 
 permissions: {}
 
@@ -28,6 +26,25 @@ jobs:
           - platform: linux/arm64
             os: ubuntu-24.04-arm
     steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Download the programs of the release
+        run: |
+          release=${TAG#docker-}
+          archive="echidna-${release#v}-$(uname -m)-linux.tar.gz"
+          gh release download "$release" --repo "$REPOSITORY" --pattern "$archive" --pattern SHA256SUMS
+          grep " $archive\$" SHA256SUMS | sha256sum --check
+          mkdir -p programs/root/.local/bin
+          tar -xzf "$archive" -C programs/root/.local/bin
+          [[ "$(programs/root/.local/bin/echidna --version)" == *" ${release#v} with evm2" ]]
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+
       - name: Prepare
         run: |
           echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
@@ -47,13 +64,8 @@ jobs:
           images: |
             ghcr.io/${{ github.repository }}/echidna
             name=trailofbits/echidna,enable=${{ github.repository == 'crytic/echidna' }}
-          # a distro-echidna release is not the newest Echidna
-          flavor: |
-            latest=${{ startsWith(github.ref, 'refs/tags/distro-') && 'false' || 'auto' }}
           tags: |
-            type=ref,event=tag
-            type=ref,event=branch,prefix=testing-
-            type=edge
+            type=match,pattern=docker-(v.*),group=1
 
       - name: Extract image names (Ubuntu & NVM variant)
         id: name-ubuntu
@@ -81,6 +93,10 @@ jobs:
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7
         id: build-ubuntu
         with:
+          context: .
+          # in place of the stage that compiles Echidna with Stack, without evm2
+          build-contexts: |
+            builder-echidna=./programs
           platforms: ${{ matrix.platform }}
           target: final-ubuntu
           file: docker/Dockerfile
@@ -145,13 +161,8 @@ jobs:
           images: |
             ghcr.io/${{ github.repository }}/echidna
             name=trailofbits/echidna,enable=${{ github.repository == 'crytic/echidna' }}
-          # a distro-echidna release is not the newest Echidna
-          flavor: |
-            latest=${{ startsWith(github.ref, 'refs/tags/distro-') && 'false' || 'auto' }}
           tags: |
-            type=ref,event=tag
-            type=ref,event=branch,prefix=testing-
-            type=edge
+            type=match,pattern=docker-(v.*),group=1
 
       - name: Create manifest list and push (Ubuntu & NVM variant)
         working-directory: ${{ runner.temp }}/digests/ubuntu
