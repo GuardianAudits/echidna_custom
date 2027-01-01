@@ -37,8 +37,9 @@ one at which nobody began for the longest time leaves first.
   a state on the way to it, `setUp` included, all with the same chance.
 - The report counts all of this under "Began at states".
 
-- All calls it makes are its own choice, by the rules, the corpus and the coverage of its
-  kind. It gets no calls of other workers, and the others get nothing from it.
+- It chooses its calls by the rules, the corpus and the coverage of its kind. With
+  `contractInteractions: true`, the default, some sequences and calls of other kinds come in
+  too, and the others get some of its own, see [What they share](#what-they-share).
 - A file in the corpus folder, and the sequence of a failure, has all calls from `setUp`
   on, up to five times `seqLen`. Like those of foundry workers its failures are run in hevm and
   shortened beside the workers.
@@ -167,10 +168,27 @@ keeps all can use. As in Medusa the numbers of the sources are always arguments,
 
 ## What they share
 
-A worker of one kind makes the same calls beside other kinds as alone. Medusish workers
-also change nothing in what the others write to files.
+Each kind has rules, a corpus and a judgement of what is new of its own. Foundry workers also
+have a dictionary that gets nothing from the others.
 
-What they share:
+With `contractInteractions: true`, the default, the kinds are not isolated beyond that:
+
+- A call that changes storage and names a contract that is in use, for the first time for its
+  kind, goes into the dictionaries of all workers but the foundry ones.
+- A sequence that covers what no worker covered before also goes into the corpora of
+  `echidna-deep` and `medusish-deep` workers, once its worker has made 500 sequences. So does
+  the sequence of a new failure. The states after them get places of their own in the pool,
+  and up to one in five sequences of `-deep` workers begins at one of these.
+- Calls of foundry workers count for this only beside `-deep` ones.
+
+So the numbers of a kind in a mixed campaign do not say what it would find alone. To compare
+kinds, give each a campaign of its own. `contractInteractions: false` ends this exchange, but
+it also switches off other rules, such as the one for lowest and highest values, and `-deep`
+workers still begin at states that other kinds left. Without `-deep` kinds a worker then
+makes the same calls beside other kinds as alone. Single rules for feedback have switches
+under `feedback:`.
+
+What all kinds share with every setting:
 
 - The corpus on disk. All kinds load it at the start and write to the same folder.
   The foundry workers replay the start corpus together, each file once.
@@ -200,8 +218,19 @@ So all but echidna workers go on, and two threads beside them do this work:
    result that fails there replaces the sequence before.
 
 `hevm has to confirm: 2` in the status line says how many failures wait. When the
-time is up, the campaign goes on until none waits and all are short. When it is
-stopped by hand, the files in `waiting` stay, and the next start runs them again.
+time is up, the workers stop fuzzing and help with both, each with another failure, until none
+waits and all are short, for `shrinkTimeout` seconds at most (120, and 0 is no limit). After
+that each failed test keeps the last sequence that hevm confirmed, and the report says
+`Shortening deadline reached: partially shortened (3/5)`: three of five were done. What still
+waits for hevm then, or when the campaign is stopped by hand, stays in `waiting`, and the next
+start runs it again. Without a time limit there is no such deadline. Echidna workers shorten their
+own failures, within the same time; in a campaign with only such workers a test that was not done
+says `shrinking 37/5000`.
+
+`Unconfirmed engine disagreements: 7` in the report, and `unconfirmed` in the JSON output, count
+how often hevm did not confirm what evm2 found, or a call or sequence ended differently. One
+failure can count many times, because it is found again after every later call of a sequence.
+The folder `unconfirmed` has the same sequence only once.
 
 ## What foundry workers call
 
@@ -275,8 +304,11 @@ too. That costs no run in hevm, and nobody shortens these failures:
 
 ```
 Found by: withdraw(uint256): foundry after 5210 calls of a worker, echidna after 80112 calls of a worker
-Failures found by: only echidna 2, only foundry 1, several 14
+Failures found by: only echidna 2, only foundry 1, several 14 (cross-sharing active)
 ```
+
+`(cross-sharing active)` stands there with `contractInteractions: true`: the kinds learned from
+each other, so "only foundry" does not mean that foundry workers alone would have found it.
 
 With `-deep` workers the first line also says who left the state at which the
 sequence of the failure began, as in `echidna-deep after 71185 calls of a worker, from a

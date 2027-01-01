@@ -5,7 +5,7 @@ import Control.Monad.Reader (MonadReader, MonadIO (liftIO), asks, ask, runReader
 import Data.Foldable (toList)
 import Data.IORef (readIORef, atomicModifyIORef')
 import Data.Function (on)
-import Data.List (intercalate, nub, nubBy)
+import Data.List (intercalate, isPrefixOf, nub, nubBy)
 import Data.Map qualified as Map
 import Data.Maybe (catMaybes, fromJust, fromMaybe, isNothing, mapMaybe)
 import Data.Primitive.PrimVar (atomicReadInt)
@@ -30,6 +30,8 @@ import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(..), coreOf, kindsIn, nameOf)
 import Echidna.Types.Corpus (corpusSize)
 import Echidna.Types.Coverage (coverageStatsExact)
+import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.HevmQueue (HevmQueue(..), ShrinkSummary(..))
 import Echidna.Types.SavedState (Beginning(..))
 import Echidna.Types.Stored (StoredStats(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), didFail, isOptimizationTest)
@@ -79,6 +81,8 @@ ppCampaign workerStates = do
   corpusPrinted <- ppCorpus
   let callsPrinted = ppTotalCalls workerStates
   kindsPrinted <- (<>) <$> ppKinds workerStates tests <*> liftIO (ppFoundBy env)
+  shortenedPrinted <- liftIO $ ppShortened env
+  unconfirmedPrinted <- liftIO $ ppUnconfirmed env
   logicalCoveragePrinted <- ppLogicalCoverage workerStates
   pure $ unlines $
     [ testsPrinted
@@ -86,8 +90,37 @@ ppCampaign workerStates = do
     , corpusPrinted
     , seedPrinted
     , callsPrinted
-    ] ++ kindsPrinted ++ ppUsedStarts workerStates ++ ppStoredStats workerStates ++ toList (ppFoundryCores env workerStates) ++
+    ] ++ shortenedPrinted ++ unconfirmedPrinted ++ kindsPrinted ++ ppUsedStarts workerStates ++ ppStoredStats workerStates ++ toList (ppFoundryCores env workerStates) ++
     [ logicalCoveragePrinted ]
+
+-- | When the deadline came before all sequences were short: how many were.
+ppShortened :: Env -> IO [String]
+ppShortened env = do
+  recorded <- maybe (pure Nothing) (readIORef . (.shrinkSummary)) env.hevmQueue
+  pure [ "Shortening deadline reached: partially shortened (" <> show summary.shortened <> "/" <> show summary.total <> ")"
+       | Just summary <- [recorded], summary.timedOut ]
+
+ppUnconfirmed :: Env -> IO [String]
+ppUnconfirmed env = do
+  n <- countUnconfirmed env
+  pure [ "Unconfirmed engine disagreements: " <> show n | n > 0 ]
+
+-- | How often hevm did not confirm what evm2 found, or a call or sequence ended differently
+-- when it ran again. Each time counts, as in the totals of 'Echidna.Evm2.noteTotals': one
+-- failure that only evm2 sees is found again after every later call of its sequence.
+countUnconfirmed :: Env -> IO Int
+countUnconfirmed env = case env.evm2 of
+  Nothing -> pure 0
+  Just evm2 -> do
+    notes <- readIORef evm2.notes
+    pure $ sum [ n | (note, n) <- Map.toList notes, any (`isPrefixOf` note) disagreements ]
+  where
+  -- how these notes begin. Behind that they have names of the suite, which can be anything
+  disagreements =
+    [ "evm2: hevm does not confirm "
+    , "evm2: DIFFERENT: "
+    , "evm2: sequences checked in hevm, DIFFERENT"
+    , "evm2: a run of a foundry worker ends differently" ]
 
 -- | A line for each kind of fuzz worker, when there are several.
 ppKinds :: (MonadIO m, MonadReader Env m) => [WorkerState] -> [EchidnaTest] -> m [String]
@@ -110,7 +143,9 @@ ppKinds workerStates tests = do
       ]
 
 -- | With several kinds of workers: which of them found each failure by themselves, and
--- after how many calls of the worker that was the first of its kind.
+-- after how many calls of the worker that was the first of its kind. With
+-- 'contractInteractions' the kinds learn from each other, so the sums do not say what each
+-- would find alone.
 ppFoundBy :: Env -> IO [String]
 ppFoundBy env = forM env.foundBy readIORef >>= \case
   Just found | length (kindsIn env.cfg.campaignConf.cores) > 1 -> do
@@ -125,8 +160,9 @@ ppFoundBy env = forM env.foundBy readIORef >>= \case
         tests = [ (test, kindsOf (ref, test)) | (ref, test) <- failed, not $ isOptimizationTest test ]
         only kind = length [ () | (_, [(kind', _)]) <- tests, kind' == kind ]
         several = length [ () | (_, _ : _ : _) <- tests ]
+        sharing = if conf.contractInteractions then " (cross-sharing active)" else ""
     pure $ map line tests
-      <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kindsIn conf.cores ] <> ["several " <> show several]) ]
+      <> [ "Failures found by: " <> intercalate ", " ([ "only " <> nameOf kind <> " " <> show (only kind) | kind <- kindsIn conf.cores ] <> ["several " <> show several]) <> sharing ]
   _ -> pure []
 
 -- | How often each kind began at states that each kind left, when there was a pool of them.

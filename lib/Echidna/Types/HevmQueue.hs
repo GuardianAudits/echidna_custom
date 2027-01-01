@@ -5,6 +5,7 @@ import Control.Concurrent.STM (TVar, newTVarIO)
 import Data.IORef (IORef, newIORef)
 import Data.Map.Strict (Map)
 import Data.Sequence (Seq)
+import Data.Set (Set)
 import System.Random (StdGen)
 
 import Echidna.Types.Test (EchidnaTest)
@@ -20,7 +21,26 @@ data HevmQueue = HevmQueue
     -- it is so. They stay open until then
   , shortening :: IORef (Map Int Shortening)
     -- ^ How far the sequences of failed tests are, by the place in 'testRefs'
+  , claimed :: TVar (Set Int)
+    -- ^ The tests, by the same place, whose sequences a thread makes shorter right now.
+    -- No other thread takes these
+  , cutShort :: IORef (Set Int)
+    -- ^ The tests whose sequences could still have got shorter at the deadline
+  , shrinkSummary :: IORef (Maybe ShrinkSummary)
+    -- ^ Nothing as long as no worker has reached the deadline
   }
+
+-- | How many of the failed tests have a sequence with which the shortening was done.
+data ShrinkSummary = ShrinkSummary
+  { shortened :: !Int
+  , total :: !Int
+  , timedOut :: !Bool
+    -- ^ The deadline came first
+  } deriving (Eq, Show)
+
+-- | So many seconds after the time limit of the campaign the workers still shorten.
+defaultShrinkTimeoutSec :: Int
+defaultShrinkTimeoutSec = 120
 
 data Unsure = Unsure
   { ref :: IORef EchidnaTest
@@ -39,7 +59,15 @@ data Second = Second
   }
 
 newHevmQueue :: IO HevmQueue
-newHevmQueue = HevmQueue <$> newTVarIO mempty <*> newTVarIO 0 <*> newTVarIO [] <*> newIORef mempty
+newHevmQueue = do
+  waiting <- newTVarIO mempty
+  underWay <- newTVarIO 0
+  unsure <- newTVarIO []
+  shortening <- newIORef mempty
+  claimed <- newTVarIO mempty
+  cutShort <- newIORef mempty
+  shrinkSummary <- newIORef Nothing
+  pure HevmQueue { waiting, underWay, unsure, shortening, claimed, cutShort, shrinkSummary }
 
 -- | A failing sequence that is being made shorter. evm2 says that it still fails.
 data Shortening = Shortening

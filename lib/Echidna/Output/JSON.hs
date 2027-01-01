@@ -22,6 +22,7 @@ import Echidna.Types.Coverage (CoverageInfo, mergeCoverageMaps)
 import Echidna.Types.Test (EchidnaTest(..))
 import Echidna.Types.Test qualified as T
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult)
+import Echidna.UI.Report (countUnconfirmed)
 
 data Campaign = Campaign
   { _success :: Bool
@@ -31,17 +32,19 @@ data Campaign = Campaign
   , coverage :: Map String [CoverageInfo]
   , restarts :: Int
     -- ^ How often workers were started again after a crash
+  , unconfirmed :: Int
+    -- ^ How often the engines did not agree, see 'countUnconfirmed'. Left out when it is 0
   }
 
 instance ToJSON Campaign where
-  toJSON Campaign{..} = object
+  toJSON Campaign{..} = object $
     [ "success" .= _success
     , "error" .= _error
     , "tests" .= _tests
     , "seed" .= seed
     , "coverage" .= coverage
     , "restarts" .= restarts
-    ]
+    ] <> [ "unconfirmed" .= unconfirmed | unconfirmed > 0 ]
 
 data Test = Test
   { contract :: Text
@@ -110,6 +113,7 @@ encodeCampaign
 encodeCampaign env restarts workerStates = do
   tests <- traverse readIORef env.testRefs
   frozenCov <- mergeCoverageMaps env.dapp env.coverageRefInit env.coverageRefRuntime
+  unconfirmed <- countUnconfirmed env
   -- TODO: this is ugly, refactor seed to live in Env
   let workerSeed [] = 0
       workerSeed (state:_) = state.genDict.defSeed
@@ -121,6 +125,7 @@ encodeCampaign env restarts workerStates = do
     , seed = seed
     , coverage = Map.mapKeys (("0x" ++) . (`showHex` "")) $ VU.toList <$> frozenCov
     , restarts = restarts
+    , unconfirmed = unconfirmed
     }
 
 mapTest :: DappInfo -> EchidnaTest -> Test

@@ -50,15 +50,16 @@ import Echidna.Agent.Fuzzer (FuzzerAgent(..), markReplayed, runFuzzerAgent)
 import Echidna.Agent.Symbolic (SymbolicAgent(..))
 import Echidna.MCP (runStreamableMCPServer)
 import Echidna.Onchain (showError)
-import Echidna.HevmQueue (hasWaiting, unsureTests, waitingFolder)
-import Echidna.Shorten (withThreads)
+import Echidna.HevmQueue (isShortenedLater, unsureTests, waitingFolder)
+import Echidna.Shorten (beforeDeadline, deadlineIn, defaultShrinkTimeoutSec, waitUntilDoneBy, withThreads)
 import Echidna.Prune (startPruning)
 import Echidna.SourceAnalysis.Slither (isEmptySlitherInfo)
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Core (CoreKind(Foundry), coreOf, nameOf, placeOf, splitAmong)
 import Echidna.Types.Coverage (coverageStats)
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail, isOptimizationTest, needsShrinking)
+import Echidna.Types.HevmQueue (ShrinkSummary(..))
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), didFail, isOpen, isOptimizationTest, needsShrinking)
 import Echidna.Types.Tx (Tx)
 import Echidna.Types.Worker
 import Echidna.UI.Report
@@ -411,6 +412,8 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
   deadRef <- liftIO $ newIORef Set.empty
   abortRef <- liftIO $ newIORef Nothing
   workersVar <- newEmptyMVar
+  -- for the first worker that reaches the deadline of the shortening
+  noteWaitingOnce <- liftIO $ onceIf True $ noteWaiting env
 
   let
     -- A fuzz worker stays dead. It calls this itself, so that its own 'WorkerStopped'
@@ -430,7 +433,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
 
     spawnWorkers = do
       workers <- forM (zip corpusChunks [0..(nworkers-1)]) $
-        liftIO . uncurry (spawnWorker earlierRef buryFuzzer perWorkerTestLimit)
+        liftIO . uncurry (spawnWorker earlierRef buryFuzzer noteWaitingOnce perWorkerTestLimit)
       putMVar workersVar workers
       pure workers
 
@@ -591,7 +594,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
 
   where
 
-  spawnWorker earlierRef buryFuzzer testLimit corpusChunk workerId = do
+  spawnWorker earlierRef buryFuzzer noteWaitingOnce testLimit corpusChunk workerId = do
     stateRef <- newIORef initialWorkerState
     replayDone <- onceIf (not $ null corpusChunk) (markReplayed env)
     let
@@ -613,15 +616,26 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
                 runFuzzerAgent replayDone (FuzzerAgent workerId workerId vm dict' now.startFiles now.testLimit stateRef True) bus env
               SymbolicWorker ->
                 runAgent (SymbolicAgent workerId vm dict' initialCorpus cliSelectedContract stateRef) bus env
-          -- the same agent loop: testLimit=0 means no fuzzing, only shrink
         , shrink = do
             tests <- traverse readIORef env.testRefs
-            waits <- hasWaiting env
-            when (waits || any needsShrinking tests) $ do
-              -- a state of its own: the agent starts from an empty one, and
-              -- the calls and logical coverage of the campaign must stay
-              shrinkRef <- newIORef initialWorkerState
-              runAgent (FuzzerAgent workerId workerId vm dict [] 0 shrinkRef False) bus env
+            deadline <- deadlineIn $ Just defaultShrinkTimeoutSec
+            let
+              -- the same agent loop: testLimit=0 means no fuzzing, only shrink
+              shrinkAsAgent = void $ beforeDeadline deadline $ do
+                -- a state of its own: the agent starts from an empty one, and
+                -- the calls and logical coverage of the campaign must stay
+                shrinkRef <- newIORef initialWorkerState
+                runAgent (FuzzerAgent workerId workerId vm dict [] 0 shrinkRef False) bus env
+              -- what the threads beside the workers leave to this one: the failures of an
+              -- echidna worker, and optimization tests, which the first worker closes
+              isOwn test = needsShrinking test && not (isShortenedLater env test)
+                && (isOpen test || test.workerId == Just workerId)
+            case env.hevmQueue of
+              Nothing -> when (any needsShrinking tests) shrinkAsAgent
+              Just _ -> do
+                when (any isOwn tests) shrinkAsAgent
+                summary <- waitUntilDoneBy deadline env vm
+                when summary.timedOut noteWaitingOnce
         , resetMachine = resetWorkerMachine env workerId
         , replayDone
         , staysDead = when (workerType == FuzzWorker) $ buryFuzzer workerId
