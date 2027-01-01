@@ -31,7 +31,7 @@ import Data.Version (showVersion)
 import Paths_echidna (version)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>), (<.>))
-import System.IO (hPutStrLn, stderr)
+import System.IO (stderr)
 import UnliftIO.Exception (tryAny)
 
 import EVM.Types (FrameState(..), Memory(..), VM(..), VMResult, VMType(Concrete))
@@ -46,6 +46,8 @@ import Echidna.Types.Engine (engineName)
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (Tx)
+import Echidna.Types.Worker (CampaignEvent(ServerLog))
+import Echidna.Worker (pushCampaignEvent)
 
 -- | How a call ended, and the state after it
 type End = (VMResult Concrete, VM Concrete)
@@ -141,7 +143,7 @@ keep env evm2 d = case env.cfg.campaignConf.corpusDir of
         Left (e :: IOException) -> printed (show e)
         Right () -> do
           _ <- countNote evm2 $ "evm2: sequences on which the engines differ, kept in " <> folder
-          hPutStrLn stderr $ "evm2: " <> d.cause <> ", kept: " <> (if null d.txs then noteFile else file)
+          pushCampaignEvent env $ ServerLog $ "evm2: " <> d.cause <> ", kept: " <> (if null d.txs then noteFile else file)
   where
   ident = hash (d.cause, d.txs)
   note end = do

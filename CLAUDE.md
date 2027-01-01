@@ -62,6 +62,7 @@ Do not break these. If a task seems to need it, stop and ask.
 | `FoundryRuns.hs`, `FoundryBatch.hs` | Whole runs of `foundry` workers in Rust; what goes in and comes out |
 | `HevmQueue.hs`, `Shorten.hs` | Failures that wait for hevm; the threads that confirm and shorten them |
 | `Unconfirmed.hs` | Writes sequences on which the engines disagree, and where they part |
+| `Errors.hs` | Counts errors that nobody expected, by class, and stops when there are too many |
 | `UI.hs` | Starts the workers; interactive UI and status line |
 | `MCP.hs` | MCP tools to inspect a running campaign |
 | `Cluster/Hub/State.hs` | The decisions of the hub, pure |

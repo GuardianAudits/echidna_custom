@@ -922,7 +922,7 @@ handInCounts env slot = forM_ env.evm2 $ \evm2 ->
 fetchAccount :: Env -> Addr -> IO Contract
 fetchAccount env a = case rpcUrls env of
   [] -> pure emptyAccount
-  urls -> safeFetchContractFrom env.forkContracts env.fetchSession (rpcBlockOf env) urls a >>= \case
+  urls -> safeFetchContractFrom env.rpcWaits env.forkContracts env.fetchSession (rpcBlockOf env) urls a >>= \case
     EVM.Fetch.FetchSuccess c _ -> pure c
     EVM.Fetch.FetchFailure _ -> pure emptyAccount
     EVM.Fetch.FetchError e -> error $ "ERROR: Failed to fetch contract " <> show a <> " " <> T.unpack e
@@ -930,7 +930,7 @@ fetchAccount env a = case rpcUrls env of
 fetchSlot :: Env -> Addr -> W256 -> IO W256
 fetchSlot env a slot = case rpcUrls env of
   [] -> pure 0
-  urls -> safeFetchSlotFrom env.fetchSession (rpcBlockOf env) urls a slot >>= \case
+  urls -> safeFetchSlotFrom env.rpcWaits env.fetchSession (rpcBlockOf env) urls a slot >>= \case
     EVM.Fetch.FetchSuccess value _ -> pure value
     EVM.Fetch.FetchFailure _ -> pure 0
     EVM.Fetch.FetchError e -> error $ "ERROR: Failed to fetch slot " <> show slot <> " of " <> show a <> " " <> T.unpack e

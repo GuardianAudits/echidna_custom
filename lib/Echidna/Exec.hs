@@ -37,7 +37,6 @@ import Data.Vector qualified as V
 import Optics.Core
 import Optics.State.Operators
 import System.Environment (lookupEnv, getEnvironment)
-import System.IO (hPutStrLn, stderr)
 import System.Process qualified as P
 import UnliftIO.Exception (tryAny)
 
@@ -68,7 +67,9 @@ import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (KindCoverage(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Tx (TxConf(..), TxCall(..), Tx(call, dst, delay, gasprice), TxResult(..), initialTimestamp, initialBlockNumber, getResult)
+import Echidna.Types.Worker qualified as Worker
 import Echidna.Utility (firstLine, getTimestamp, timePrefix)
+import Echidna.Worker (pushCampaignEvent)
 
 -- | Broad categories of execution failures: reversions, illegal operations, and ???.
 data ErrorClass = RevertE | IllegalE | UnknownE
@@ -170,7 +171,8 @@ execTxWith executeTx tx = do
           urls -> do
             session <- asks (.fetchSession)
             built <- asks (.forkContracts)
-            ret <- liftIO $ safeFetchContractFrom built session rpcBlock urls addr
+            waits <- asks (.rpcWaits)
+            ret <- liftIO $ safeFetchContractFrom waits built session rpcBlock urls addr
             case ret of
               EVM.Fetch.FetchSuccess contract _ -> do
                 fromEVM (continuation contract)
@@ -189,7 +191,8 @@ execTxWith executeTx tx = do
             fromEVM (continuation 0)
           urls -> do
             session <- asks (.fetchSession)
-            ret <- liftIO $ safeFetchSlotFrom session rpcBlock urls addr slot
+            waits <- asks (.rpcWaits)
+            ret <- liftIO $ safeFetchSlotFrom waits session rpcBlock urls addr slot
             case ret of
               EVM.Fetch.FetchSuccess value status -> do
                 -- Log only in text mode, ignoring quiet flag as this is important info
@@ -431,7 +434,7 @@ unlessHevmStops nothing tx act = do
       put after
       liftIO $ do
         n <- atomicModifyIORef' env.hevmStopped $ \n -> (n + 1, n + 1)
-        when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ hPutStrLn stderr $
+        when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ pushCampaignEvent env $ Worker.Failure $
           "hevm cannot run a call, it counts as reverted (" <> show n <> "): " <> callName tx <> ", " <> firstLine (showError env e)
       pure (result, nothing)
 

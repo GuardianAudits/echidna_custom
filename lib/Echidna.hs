@@ -207,7 +207,8 @@ mkEnv :: EConfig -> BuildOutput -> [EchidnaTest] -> World -> Maybe SlitherInfo -
 mkEnv cfg buildOutput givenTests world slitherInfo = do
   assertWordSize
   codehashMap <- newIORef mempty
-  chainId <- Onchain.fetchChainIdFrom (maybe [] (: cfg.fallbackRpcUrls) cfg.rpcUrl)
+  rpcWaits <- newIORef 0
+  chainId <- Onchain.fetchChainIdFrom rpcWaits (maybe [] (: cfg.fallbackRpcUrls) cfg.rpcUrl)
   eventQueue <- newBroadcastTChanIO
   bus <- newBroadcastTChanIO
   coverageRefInit <- newIORef mempty
@@ -216,6 +217,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
   hevmStopped <- newIORef 0
+  unexpectedErrors <- newIORef Map.empty
   foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || any isMedusish cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef emptyCorpus
@@ -262,7 +264,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
              , evm2
              , foundBy
              , hevmQueue = Nothing
-             , hevmStopped
+             , hevmStopped, rpcWaits, unexpectedErrors
              , cluster = Nothing
              , breakCollector = Nothing
              }

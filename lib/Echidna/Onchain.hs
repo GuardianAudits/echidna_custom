@@ -1,5 +1,6 @@
 module Echidna.Onchain
   ( hideRpc
+  , hideRpcOf
   , showError
   , rpcEndpointLabel
   , shortRpcId
@@ -8,7 +9,6 @@ module Echidna.Onchain
   , fetchWithFallbacks
   , rpcBlockEnv
   , rpcFailureCooldown
-  , rpcWaits
   , rpcFallbackUrlsEnv
   , rpcUrlEnv
   , safeFetchContractFrom
@@ -26,7 +26,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.UTF8 qualified as UTF8
 import Data.Char (ord, toLower)
 import Data.List (elemIndex, foldl', sortOn)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', readIORef)
 import Data.Map qualified as Map
 import Data.Maybe (isJust, fromJust, fromMaybe, maybeToList)
 import Data.Sequence (Seq)
@@ -99,9 +99,10 @@ etherscanApiKey = do
   val <- lookupEnv "ETHERSCAN_API_KEY"
   pure (Text.pack <$> val)
 
-safeFetchContractFrom :: ForkContracts -> EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> IO (EVM.Fetch.FetchResult Contract)
-safeFetchContractFrom built session rpcBlock rpcUrls addr =
-  fetchWithFallbacks rpcUrls $ \rpcUrl -> do
+-- | The first argument counts the waits, see 'fetchWithFallbacks'.
+safeFetchContractFrom :: IORef Int -> ForkContracts -> EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> IO (EVM.Fetch.FetchResult Contract)
+safeFetchContractFrom waits built session rpcBlock rpcUrls addr =
+  fetchWithFallbacks waits rpcUrls $ \rpcUrl -> do
     res <- EVM.Fetch.fetchContractWithSession defaultConfig session rpcBlock rpcUrl addr
     case res of
       EVM.Fetch.FetchSuccess c status -> (`EVM.Fetch.FetchSuccess` status) <$> share c
@@ -117,24 +118,23 @@ safeFetchContractFrom built session rpcBlock rpcUrls addr =
         atomicModifyIORef' built $ \m -> (Map.insert addr (c, contract) m, ())
         pure contract
 
-safeFetchSlotFrom :: EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> W256 -> IO (EVM.Fetch.FetchResult W256)
-safeFetchSlotFrom session rpcBlock rpcUrls addr slot =
-  fetchWithFallbacks rpcUrls $ \rpcUrl ->
+-- | The first argument counts the waits, see 'fetchWithFallbacks'.
+safeFetchSlotFrom :: IORef Int -> EVM.Fetch.Session -> EVM.Fetch.BlockNumber -> [Text] -> Addr -> W256 -> IO (EVM.Fetch.FetchResult W256)
+safeFetchSlotFrom waits session rpcBlock rpcUrls addr slot =
+  fetchWithFallbacks waits rpcUrls $ \rpcUrl ->
     EVM.Fetch.fetchSlotWithCache defaultConfig session rpcBlock rpcUrl addr slot
 
--- | How often a call had to wait because no RPC answered. The call is not over
--- then: its worker asks again until one answers.
-rpcWaits :: IORef Int
-rpcWaits = unsafePerformIO (newIORef 0)
-{-# NOINLINE rpcWaits #-}
-
+-- | Until when an endpoint is left alone. That belongs to the endpoint and not to a campaign,
+-- and the chain id is asked for before there is an 'Env': so the whole process has one.
 rpcFailureCooldowns :: MVar (Map.Map Text UTCTime)
 rpcFailureCooldowns = unsafePerformIO (newMVar Map.empty)
 {-# NOINLINE rpcFailureCooldowns #-}
 
-fetchWithFallbacks :: [Text] -> (Text -> IO (EVM.Fetch.FetchResult a)) -> IO (EVM.Fetch.FetchResult a)
-fetchWithFallbacks [] _ = pure $ EVM.Fetch.FetchError "No RPC URL configured"
-fetchWithFallbacks urls action = go 1_000_000
+-- | Ask one RPC after the other. When none answers this waits and asks again, until one does;
+-- the first argument counts these waits, it is 'rpcWaits' of the campaign.
+fetchWithFallbacks :: IORef Int -> [Text] -> (Text -> IO (EVM.Fetch.FetchResult a)) -> IO (EVM.Fetch.FetchResult a)
+fetchWithFallbacks _ [] _ = pure $ EVM.Fetch.FetchError "No RPC URL configured"
+fetchWithFallbacks waits urls action = go 1_000_000
   where
     maxDelay = 30_000_000
 
@@ -147,7 +147,7 @@ fetchWithFallbacks urls action = go 1_000_000
           hPutStrLn stderr $
             "WARNING: all RPC URLs failed; retrying in " <> show (delay `div` 1_000_000) <>
             "s: " <> Text.unpack (Text.intercalate "; " (reverse errors))
-          atomicModifyIORef' rpcWaits $ \n -> (n + 1, ())
+          atomicModifyIORef' waits $ \n -> (n + 1, ())
           threadDelay delay
           go (min maxDelay (delay * 2))
 
@@ -208,7 +208,11 @@ rpcFailureCooldown reason
 
 -- | An error in words, without the RPC addresses of this campaign.
 showError :: Env -> SomeException -> String
-showError env = Text.unpack . hideRpc (maybeToList env.cfg.rpcUrl <> env.cfg.fallbackRpcUrls) . Text.pack . show
+showError env = hideRpcOf env . show
+
+-- | A text without the RPC addresses of this campaign.
+hideRpcOf :: Env -> String -> String
+hideRpcOf env = Text.unpack . hideRpc (maybeToList env.cfg.rpcUrl <> env.cfg.fallbackRpcUrls) . Text.pack
 
 -- | Take these RPC addresses out of a text, also when it only has a piece of
 -- one: errors show the host, the path and the query apart, some repeat the key
@@ -363,11 +367,11 @@ saveCoverageReport env runId = do
                           [solcContract]
           Nothing -> pure ()
 
-fetchChainIdFrom :: [Text] -> IO (Maybe W256)
-fetchChainIdFrom [] = pure Nothing
-fetchChainIdFrom urls = do
+fetchChainIdFrom :: IORef Int -> [Text] -> IO (Maybe W256)
+fetchChainIdFrom _ [] = pure Nothing
+fetchChainIdFrom waits urls = do
   sess <- newRpcSession
-  res <- fetchWithFallbacks urls $ \url -> do
+  res <- fetchWithFallbacks waits urls $ \url -> do
     chainId <- EVM.Fetch.fetchQuery
       EVM.Fetch.Latest -- this shouldn't matter
       (EVM.Fetch.fetchWithSession url sess)

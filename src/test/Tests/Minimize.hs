@@ -695,7 +695,7 @@ forkTests :: TestTree
 forkTests = testGroup "RPC fork"
   [ test "a contract is decoded once, and again when the fork says something else" $ do
       env <- forkEnv
-      let fetched = safeFetchContractFrom env.forkContracts env.fetchSession (Fetch.BlockNumber 1) ["http://127.0.0.1:9"] remoteAddr >>= \case
+      let fetched = safeFetchContractFrom env.rpcWaits env.forkContracts env.fetchSession (Fetch.BlockNumber 1) ["http://127.0.0.1:9"] remoteAddr >>= \case
             Fetch.FetchSuccess c _ -> evaluate c
             _ -> assertFailure "not fetched"
       first <- fetched

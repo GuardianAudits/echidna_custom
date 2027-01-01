@@ -16,9 +16,11 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=)
 
 import EVM.Fetch qualified as Fetch
 
+import Common (emptyEnv, testConfig)
 import Echidna ()
+import Echidna.Onchain (fetchWithFallbacks, hideRpc, rpcEndpointLabel, rpcFailureCooldown, safeFetchSlotFrom, shortRpcId)
+import Echidna.Types.Config (Env(..))
 import Echidna.UI.Report (ppRpcWaits)
-import Echidna.Onchain (fetchWithFallbacks, hideRpc, rpcEndpointLabel, rpcFailureCooldown, rpcWaits, safeFetchSlotFrom, shortRpcId)
 
 onchainTests :: TestTree
 onchainTests = testGroup "On-chain RPC"
@@ -28,8 +30,9 @@ onchainTests = testGroup "On-chain RPC"
           fallback = "https://fallback.example/" <> nonce
           urls = [primary, fallback]
       attempts <- newIORef []
+      waits <- newIORef 0
 
-      first <- fetchWithFallbacks urls $ \url -> do
+      first <- fetchWithFallbacks waits urls $ \url -> do
         modifyIORef' attempts (<> [url])
         if url == primary
           then pure $ Fetch.FetchError "connection reset by peer"
@@ -39,7 +42,7 @@ onchainTests = testGroup "On-chain RPC"
       assertEqual "first call should try primary then fallback" urls =<< readIORef attempts
 
       writeIORef attempts []
-      second <- fetchWithFallbacks urls $ \url -> do
+      second <- fetchWithFallbacks waits urls $ \url -> do
         modifyIORef' attempts (<> [url])
         pure $ Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
 
@@ -48,22 +51,23 @@ onchainTests = testGroup "On-chain RPC"
 
   , testCase "a fetch that throws moves on to the fallback" $ do
       nonce <- Text.pack . show <$> getPOSIXTime
+      waits <- newIORef 0
       let primary = "https://throws.example/" <> nonce
-      result <- fetchWithFallbacks [primary, "https://works.example/" <> nonce] $ \url ->
+      result <- fetchWithFallbacks waits [primary, "https://works.example/" <> nonce] $ \url ->
         if url == primary then ioError (userError "no route") else pure $ Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
       assertFetchSuccess result
 
   , testCase "a call waits until an RPC answers, and the status line says so" $ do
       nonce <- Text.pack . show <$> getPOSIXTime
-      before <- readIORef rpcWaits
+      env <- emptyEnv testConfig
       attempts <- newIORef (0 :: Int)
-      result <- fetchWithFallbacks ["https://silent.example/" <> nonce] $ \_ -> do
+      result <- fetchWithFallbacks env.rpcWaits ["https://silent.example/" <> nonce] $ \_ -> do
         modifyIORef' attempts (+ 1)
         tried <- readIORef attempts
         pure $ if tried == 1 then Fetch.FetchError "no answer" else Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
       assertFetchSuccess result
-      readIORef rpcWaits >>= assertEqual "waits" (before + 1)
-      ppRpcWaits >>= assertEqual "status line" (", waits because no RPC answered: " <> show (before + 1))
+      readIORef env.rpcWaits >>= assertEqual "waits" 1
+      ppRpcWaits env >>= assertEqual "status line" ", waits because no RPC answered: 1"
 
   , testCase "an interrupted fetch ends in time and says nothing about the URL" $
       -- a server that takes requests and never answers
@@ -71,17 +75,18 @@ onchainTests = testGroup "On-chain RPC"
         port <- Socket.socketPort server
         nonce <- Text.pack . show <$> getPOSIXTime
         session <- Fetch.mkSession Nothing (Just 1)
+        waits <- newIORef 0
         let primary = "http://127.0.0.1:" <> Text.pack (show port) <> "/" <> nonce
             urls = [primary, "https://unused.example/" <> nonce]
         begin <- getMonotonicTime
-        result <- timeout 500000 $ safeFetchSlotFrom session (Fetch.BlockNumber 1) urls 0x1234 0
+        result <- timeout 500000 $ safeFetchSlotFrom waits session (Fetch.BlockNumber 1) urls 0x1234 0
         end <- getMonotonicTime
         assertBool "interrupted" $ null (() <$ result)
         assertBool "in time" $ end - begin < 3
 
         -- the same with a kill instead of a timeout
         started <- newEmptyMVar
-        thread <- async $ fetchWithFallbacks urls $ \_ -> do
+        thread <- async $ fetchWithFallbacks waits urls $ \_ -> do
           putMVar started ()
           threadDelay 20000000
           pure $ Fetch.FetchSuccess ("late" :: Text) Fetch.Fresh
@@ -89,7 +94,7 @@ onchainTests = testGroup "On-chain RPC"
         timeout 3000000 (cancel thread) >>= assertEqual "killed at once" (Just ())
 
         attempts <- newIORef []
-        after <- fetchWithFallbacks urls $ \url -> do
+        after <- fetchWithFallbacks waits urls $ \url -> do
           modifyIORef' attempts (<> [url])
           pure $ Fetch.FetchSuccess ("ok" :: Text) Fetch.Fresh
         assertFetchSuccess after

@@ -833,7 +833,7 @@ statusLine env restarts states lastUpdateRef = do
   breaksPart <- maybe (pure "") (fmap ((", " <>) . unpack) . atomically . breakSummary) env.breakCollector
 
   unsure <- length <$> unsureTests env
-  rpcPart <- ppRpcWaits
+  rpcPart <- ppRpcWaits env
   troubles <- ppTroubles env states
 
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)

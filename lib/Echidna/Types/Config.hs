@@ -177,8 +177,13 @@ type ForkContracts = IORef (Map Addr (Fetch.RPCContract, Contract))
 -- | The lines of each file that can be executed
 type RunnableLines = Map FilePath (Set Int)
 
+-- | What all threads of a campaign share, made by 'Echidna.mkEnv'. Each section names the
+-- modules that write to its references; the others only read them.
 data Env = Env
-  { cfg :: EConfig
+  {
+  -- === Config and setup. Nobody writes here once the campaign runs, except to the memos at
+  -- the end: 'Echidna.SourceMapping', 'Echidna.ContractName' and 'Echidna.Onchain'.
+    cfg :: EConfig
   , dapp :: DappInfo
   , sourceCache :: SourceCache
   , runnableLines :: RunnableLines
@@ -187,27 +192,23 @@ data Env = Env
   , projectCode :: ProjectCode
     -- ^ Numbers and strings of the sources, for 'Foundry' workers and 'sourceNumbers',
     -- else empty. Lazy: read when the first of them needs it
+  , slitherInfo :: Maybe SlitherInfo
+  , world :: World
+  , chainId :: Maybe W256
 
   -- | Whether stdout supports ANSI escape codes. Detected once at startup;
   -- false when output is redirected to a file or pipe so traces can be
   -- saved without unrenderable color codes.
   , useColor :: Bool
+  -- | Until setUp has ended, when there are 'Foundry' workers: the storage slots
+  -- that were read, with their contract. See 'Echidna.Solidity.loadSpecified'
+  , slotsRead :: Maybe (IORef (Set (Addr, W256)))
+  , codehashMap :: CodehashMap
+  , contractNameCache :: IORef ContractNameCache
+  , fetchSession :: Fetch.Session
+  , forkContracts :: ForkContracts
 
-  -- | Shared between all workers. Events are fairly rare so contention is
-  -- minimal.
-  , eventQueue :: TChan (LocalTime, CampaignEvent)
-  , bus :: Bus
-
-  , testRefs :: [IORef EchidnaTest]
-  , foundryInvariants, medusishInvariants :: [(IORef EchidnaTest, ByteString)]
-    -- ^ Those of 'testRefs' that these workers ask after calls, each with the
-    -- calldata of the question. Made once: they ask often
-  , foundBy :: Maybe (IORef [((CoreKind, IORef EchidnaTest), (Int, Maybe CoreKind))])
-    -- ^ With several kinds of workers, or medusish ones: which kind met the failure of
-    -- which test, after how many calls of the worker, and who left the state of the
-    -- pool that the sequence began at, see "Echidna.FoundBy"
-  , hevmQueue :: Maybe HevmQueue
-    -- ^ What hevm has to run while workers go on, see 'Echidna.Shorten.withThreads'
+  -- === Coverage. Written by 'Echidna.Exec' and 'Echidna.Evm2'.
   , coverageRefInit :: IORef CoverageMap
   , coverageRefRuntime :: IORef CoverageMap
   -- | Number of covered pcs across both coverage maps, bumped when a pc's
@@ -220,6 +221,15 @@ data Env = Env
   -- reserved from it so far.
   , hitCountBudget :: Int
   , hitCountUsed :: PrimVar RealWorld Int
+  -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated
+  -- once in 'mkEnv'; see 'CovSlot'.
+  , coverageSlots :: Vector CovSlot
+  -- | The extra slot used for deployment-time coverage, outside any agent.
+  , deploymentSlot :: CovSlot
+
+  -- === Corpora and the pool of saved states. Written by 'Echidna.Execution'; 'Echidna.Prune'
+  -- and 'Echidna.MCP' change the corpora too, 'Echidna.Agent.Fuzzer' and 'Echidna.UI' the
+  -- state of the replay.
   , corpusRef :: IORef Corpus
     -- ^ of the 'Echidna' workers and of everything that is not a fuzz worker
   , otherCorpora :: Map CoreKind (IORef Corpus)
@@ -227,6 +237,12 @@ data Env = Env
     -- new to all. They fuzz with another corpus, which only the core has.
   , starts :: Maybe (IORef StartPool)
     -- ^ With workers of 'isDeep' kinds: states that kept sequences of all workers left
+  , initialCorpusReplayRef :: IORef InitialCorpusReplayState
+  , replayedCalls :: IORef (Map Tx Tx)
+    -- ^ While the start corpus is replayed: the calls of what was kept, see
+    -- 'Echidna.Execution.shareCalls'
+
+  -- === Feedback and interactions. Written by 'Echidna.Execution'.
   , seenInteractions :: IORef (Set (CoreKind, Text, Addr))
     -- ^ Seen (coreKind, function, active contract) storage-writing triples when contractInteractions is on
   , sharedWholeCalls :: IORef (Set SolCall)
@@ -238,34 +254,43 @@ data Env = Env
   , storedStatsEnabled :: !Bool
     -- ^ Whether the workers count what they do with stored numbers: with
     -- @ECHIDNA_STORED_STATS=1@ in the environment. For measurements, not a setting
-  , initialCorpusReplayRef :: IORef InitialCorpusReplayState
-  , replayedCalls :: IORef (Map Tx Tx)
-    -- ^ While the start corpus is replayed: the calls of what was kept, see
-    -- 'Echidna.Execution.shareCalls'
 
-  -- | Per-agent coverage slots, indexed by 'WorkerState.covSlot'. Allocated
-  -- once in 'mkEnv'; see 'CovSlot'.
-  , coverageSlots :: Vector CovSlot
-  -- | The extra slot used for deployment-time coverage, outside any agent.
-  , deploymentSlot :: CovSlot
-  -- | Until setUp has ended, when there are 'Foundry' workers: the storage slots
-  -- that were read, with their contract. See 'Echidna.Solidity.loadSpecified'
-  , slotsRead :: Maybe (IORef (Set (Addr, W256)))
-
-  , slitherInfo :: Maybe SlitherInfo
-  , codehashMap :: CodehashMap
-  , fetchSession :: Fetch.Session
-  , forkContracts :: ForkContracts
-  , contractNameCache :: IORef ContractNameCache
-  , chainId :: Maybe W256
-  , world :: World
+  -- === Engines, tests and confirmations. The tests are written by 'Echidna.Execution',
+  -- 'Echidna.Shorten' and 'Echidna.Agent.Symbolic', the rest by the modules named there.
 
   -- | The fast engine, when the campaign uses it. Replays with their own
   -- coverage maps must not have it: it reports each place only once.
+  -- Written by 'Echidna.Evm2'.
   , evm2 :: Maybe Evm2
+  , testRefs :: [IORef EchidnaTest]
+  , foundryInvariants, medusishInvariants :: [(IORef EchidnaTest, ByteString)]
+    -- ^ Those of 'testRefs' that these workers ask after calls, each with the
+    -- calldata of the question. Made once: they ask often
+  , foundBy :: Maybe (IORef [((CoreKind, IORef EchidnaTest), (Int, Maybe CoreKind))])
+    -- ^ With several kinds of workers, or medusish ones: which kind met the failure of
+    -- which test, after how many calls of the worker, and who left the state of the
+    -- pool that the sequence began at, see "Echidna.FoundBy"
+  , hevmQueue :: Maybe HevmQueue
+    -- ^ What hevm has to run while workers go on, see 'Echidna.Shorten.withThreads'
 
+  -- === Diagnostics and RPC. Each counter has one writer.
+
+  -- | Shared between all workers. Events are fairly rare so contention is
+  -- minimal. Everybody writes to it, with 'Echidna.Worker.pushCampaignEvent'.
+  , eventQueue :: TChan (LocalTime, CampaignEvent)
   -- | How many calls hevm could not run, see 'Echidna.Exec.unlessHevmStops'.
   , hevmStopped :: IORef Int
+  -- | How often a call had to wait because no RPC answered, see
+  -- 'Echidna.Onchain.fetchWithFallbacks'. The call is not over then: its worker asks again
+  -- until one answers.
+  , rpcWaits :: IORef Int
+  -- | How many errors of each class nobody expected, see 'Echidna.Errors.noteUnexpectedError'.
+  , unexpectedErrors :: IORef (Map String Int)
+
+  -- === Cluster and MCP. 'Echidna.Execution' and 'Echidna.MCP' send over the bus. The rest is
+  -- made by 'Echidna.prepareContract' and written by the modules of "Echidna.Cluster"; breaks
+  -- come from 'Echidna.Execution', and 'Echidna.FoundryRuns' counts the calls.
+  , bus :: Bus
   -- | Set when this process is a shard of a cluster.
   , cluster :: Maybe ClusterEnv
   -- | Set in a cluster, and for a run whose breaks are compared with one.

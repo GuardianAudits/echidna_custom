@@ -20,8 +20,8 @@ import EVM.Types (W256, VM(labels), VMType(Concrete), Addr, Expr (LitAddr), Cont
 
 import Echidna.ABI (GenDict(..), encodeSig)
 import Echidna.Cluster.Breaks (failsAnAssertion, lastOutcome)
+import Echidna.Errors (ppUnexpectedErrors)
 import Echidna.HevmQueue (unsureTests)
-import Echidna.Onchain (rpcWaits)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalCoverageReport)
 import Echidna.Pretty (ppTxCall)
 import Echidna.SourceMapping (findSrcByMetadata, lookupCodehash)
@@ -85,6 +85,7 @@ ppCampaign workerStates = do
   kindsPrinted <- (<>) <$> ppKinds workerStates tests <*> liftIO (ppFoundBy env)
   shortenedPrinted <- liftIO $ ppShortened env
   unconfirmedPrinted <- liftIO $ (<>) <$> ppPendingHevm env <*> ppUnconfirmed env
+  errorsPrinted <- liftIO $ ppUnexpectedErrors env
   logicalCoveragePrinted <- ppLogicalCoverage workerStates
   pure $ unlines $
     [ testsPrinted
@@ -92,7 +93,7 @@ ppCampaign workerStates = do
     , corpusPrinted
     , seedPrinted
     , callsPrinted
-    ] ++ shortenedPrinted ++ unconfirmedPrinted ++ kindsPrinted ++ ppUsedStarts workerStates ++ ppStoredStats workerStates ++ toList (ppFoundryCores env workerStates) ++
+    ] ++ shortenedPrinted ++ unconfirmedPrinted ++ errorsPrinted ++ kindsPrinted ++ ppUsedStarts workerStates ++ ppStoredStats workerStates ++ toList (ppFoundryCores env workerStates) ++
     [ logicalCoveragePrinted ]
 
 -- | When the deadline came before all sequences were short: how many were.
@@ -302,8 +303,8 @@ ppCorpusSizes env = case kindsIn env.cfg.campaignConf.cores of
   where size = fmap corpusSize . readIORef . corpusFor env
 
 -- | How often the workers had to wait for an RPC, if they had to.
-ppRpcWaits :: IO String
-ppRpcWaits = readIORef rpcWaits <&> \n ->
+ppRpcWaits :: Env -> IO String
+ppRpcWaits env = readIORef env.rpcWaits <&> \n ->
   if n == 0 then "" else ", waits because no RPC answered: " <> show n
 
 -- | How often workers were started again after a crash, if they were. It stands before

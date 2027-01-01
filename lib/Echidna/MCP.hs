@@ -65,7 +65,7 @@ import Echidna.Types.Campaign
   )
 import Echidna.Types.InterWorker (Bus, Message(..), WrappedMessage(..), AgentId(..), FuzzerCmd(..), BroadcastMsg(..))
 import Echidna.Types.Worker qualified as Worker
-import Echidna.Worker (subscribeEvents)
+import Echidna.Worker (pushCampaignEvent, subscribeEvents)
 import Network.HTTP.Types (ResponseHeaders, Status, hContentType, methodGet, methodPost, status200, status202, status404, status405, status413)
 import Network.Wai (Application, Response, getRequestBodyChunk, pathInfo, requestMethod, responseBuilder, responseLBS)
 import Network.Wai.Handler.Warp (runSettings, setHost, setPort, defaultSettings)
@@ -708,8 +708,13 @@ runStreamableMCPServer env initialVm readStates = do
       ) :: IO (Either SomeException ())
     case result of
       Right () -> pure ()
-      Left err ->
-        hPutStrLn stderr ("echidna MCP event ingestion error: " <> displayException err)
+      Left err -> do
+        let text = "echidna MCP event ingestion error: " <> displayException err
+        case ev of
+          -- This loop gets what it says here as well. If that too is an error, it must not
+          -- say so again, or it would go on for ever.
+          Worker.ServerLog _ -> hPutStrLn stderr text
+          _ -> pushCampaignEvent env (Worker.ServerLog text)
   let settings = setPort conf.port . setHost (fromString $ T.unpack conf.host) $ defaultSettings
   runSettings settings (streamableMCPApp env [readStates] st)
 

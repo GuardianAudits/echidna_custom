@@ -26,6 +26,7 @@ module Common
   , uniqueEdgesAtLeast
   , overrideQuiet
   , loadSolTests
+  , emptyEnv
   , checkCoverageUsesCorpusDir
   , gasConsumedGt
   ) where
@@ -222,6 +223,11 @@ loadSolTests cfg buildOutput name = do
   env <- mkEnv cfg buildOutput echidnaTests world Nothing
   vm <- loadSpecified env mainContract contracts
   pure (vm, env, echidnaTests)
+
+-- | An 'Env' without contracts and tests, which needs no compiler.
+emptyEnv :: EConfig -> IO Env
+emptyEnv cfg = mkEnv cfg mempty [] world Nothing
+  where world = World mempty mempty Nothing [] mempty (MedusaFunctions mempty mempty mempty mempty mempty) [] mempty mempty
 
 checkConstructorConditions :: FilePath -> String -> TestTree
 checkConstructorConditions fp as = testCase fp $ do
