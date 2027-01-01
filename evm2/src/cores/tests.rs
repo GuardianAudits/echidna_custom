@@ -374,14 +374,33 @@ fn a_dead_machine_is_an_answer() {
     let next = worker.next();
     let input = worker.input(&next);
     unsafe { &mut *worker.machine }.dead = true;
-    // hevm can run the call, and the core goes on.
-    assert_eq!(worker.run(&input), [4]);
-    assert_eq!(worker.tell_plain(0)[0], 0);
-    // But there are no whole runs without a machine.
     let (core, machine) = (worker.core, worker.machine);
-    let answer = take(|len| unsafe { runs::evm2_core_runs(core, machine, std::ptr::null(), 0, len) });
-    assert!(error(&answer).contains("cannot start again"), "{answer:?}");
+    let runs = |machine| take(|len| unsafe { runs::evm2_core_runs(core, machine, std::ptr::null(), 0, len) });
+    let call = |machine| take(|len| unsafe { evm2_core_call(core, machine, input.as_ptr(), input.len(), len) });
+    // It is the same without a machine.
+    for machine in [machine, std::ptr::null_mut()] {
+        assert_eq!(call(machine), [6]);
+        assert_eq!(runs(machine), [6]);
+    }
+    assert!(unsafe { &*machine }.dead);
+    // The core was not asked, so it did not fail.
+    assert_eq!(worker.tell_plain(0)[0], 0);
+}
+
+/// Here it is the number that overflows when the machine is replaced.
+#[test]
+#[cfg(debug_assertions)]
+fn a_machine_that_dies_in_a_call_of_the_core_is_an_answer() {
+    let mut worker = Worker::new(base(&sum()), USUAL);
+    worker.begin();
+    let next = worker.next();
+    let input = worker.input(&next);
+    let machine = unsafe { &mut *worker.machine };
+    machine.watcher().panic_in_hook = true;
+    machine.seen().generation = u64::MAX;
+    assert_eq!(worker.run(&input), [6]);
     assert!(unsafe { &*worker.machine }.dead);
+    assert_eq!(worker.tell_plain(0)[0], 0);
 }
 
 #[test]
@@ -408,11 +427,19 @@ fn a_busy_core_or_machine_is_left_alone() {
     worker.begin();
     let next = worker.next();
     let input = worker.input(&next);
-    let busy = BusyGuard::try_acquire(unsafe { &(*worker.machine).busy }).unwrap();
-    assert!(error(&worker.run(&input)).contains("two threads"));
+    let (core, machine) = (worker.core, worker.machine);
+    let runs = || take(|len| unsafe { runs::evm2_core_runs(core, machine, std::ptr::null(), 0, len) });
+    let busy = BusyGuard::try_acquire(unsafe { &(*machine).busy }).unwrap();
+    assert_eq!(worker.run(&input), [7]);
+    assert_eq!(runs(), [7]);
     drop(busy);
-    let busy = BusyGuard::try_acquire(unsafe { &(*worker.core).busy }).unwrap();
-    assert!(error(&worker.stats()).contains("two threads"));
+    let busy = BusyGuard::try_acquire(unsafe { &(*core).busy }).unwrap();
+    assert_eq!(worker.run(&input), [7]);
+    assert_eq!(runs(), [7]);
+    assert_eq!(worker.next(), [7]);
+    assert_eq!(worker.tell_plain(0), [7]);
+    assert_eq!(worker.end(), [7]);
+    assert_eq!(worker.stats(), [7]);
     drop(busy);
     // Neither of them was touched.
     assert_eq!(unsafe { &*worker.machine }.generation, 0);
@@ -499,11 +526,11 @@ fn the_core_is_told_once_when_a_value_of_a_live_chain_was_missing() {
         match answer[0] {
             1 => {
                 let account = [&answer[1..], &[0]].concat();
-                unsafe { evm2_learn_account(worker.base, account.as_ptr(), account.len()) }
+                assert_eq!(unsafe { evm2_learn_account(worker.base, account.as_ptr(), account.len()) }, 0);
             }
             2 => {
                 let slot = [&answer[1..], &[42, 0, 0, 0]].concat();
-                unsafe { evm2_learn_slot(worker.base, slot.as_ptr()) }
+                assert_eq!(unsafe { evm2_learn_slot(worker.base, slot.as_ptr()) }, 0);
             }
             _ => break answer,
         }

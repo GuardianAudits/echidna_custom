@@ -1553,26 +1553,34 @@ mod tests {
         assert_eq!(ffi_call(&mut machine)[0], 0);
     }
 
+    /// What each function with one word as its answer says of a machine: reset, count, judge, judge alone.
+    fn statuses(machine: *mut Machine) -> [u64; 4] {
+        unsafe {
+            [
+                ffi::evm2_machine_reset(machine, std::ptr::null(), 0),
+                ffi::evm2_machine_count(machine),
+                ffi::evm2_machine_judge(machine, 1),
+                ffi::evm2_machine_judge_alone(machine),
+            ]
+        }
+    }
+
     #[test]
-    fn dead_machine_returns_code_4_without_panicking() {
+    fn a_dead_machine_says_so_everywhere() {
         let mut machine = machine(&[COUNTER.to_vec()]);
         machine.dead = true;
         // Not even its watcher is there.
         machine.watcher = None;
         for _ in 0..2 {
-            assert_eq!(ffi_call(&mut machine), [4]);
-            assert_eq!(ffi_check(&mut machine), [4]);
+            assert_eq!(ffi_call(&mut machine), [6]);
+            assert_eq!(ffi_check(&mut machine), [6]);
             assert_eq!(ffi_counts(&mut machine), [0, 0]);
-            unsafe {
-                ffi::evm2_machine_count(&mut machine);
-                ffi::evm2_machine_judge(&mut machine, 1);
-                ffi::evm2_machine_judge_alone(&mut machine);
-                ffi::evm2_machine_reset(&mut machine, std::ptr::null(), 0);
-                assert_eq!(ffi::evm2_machine_same_code(&mut machine, 0, 0), 0);
-            }
+            assert_eq!(statuses(&mut machine), [6; 4]);
+            assert_eq!(unsafe { ffi::evm2_machine_same_code(&mut machine, 0, 0) }, 0);
         }
         assert!(machine.dead && !is_busy(&machine));
-        assert_eq!(machine.uses, 0);
+        assert_eq!((machine.uses, machine.generation, machine.counting), (0, 0, false));
+        assert!(machine.history.is_none());
     }
 
     /// The watcher is gone, so `replace` may not ask for it.
@@ -1594,9 +1602,22 @@ mod tests {
         let mut machine = machine(&[COUNTER.to_vec()]);
         machine.seen().generation = u64::MAX;
         machine.watcher().panic_in_hook = true;
-        assert_eq!(ffi_call(&mut machine), [4]);
+        // Not a 4 first: nothing was replaced.
+        assert_eq!(ffi_call(&mut machine), [6]);
         assert!(machine.dead && !is_busy(&machine));
-        assert_eq!(ffi_call(&mut machine), [4]);
+        assert_eq!(ffi_call(&mut machine), [6]);
+        assert_eq!(statuses(&mut machine), [6; 4]);
+    }
+
+    /// The same if it breaks off while it gets another state.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_machine_that_cannot_be_replaced_in_a_reset_is_dead() {
+        let mut machine = machine(&[COUNTER.to_vec()]);
+        machine.generation = u64::MAX;
+        assert_eq!(unsafe { ffi::evm2_machine_reset(&mut machine, [1, 2, 3].as_ptr(), 3) }, 6);
+        assert!(machine.dead && !is_busy(&machine));
+        assert_eq!(ffi_call(&mut machine), [6]);
     }
 
     #[test]
@@ -1626,22 +1647,87 @@ mod tests {
     fn a_busy_machine_is_left_alone() {
         let mut machine = machine(&[COUNTER.to_vec()]);
         let busy = ffi::BusyGuard::try_acquire(&machine.busy).unwrap();
-        assert_eq!(ffi_call(&mut machine), [4]);
-        assert_eq!(ffi_check(&mut machine), [4]);
+        assert_eq!(ffi_call(&mut machine), [7]);
+        assert_eq!(ffi_check(&mut machine), [7]);
         assert_eq!(ffi_counts(&mut machine), [0, 0]);
+        assert_eq!(statuses(&mut machine), [7; 4]);
+        assert_eq!(unsafe { ffi::evm2_machine_same_code(&mut machine, 0, 0) }, 0);
         assert!(is_busy(&machine));
-        assert_eq!((machine.uses, machine.generation), (0, 0));
+        assert_eq!((machine.uses, machine.generation, machine.counting), (0, 0, false));
+        assert!(machine.history.is_none() && !machine.dead);
         drop(busy);
         assert_eq!(ffi_call(&mut machine)[0], 0);
+        assert_eq!(statuses(&mut machine), [0; 4]);
     }
 
-    /// The caller does not hear of it and would take the answers for those of the state that it sent.
+    /// The caller hears of it, so it does not take the answers for those of the state that it sent.
     #[test]
-    fn a_machine_that_did_not_get_its_state_answers_no_more() {
+    fn a_machine_that_did_not_get_its_state_is_replaced() {
         let mut machine = machine(&[COUNTER.to_vec()]);
-        unsafe { ffi::evm2_machine_reset(&mut machine, [1, 2, 3].as_ptr(), 3) };
-        assert!(!is_busy(&machine));
-        assert_eq!(ffi_call(&mut machine), [4]);
+        machine.count();
+        for _ in 0..2 {
+            assert_eq!(ffi_call(&mut machine)[0], 0);
+        }
+        assert_eq!(counter(&machine), U256::from(2));
+        assert_eq!(unsafe { ffi::evm2_machine_reset(&mut machine, [1, 2, 3].as_ptr(), 3) }, 4);
+        assert!(!is_busy(&machine) && !machine.dead);
+        assert!(machine.counting && machine.seen().counting);
+        assert_eq!((machine.generation, machine.seen().generation), (1, 1));
+        // It is in the starting state.
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+        assert_eq!(counter(&machine), U256::ONE);
+    }
+
+    /// The machine lives, but it does not do what it was asked to, and the caller has to know.
+    #[test]
+    fn a_function_without_a_list_says_that_it_failed() {
+        let base = base(&[COUNTER.to_vec()]);
+        let shared = Arc::as_ptr(&base);
+        let mut machine = Machine::new(base.clone());
+        machine.watcher = None;
+        unsafe {
+            assert_eq!(ffi::evm2_machine_count(&mut machine), 1);
+            assert_eq!(ffi::evm2_machine_judge_alone(&mut machine), 1);
+            assert!(!is_busy(&machine) && !machine.dead);
+
+            // An address, and then an account that does not exist; the same cut off; a slot with its value.
+            assert_eq!(ffi::evm2_learn_account(shared, [7, 0, 0, 0, 0].as_ptr(), 5), 0);
+            assert_eq!(ffi::evm2_learn_account(shared, [8, 0, 0, 0].as_ptr(), 4), 1);
+            assert_eq!(ffi::evm2_learn_slot(shared, [7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0].as_ptr()), 0);
+        }
+        let learned = base.learned.read().unwrap();
+        assert_eq!(learned.accounts.len(), 1);
+        assert_eq!(learned.slots.iter().next(), Some((&(Address::with_last_byte(7), U256::ONE), &U256::from(2))));
+    }
+
+    #[test]
+    fn a_machine_can_be_given_back() {
+        let base = base(&[COUNTER.to_vec()]);
+        unsafe {
+            ffi::evm2_machine_free(std::ptr::null_mut());
+            let machine = ffi::evm2_machine_new(Arc::as_ptr(&base));
+            assert_eq!(ffi_call(machine)[0], 0);
+            assert!(Arc::strong_count(&base) > 1);
+            ffi::evm2_machine_free(machine);
+            // one that is dead and has no watcher
+            let machine = ffi::evm2_machine_new(Arc::as_ptr(&base));
+            (*machine).dead = true;
+            (*machine).watcher = None;
+            ffi::evm2_machine_free(machine);
+            // one that another thread uses stays until that is over
+            let machine = ffi::evm2_machine_new(Arc::as_ptr(&base));
+            let busy = ffi::BusyGuard::try_acquire(&(*machine).busy).unwrap();
+            ffi::evm2_machine_free(machine);
+            assert_eq!(ffi_call(machine), [7]);
+            drop(busy);
+            ffi::evm2_machine_free(machine);
+        }
+        assert_eq!(Arc::strong_count(&base), 1, "nothing of them is left");
+    }
+
+    #[test]
+    fn the_selftest_catches_its_panic() {
+        assert_eq!(unsafe { ffi::evm2_selftest() }, 1);
     }
 
     #[test]
@@ -1663,7 +1749,7 @@ mod tests {
         assert_eq!(words, [0]);
 
         // What cannot be read is not learned, and the other workers can still use the lock.
-        unsafe { ffi::evm2_learn_account(shared, [1].as_ptr(), 1) };
+        assert_eq!(unsafe { ffi::evm2_learn_account(shared, [1].as_ptr(), 1) }, 1);
         assert!(base.learned.read().unwrap().accounts.is_empty());
 
         let mut machine = Machine::new(base.clone());
@@ -1681,17 +1767,14 @@ mod tests {
         use std::ptr::{null, null_mut};
         unsafe {
             assert!(ffi::evm2_machine_new(null()).is_null());
-            ffi::evm2_learn_slot(null(), [0; 12].as_ptr());
-            ffi::evm2_learn_account(null(), [0; 5].as_ptr(), 5);
-            ffi::evm2_machine_reset(null_mut(), null(), 0);
-            ffi::evm2_machine_count(null_mut());
-            ffi::evm2_machine_judge(null_mut(), 1);
-            ffi::evm2_machine_judge_alone(null_mut());
+            assert_eq!(ffi::evm2_learn_slot(null(), [0; 12].as_ptr()), 6);
+            assert_eq!(ffi::evm2_learn_account(null(), [0; 5].as_ptr(), 5), 6);
+            assert_eq!(statuses(null_mut()), [6; 4]);
             assert_eq!(ffi::evm2_machine_same_code(null_mut(), 0, 0), 0);
             ffi::evm2_free(null_mut(), 0);
         }
-        assert_eq!(ffi_call(null_mut()), [4]);
-        assert_eq!(ffi_check(null_mut()), [4]);
+        assert_eq!(ffi_call(null_mut()), [6]);
+        assert_eq!(ffi_check(null_mut()), [6]);
         assert_eq!(ffi_counts(null_mut()), [0, 0]);
     }
 

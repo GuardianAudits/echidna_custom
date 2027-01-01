@@ -304,7 +304,7 @@ fn runs_that_are_not_kept_see_the_time_of_their_call() {
 #[allow(improper_ctypes, reason = "both sides are Rust here, and pointers stay pointers")]
 unsafe extern "C" {
     fn evm2_machine_new(base: *const Base) -> *mut Machine;
-    fn evm2_machine_reset(machine: *mut Machine, input: *const u64, len: usize);
+    fn evm2_machine_reset(machine: *mut Machine, input: *const u64, len: usize) -> u64;
     fn evm2_free(out: *mut u64, len: usize);
     fn evm2_core_new(base: *const Base, input: *const u64, len: usize, out_len: *mut usize) -> *mut u64;
     fn evm2_core_begin(core: u64, out_len: *mut usize) -> *mut u64;
@@ -386,7 +386,7 @@ fn the_c_interface_makes_the_same_calls() {
 
     for _ in 0..300 {
         session.begin_run();
-        unsafe { evm2_machine_reset(machine, std::ptr::null(), 0) };
+        assert_eq!(unsafe { evm2_machine_reset(machine, std::ptr::null(), 0) }, 0);
         answer(|len| unsafe { evm2_core_begin(core, len) });
         let (mut time, mut block) = (U256::ZERO, U256::ZERO);
         // As Echidna does it, without asking for a call after the last one.

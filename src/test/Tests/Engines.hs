@@ -1,23 +1,28 @@
 -- | The evm2 engine next to hevm. Empty in a build without the engine.
 module Tests.Engines (engineTests) where
 
+import Control.Concurrent.MVar (readMVar, withMVar)
 import Control.Concurrent.STM (readTVarIO)
+import Control.Exception (displayException, try)
 import Control.Monad (forM, forM_, unless)
 import Data.Aeson (FromJSON(..), eitherDecodeFileStrict, withObject, (.:))
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
 import Data.ByteString.Base16 qualified as BS16
 import Data.Foldable (toList)
-import Data.IORef (readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.List qualified as List
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, listToMaybe)
 import Data.Primitive.PrimArray (readPrimArray)
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
+import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
+import Foreign (nullPtr)
 import System.Directory (copyFile, createDirectoryIfMissing, doesDirectoryExist, listDirectory)
 import System.FilePath (dropExtension, takeDirectory, takeExtension, (</>), (<.>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -30,16 +35,18 @@ import EVM.Solidity (CodeType)
 import EVM.Types (Addr, W256)
 
 import Common (overrideQuiet, passed, runContract, runContractOn, solcV, solved, testConfig, testContractNamed, withSolcVersion)
-import Echidna (loadInitialCorpus)
+import Echidna (loadInitialCorpus, prepareContract)
 import Echidna.Config (parseConfig)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
+import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, untilKnown, workerOf)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Solidity (compileContracts)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
 import Echidna.Types.Cluster (BreakCollector(..), BreakReport(..), KnownBreak(..))
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
 import Echidna.Types.Coverage (CovEntry(..))
 import Echidna.Types.Engine (Engine(..))
-import Echidna.Types.Evm2 (Evm2(..))
+import Echidna.Types.Evm2 (Evm2(..), Shared(..), Worker(..))
 import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestValue(..), didFail, isOptimizationTest)
 import Echidna.Types.Tx (Tx, basicTx)
@@ -276,8 +283,81 @@ engineTests = testGroup "Engine Tests" $ if not Evm2.available then [] else
       [ ("no call was compared", noted "calls compared")
       , ("the engines differ", fmap not . noted "DIFFERENT")
       ]
+  , testGroup "what the library answers when it cannot go on"
+      [ testCase "a panic of the library is caught in this program" $
+          evm2Selftest >>= assertBool "the panic was not caught"
+      , testCase "each code is an error of its own" $ do
+          mapM_ checkAnswer [0 .. 5]
+          throws Evm2DeadMachine $ checkAnswer 6
+          throws (Evm2ConcurrentUse "evm2: two threads use one machine") $ checkAnswer 7
+          checkStatus "evm2_machine_reset" 0
+          throws Evm2DeadMachine $ checkStatus "evm2_machine_reset" 6
+          throws (Evm2ConcurrentUse "evm2: two threads use one machine in evm2_machine_reset") $ checkStatus "evm2_machine_reset" 7
+          throws (Evm2CallFailed "evm2: evm2_learn_slot failed (status 1)") $ checkStatus "evm2_learn_slot" 1
+          displayException (Evm2CallFailed "evm2: a text") @?= "evm2: a text"
+      , testCase "what is missing twice in a row is not asked for again" $ do
+          learned <- newIORef (0 :: Int)
+          let slot n = MissingSlot 0x1234 n
+              missing key = Left $ Missing key $ modifyIORef' learned (+ 1)
+              -- the answers of a machine, one for each time that the call runs
+              ask answers = do
+                left <- newIORef answers
+                writeIORef learned 0
+                end <- untilKnown $ readIORef left >>= \case
+                  [] -> assertFailure "the call ran once too often"
+                  answer : rest -> answer <$ writeIORef left rest
+                (,) end <$> readIORef learned
+          ask [missing (slot 1), missing (slot 1)] >>= \case
+            (Left (Missing key _), times) -> (key, times) @?= (slot 1, 1)
+            _ -> assertFailure "it did not stay missing"
+          ask [missing (MissingAccount 0x1234), missing (slot 1), missing (slot 2), missing (slot 1), Right ()] >>= \case
+            (Right (), times) -> times @?= 4
+            _ -> assertFailure "the call did not go on"
+      , testCase "a dead machine is an error and not a panic" $ withSolcVersion (Just (>= solcV (0,8,25))) $ do
+          conf <- overrideQuiet . (.econfig) <$> parseConfig "basic/engines-compare.yaml"
+          let file = "basic/Engines.sol" :| []
+              with = conf { campaignConf = conf.campaignConf { engine = FastEvm } } :: EConfig
+          build <- compileContracts with.solConf file
+          (vm, env, _) <- prepareContract with file build (Just "Engines") 7
+          Just evm2 <- pure env.evm2
+          Just ref <- pure $ workerOf evm2 0
+          let target = testConfig.solConf.contractAddr
+              tx = basicTx "plain" [AbiUInt 256 1, AbiUInt 256 2] 0x10000 target 12500000 (0, 0)
+              play = callEvm2 env evm2 (Just ref) Nothing Nothing (const (pure Nothing)) tx vm
+              works = play >>= either (assertFailure . ("evm2 did not run the call: " <>)) (const $ pure ())
+          works
+          Just worker <- readIORef ref
+          Just shared <- readMVar evm2.shared
+          -- The library answers 6 for no machine as for a dead one.
+          let dead = worker { machine = nullPtr } :: Worker
+              hasState = writeIORef worker.holds $! shared.start
+          writeIORef ref $ Just dead
+          hasState
+          throws Evm2DeadMachine play -- in the call
+          throws Evm2DeadMachine play -- in the reset, for now nobody knows its state
+          hasState
+          throws Evm2DeadMachine $ askAll env evm2 (V.head env.coverageSlots) vm 0x10000 target 12500000 ["1234"]
+          notes <- readIORef evm2.notes
+          Map.keys (Map.filterWithKey (\what _ -> "panicked" `isInfixOf` what) notes) @?= []
+          -- the worker starts again: the dead machine goes, and so does a good one
+          resetWorkerMachine env 0
+          works
+          resetWorkerMachine env 0
+          works
+          -- a replay has nobody that starts it again
+          withMVar evm2.replayer (`writeIORef` Just dead)
+          first <- replayEvm2 env evm2 vm tx
+          assertBool "a dead machine ran a call" $ null first
+          second <- replayEvm2 env evm2 vm tx
+          assertBool "the next replay has no new machine" $ not $ null second
+          Evm2.c_machineFree worker.machine
+      ]
   ]
   where
+  throws :: Evm2Error -> IO a -> IO ()
+  throws expected act = try act >>= \case
+    Left e -> e @?= expected
+    Right _ -> assertFailure $ "no error, but it should be: " <> displayException expected
   run name file contract config =
     testContractNamed name file (Just contract) (Just (>= solcV (0,8,25))) (Just config) False FuzzWorker
   call0 name = basicTx name [] 0x10000 testConfig.solConf.contractAddr 12500000 (0, 0)

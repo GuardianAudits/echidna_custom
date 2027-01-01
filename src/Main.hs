@@ -49,7 +49,7 @@ import Echidna.Cluster.Launch.Sync (SyncCommand, runSync, syncParser)
 import Echidna.Cluster.Replay (replayServer)
 import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
-import Echidna.Evm2 (noteTotals)
+import Echidna.Evm2 (evm2Selftest, noteTotals)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageByCore, logicalCoverageToJSON)
 import Echidna.Onchain qualified as Onchain
@@ -84,14 +84,23 @@ withStrippedExceptions = handle $ \(e :: SomeException) ->
 
 main :: IO ()
 main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
+  args <- getArgs
+  -- not in the help: for the checks of a build, before it is given to anybody
+  when (args == ["--evm2-selftest"]) selftest
   execParser optsParser >>= \case
     Control command -> control command >>= exitWith
     Update command -> runSync loadAs command >>= exitWith
     ServeMcp command -> serveMcp command >>= exitWith
-    Fuzz opts (Just cluster) -> do
-      args <- getArgs
+    Fuzz opts (Just cluster) ->
       launch cluster args (NE.toList opts.cliFilePath) opts.cliRpcUrl (loadWith opts) >>= exitWith
     Fuzz opts Nothing -> fuzz opts
+
+-- | Whether this very program catches a panic of the engine. How it was linked decides
+-- that, so no test of the library alone can tell.
+selftest :: IO ()
+selftest = evm2Selftest >>= \case
+  True -> putStrLn "evm2 selftest: panic caught" >> exitSuccess
+  False -> hPutStrLn stderr "evm2 selftest: FAILED" >> exitFailure
 
 loadWith :: Options -> FilePath -> IO EConfig
 loadWith opts path = parseConfig path >>= \c -> adjustForVerificationMode <$> overrideConfig c.econfig opts

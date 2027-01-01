@@ -21,7 +21,7 @@ use evm2::interpreter::InstrStop;
 /// - 3 and the answer 1, 2 or 3 of `evm2_machine_call`: evm2 could not finish it. The caller gives
 ///   the account or slot that is missing and asks again, or runs it elsewhere.
 ///
-/// Only a 4 and nothing else: evm2 broke off, as with `evm2_machine_call`.
+/// Only a 4, 6 or 7 and nothing else: as with `evm2_machine_call`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_machine_check(
     machine: *mut Machine,

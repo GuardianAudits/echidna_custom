@@ -40,7 +40,7 @@ module Echidna.Foundry
 
 import Control.Concurrent.MVar (newMVar)
 import Control.DeepSeq (force)
-import Control.Exception (bracket, evaluate, throwIO)
+import Control.Exception (bracket, evaluate, fromException, throwIO)
 import UnliftIO.Exception (catchAny)
 import Control.Monad (foldM, forM, forM_, join, unless, void, when)
 import Control.Monad.Reader (runReaderT)
@@ -77,7 +77,7 @@ import EVM.Types hiding (Env, Log, word)
 
 import Echidna.ABI (encodeSig, fallback, hashSig)
 import Echidna.ABI qualified as Echidna (abiCalldata)
-import Echidna.Evm2 (startWorker)
+import Echidna.Evm2 (Evm2Error, checkAnswer, startWorker)
 import Echidna.Evm2.Foreign
 import Echidna.Evm2.Words
 import Echidna.Exec (asReverted, execTxOrThrow)
@@ -228,9 +228,12 @@ newCore env number vm seed = do
               (result, after) <- make state tx
               kept' <- if isJust clock then timeKept result after <$> readIORef ended else pure (0, 0)
               pure (after, withCall tx result led, kept')
-            -- one of these calls can be one that hevm cannot run. It reverted when it was made
+            -- One of these calls can be one that hevm cannot run. It reverted when it was made.
+            -- An error of the engine says nothing about the call
             make state tx = execFastObserving ((\evm2 -> (evm2 :: Evm2) { replayer = machine }) <$> env.evm2) private queries
-              (writeIORef ended . Just . timeOf) state tx `catchAny` \_ -> asReverted state tx
+              (writeIORef ended . Just . timeOf) state tx `catchAny` \e -> case fromException e of
+                Just broken -> throwIO (broken :: Evm2Error)
+                Nothing -> asReverted state tx
             waitsLonger kept tx = maybe tx (\c -> waitLonger c kept tx) clock
         (end, (calls, _), _) <- foldM play (vm, ([], (0, 0)), (0, 0)) txs
         let !state = compactVM end
@@ -655,9 +658,10 @@ decodeExact types encoded = zipWith argument types (scanl (+) 0 $ headSize <$> t
     _ -> 32
 
 -- | Read what a function of the core answers. Its first word says how it went,
--- with a 5 the core failed and a text says why.
+-- with a 5 the core failed and a text says why. A core or machine that cannot be used is
+-- an error, see 'checkAnswer'.
 answer :: (Ptr CSize -> IO (Ptr Word64)) -> (Word64 -> Reader a) -> IO (Either Text a)
 answer function continue = alloca $ \len -> bracket (function len) (\out -> peek len >>= c_free out) $
-  evalStateT $ word64 >>= \case
+  \out -> (peek out >>= checkAnswer) >> evalStateT (word64 >>= \case
     5 -> Left . decodeUtf8Lenient <$> getBytes
-    went -> Right <$> continue went
+    went -> Right <$> continue went) out

@@ -280,6 +280,7 @@ pub unsafe extern "C" fn evm2_core_setup(core: *mut Hosted, input: *const u64, l
 ///   it: that one goes to `evm2_core_call`, or to hevm and `evm2_core_tell_plain`. Then go on with
 ///   `evm2_core_next` until `evm2_core_end`.
 /// - 5: the core failed (text), as everywhere. The sums of this batch are lost.
+/// - 6, 7: as everywhere. If the machine died in this batch, its sums are lost too.
 ///
 /// *Sums*, only of runs that ended and did not go back:
 /// 1. runs, calls, gas used, with what was taken before the calls (three words)
@@ -333,12 +334,7 @@ pub unsafe extern "C" fn evm2_core_runs(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    let batch = |core: &mut Working, machine: &mut Machine| {
-        if machine.dead {
-            return Err(DEAD.into());
-        }
-        core.batch(machine, &mut unsafe { reader(input, len) })
-    };
+    let batch = |core: &mut Working, machine: &mut Machine| core.batch(machine, &mut unsafe { reader(input, len) });
     unsafe { answer_with_machine(core, machine, out_len, batch) }
 }
 

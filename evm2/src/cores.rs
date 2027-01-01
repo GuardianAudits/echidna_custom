@@ -37,15 +37,22 @@
 //! Inputs belong to the caller and are not read after the function returns. Answers belong to the
 //! caller, who gives them back to `evm2_free` with the length from `out_len`; they are never null.
 //! The first word of an answer says how it went. 0 is always: as asked. The others are said at
-//! each function, except for one that they all have:
+//! each function, except for these three, which mean the same everywhere:
 //!
 //! 5: the core failed. What follows is a text for the user. That is a mistake in the core, an input
 //! that it cannot use, or a call of these functions in a wrong order. After it the core is of no
 //! use: every function but `evm2_core_free` answers 5 with the same text. The worker should say so
 //! and stop, or go on as an echidna worker. The cores and machines of the
-//! other workers are as good as before. Nothing here ends the process. Two threads that use one core or
-//! one machine at the same time are a mistake of the caller: the second one gets a 5, and the first one
-//! goes on undisturbed.
+//! other workers are as good as before.
+//!
+//! 6, and nothing else, only of the functions that get a machine: there is none, or it broke off and no
+//! new one could be made. Nothing runs on it any more. The worker needs another machine and another core.
+//!
+//! 7, and nothing else: another thread uses the core or the machine now. That is a mistake of the
+//! caller. Nothing was done, and the other thread goes on undisturbed.
+//!
+//! A panic does not end the process, here or in `ffi.rs`. What is no panic still does, and no answer
+//! comes then: a stack past its end, no memory, an abort in the C code of a dependency.
 //!
 //! A core may be used by one operating-system thread now and by another one later.
 use crate::{
@@ -53,8 +60,8 @@ use crate::{
     cheats::{CHEATCODE, CONSOLE},
     exchange::Mail,
     ffi::{
-        BusyGuard, Reader, Writer, ffi_guard, ffi_guard_with, not_done, read_call, reader, recover_or_kill,
-        write_coverage, write_end, write_result,
+        BusyGuard, Reader, Writer, answers, ffi_guard, ffi_guard_with, not_done, read_call, reader, recover_or_kill,
+        with_machine, write_coverage, write_end, write_result,
     },
     is_precompile,
     observed::{self, Collector, collected, collector},
@@ -371,6 +378,7 @@ pub unsafe extern "C" fn evm2_core_next(core: *mut Hosted, out_len: *mut usize) 
 ///   core was not told. hevm runs the call, then `evm2_core_tell_plain`.
 /// - 5: the core failed, and here the machine too starts again from nothing, as after a 4. Of the
 ///   call nothing stays; run it as any other call.
+/// - 6, 7: as everywhere. The core was not told.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_core_call(
     core: *mut Hosted,
@@ -379,12 +387,7 @@ pub unsafe extern "C" fn evm2_core_call(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u64 {
-    let call = |core: &mut Working, machine: &mut Machine| {
-        if machine.dead {
-            return Ok(Writer(vec![4])); // hevm runs the calls from now on
-        }
-        core.call(machine, unsafe { reader(input, len) })
-    };
+    let call = |core: &mut Working, machine: &mut Machine| core.call(machine, unsafe { reader(input, len) });
     unsafe { answer_with_machine(core, machine, out_len, call) }
 }
 
@@ -473,7 +476,7 @@ pub unsafe extern "C" fn evm2_core_free(core: *mut Hosted) {
 /// The answer 5.
 fn failed(why: &str) -> Writer {
     let mut out = Writer::default();
-    out.u64(5);
+    out.u64(answers::CORE_FAILED);
     out.bytes(why.as_bytes());
     out
 }
@@ -496,14 +499,12 @@ fn maybe(out: &mut Writer, value: Option<u64>) {
     value.into_iter().for_each(|value| out.u64(value));
 }
 
-const TWO_THREADS: &str = "two threads use one machine or core";
-
 /// Lets a core do something. If it fails or panics, it is gone, and only the text stays.
 unsafe fn with(core: *mut Hosted, work: impl FnOnce(&mut Working) -> Result<Writer, String>) -> Writer {
     if core.is_null() {
         return failed("there is no core");
     }
-    let Some(_busy) = BusyGuard::try_acquire(unsafe { &(*core).busy }) else { return failed(TWO_THREADS) };
+    let Some(_busy) = BusyGuard::try_acquire(unsafe { &(*core).busy }) else { return Writer(vec![answers::BUSY]) };
     let core = unsafe { &mut *core };
     let result = match &mut core.working {
         Ok(working) => {
@@ -526,26 +527,23 @@ unsafe fn answer(
     unsafe { ffi_guard_with(out_len, broke_off, || with(core, work).0) }
 }
 
-/// The same for what a core does with its machine, which may be dead. If the core fails, the machine too
-/// starts again from nothing: it may have broken off while a call waited, or while it ran another one.
+/// The same for what a core does with its machine. If the core fails, the machine too starts again from
+/// nothing: it may have broken off while a call waited, or while it ran another one.
 unsafe fn answer_with_machine(
     core: *mut Hosted,
     machine: *mut Machine,
     out_len: *mut usize,
     work: impl FnOnce(&mut Working, &mut Machine) -> Result<Writer, String>,
 ) -> *mut u64 {
-    let body = || {
-        if machine.is_null() {
-            return failed("there is no machine").0;
-        }
-        let Some(_busy) = BusyGuard::try_acquire(unsafe { &(*machine).busy }) else { return failed(TWO_THREADS).0 };
-        let machine = unsafe { &mut *machine };
-        let out = unsafe { with(core, |core| work(core, machine)) };
-        if out.0[0] == 5 {
+    let with_both = |machine: &mut Machine| {
+        let out = unsafe { with(core, |core| work(core, machine)) }.0;
+        if out[0] == answers::CORE_FAILED {
             recover_or_kill(machine);
         }
-        out.0
+        // It may have died just now. Then that is the answer, whatever the core says.
+        if machine.dead { vec![answers::DEAD] } else { out }
     };
+    let body = || unsafe { with_machine(machine, with_both) }.or_code().unwrap_or_else(|code| vec![code]);
     unsafe { ffi_guard_with(out_len, broke_off, body) }
 }
 
@@ -729,7 +727,8 @@ impl Working {
         });
         let (done, told) = match result {
             Ok(done) => done,
-            Err(NotRun::BrokeOff) => return Ok(Writer(vec![4])),
+            // or 6, see `answer_with_machine`
+            Err(NotRun::BrokeOff) => return Ok(Writer(vec![answers::REPLACED])),
             Err(NotRun::Unsupported(why)) => return Ok(not_done(why)),
         };
         machine.keep();

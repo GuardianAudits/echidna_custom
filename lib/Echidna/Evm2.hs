@@ -10,6 +10,14 @@ module Echidna.Evm2
   , startWorker
   , resetWorkerMachine
   , callEvm2
+  -- * When the library cannot go on
+  , Evm2Error(..)
+  , checkAnswer
+  , checkStatus
+  , evm2Selftest
+  , NoAnswer(..)
+  , MissingKey(..)
+  , untilKnown
   , writtenBy
   , touchedBy
   , slotWritesBy
@@ -56,7 +64,7 @@ module Echidna.Evm2
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (modifyMVar, newMVar, readMVar, withMVar)
-import Control.Exception (mask_)
+import Control.Exception (Exception(..), catch, mask_, onException, throw, throwIO, try)
 import Control.Monad (forM, forM_, replicateM_, unless, void, when)
 import Control.Monad.State.Strict (evalStateT, execStateT, lift)
 import Data.Bits (bit, testBit)
@@ -77,7 +85,8 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Vector qualified as V
 import Data.Word (Word64)
-import Foreign (alloca, nullPtr, peek)
+import Foreign (Ptr, alloca, nullPtr, peek)
+import Foreign.C.Types (CSize)
 import System.IO (hPutStrLn, stderr)
 import Optics.Core
 
@@ -103,6 +112,54 @@ import Echidna.Types.Evm2
 import Echidna.Types.Tx (Tx(..), TxCall(..), TxResult(Stop), getResult)
 
 type Contracts = Map (Expr EAddr) Contract
+
+-- | A call of the library that did not do what it should, and nothing here can make good.
+-- A worker that gets one is started again with a new machine, see 'Echidna.UI.runSupervised'.
+data Evm2Error
+  = Evm2DeadMachine
+    -- ^ The machine broke off and the library could not replace it
+  | Evm2ConcurrentUse String
+    -- ^ A mistake here: each machine and each core is for one thread at a time
+  | Evm2CallFailed String
+  deriving (Show, Eq)
+
+instance Exception Evm2Error where
+  displayException = \case
+    Evm2DeadMachine -> "evm2: the machine broke off and could not be replaced"
+    Evm2ConcurrentUse why -> why
+    Evm2CallFailed why -> why
+
+-- | The first word of an answer, as all functions of the library use it: 6 the machine is
+-- dead, 7 another thread uses the machine or the core. What the others mean says each function.
+checkAnswer :: Word64 -> IO ()
+checkAnswer = \case
+  6 -> throwIO Evm2DeadMachine
+  7 -> throwIO $ Evm2ConcurrentUse "evm2: two threads use one machine"
+  _ -> pure ()
+
+-- | What a function returned that has no answer but whether it worked. The text is its name.
+checkStatus :: String -> Word64 -> IO ()
+checkStatus name = \case
+  0 -> pure ()
+  6 -> throwIO Evm2DeadMachine
+  7 -> throwIO $ Evm2ConcurrentUse $ "evm2: two threads use one machine in " <> name
+  status -> throwIO $ Evm2CallFailed $ "evm2: " <> name <> " failed (status " <> show status <> ")"
+
+-- | 'checkAnswer' for an answer that nobody has read yet. It is given back before the error.
+checkFirst :: Ptr Word64 -> CSize -> IO ()
+checkFirst out size = do
+  code <- peek out
+  when (code == 6 || code == 7) $ c_free out size
+  checkAnswer code
+
+-- | An answer that the function does not have, so the two sides do not fit together.
+unknownAnswer :: Word64 -> IO a
+unknownAnswer code = throwIO $ Evm2CallFailed $ "evm2: unknown answer " <> show code
+
+-- | Whether this program catches a panic of the library. Without that each one ends the
+-- process. 'False' in a build without the engine.
+evm2Selftest :: IO Bool
+evm2Selftest = if available then (== 1) <$> c_selftest else pure False
 
 -- | The same object in memory. Both are evaluated first: a computation that
 -- has not run yet is never the same as its result, and that would make every
@@ -165,12 +222,13 @@ workerOf evm2 slot = evm2.workers V.!? slot
 
 -- | Forget the machine of this fuzz worker, which crashed: its next call makes a
 -- new one. Only for the worker's own thread, when nothing of it uses the machine any more.
---
--- The old machine is not freed. The library has no function for that, and whether it
--- can still be trusted is unknown. A worker restarts only a few times, so that is
--- all that can be lost.
 resetWorkerMachine :: Env -> Int -> IO ()
-resetWorkerMachine env slot = forM_ env.evm2 $ \evm2 -> forM_ (workerOf evm2 slot) (`writeIORef` Nothing)
+resetWorkerMachine env slot = forM_ env.evm2 $ \evm2 -> forM_ (workerOf evm2 slot) dropMachine
+
+-- | Give the machine back to the library, if there is one. Nobody finds it here any more
+-- before it is gone, so nobody uses or frees it a second time.
+dropMachine :: IORef (Maybe Worker) -> IO ()
+dropMachine ref = mask_ $ atomicModifyIORef' ref (Nothing,) >>= mapM_ (\worker -> c_machineFree worker.machine)
 
 -- | What the last call of this fuzz worker wrote to the storage.
 writtenBy :: Evm2 -> Int -> IO [W256]
@@ -249,12 +307,16 @@ workerFor shared ref counts rule = readIORef ref >>= \case
     wrote <- newIORef []
     touched <- newIORef []
     slotWrites <- newIORef []
-    forM_ counts $ const $ c_machineCount machine
-    judge <- case rule of
-      Just (kind, MedusaNew) -> Just (BySteps $ coveragesOf shared kind) <$ c_machineJudge machine (fromIntegral (fromEnum kind))
-      Just (kind, _) -> pure $ ByCoverage <$> nonEmpty (coveragesOf shared kind)
-      Nothing -> pure Nothing
-    let worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, wrote, touched, slotWrites }
+    -- nobody else knows the machine yet
+    flip onException (c_machineFree machine) $ do
+      forM_ counts $ const $ c_machineCount machine >>= checkStatus "evm2_machine_count"
+      forM_ rule $ \(kind, new) -> when (new == MedusaNew) $
+        c_machineJudge machine (fromIntegral (fromEnum kind)) >>= checkStatus "evm2_machine_judge"
+    let judge = case rule of
+          Just (kind, MedusaNew) -> Just $ BySteps $ coveragesOf shared kind
+          Just (kind, _) -> ByCoverage <$> nonEmpty (coveragesOf shared kind)
+          Nothing -> Nothing
+        worker = Worker { machine, holds, units, codes, alone, counts, judge, asked, advice, wrote, touched, slotWrites }
     writeIORef ref (Just worker)
     pure worker
 
@@ -287,12 +349,12 @@ forgetCodes worker = writeIORef worker.units IntMap.empty >> writeIORef worker.c
 
 -- | Bring the machine to these contracts. Usually it has them already, from
 -- the call before, or they are those of the starting state. If it cannot have
--- them, this says why, and it keeps the state that it has.
+-- them, this says why, and it keeps the state that it has, or after a panic that of the start.
 sync :: Evm2 -> Shared -> Worker -> Contracts -> IO (Either String ())
 sync evm2 shared worker !contracts = do
   held <- readIORef worker.holds
   if | same held contracts -> pure $ Right ()
-     | same contracts shared.start -> Right () <$ reset (\act -> act nullPtr 0)
+     | same contracts shared.start -> reset (\act -> act nullPtr 0)
      | otherwise -> do
          learned <- readIORef shared.learned
          let changes = Merge.mergeA
@@ -300,14 +362,17 @@ sync evm2 shared worker !contracts = do
                (Merge.traverseMissing $ \a c -> account (Map.lookup (forceAddr a) learned) c)
                (Merge.zipWithMaybeAMatched $ \_ old new -> if unchanged old new then Right Nothing else Just <$> account (Just old) new)
                shared.start contracts
-         forM changes $ \encoded -> do
+         either (pure . Left) (\encoded -> do
            note evm2 "evm2: state sent to the machine" []
-           reset $ withWords (accounts encoded)
+           reset $ withWords (accounts encoded)) changes
   where
     reset withInput = do
       hold worker Map.empty -- in case this is interrupted
-      withInput $ c_machineReset worker.machine
-      hold worker contracts
+      withInput (c_machineReset worker.machine) >>= \case
+        4 -> Left "evm2 reset panicked" <$ machineBroke evm2 shared worker
+        status -> do
+          checkStatus "evm2_machine_reset" status
+          Right () <$ hold worker contracts
     unchanged a b = same a b
       || same a.storage b.storage && a.balance == b.balance && a.nonce == b.nonce && a.code == b.code
 
@@ -316,11 +381,18 @@ sync evm2 shared worker !contracts = do
 -- | Run a call only for its result and the state after it, or 'Nothing' when
 -- hevm has to do it. The first 'VM' is that at the end of the call, before a revert
 -- is undone.
+--
+-- Nobody starts this machine again as a worker's is. So when it is dead it goes, hevm
+-- runs the call, and the next one makes a new machine.
 replayEvm2 :: Env -> Evm2 -> VM Concrete -> Tx -> IO (Maybe (VM Concrete, (VMResult Concrete, VM Concrete)))
 replayEvm2 env evm2 vm tx = withMVar evm2.replayer $ \worker ->
-  callEvm2 env evm2 { reports = NoCoverage } (Just worker) Nothing Nothing (const (pure Nothing)) tx vm <&> \case
-    Right (end, result, after, _) -> Just (end, (result, after))
-    Left _ -> Nothing
+  try (callEvm2 env evm2 { reports = NoCoverage } (Just worker) Nothing Nothing (const (pure Nothing)) tx vm) >>= \case
+    Right (Right (end, result, after, _)) -> pure $ Just (end, (result, after))
+    Right (Left _) -> pure Nothing
+    Left Evm2DeadMachine -> do
+      dropMachine worker
+      Nothing <$ noteCause evm2 "a machine for replays was dead, the next replay gets a new one"
+    Left e -> throwIO e
 
 -- | Ask a contract something in the machine of a fuzz worker, which has the
 -- state already. The call leaves no trace there and none in the 'VM' after it.
@@ -346,9 +418,11 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
       Right () -> withWords input $ \p n -> alloca $ \len -> do
         out <- c_machineCheck worker.machine p n len
         size <- peek len
+        checkFirst out size
         answers <- flip evalStateT out $ word64 >>= \case
           0 -> times getOne
-          _ -> none <$ lift (machineBroke evm2 shared worker)
+          4 -> none <$ lift (machineBroke evm2 shared worker)
+          code -> lift $ unknownAnswer code
         answers <$ c_free out size
   _ -> pure none
   where
@@ -402,7 +476,7 @@ judgeAfresh :: Env -> Evm2 -> VM Concrete -> Judging -> IO ()
 judgeAfresh env evm2 vm (Judging ref) = do
   shared <- sharedFor env evm2 vm
   worker <- workerFor shared ref Nothing Nothing
-  c_machineJudgeAlone worker.machine
+  c_machineJudgeAlone worker.machine >>= checkStatus "evm2_machine_judge_alone"
   writeIORef ref $ Just worker { judge = Just (BySteps []) }
 
 -- | Whether this call is new to the machine, or 'Nothing' when evm2 cannot run it.
@@ -419,10 +493,13 @@ judgedBy env evm2 slot vm = case judgeIn env evm2 slot of
   Nothing -> pure []
   Just (kind, _) -> (`coveragesOf` kind) <$> sharedFor env evm2 vm
 
--- | The engine for replays that need the coverage of each call.
+-- | The engine for replays that need the coverage of each call. If the machine dies the
+-- caller gets the error, and the next replay a new machine, see 'replayEvm2'.
 withReplayer :: Evm2 -> (Evm2 -> IO a) -> IO a
 withReplayer evm2 act = withMVar evm2.replayer $ \machine ->
-  act evm2 { workers = V.singleton machine, reports = AllCoverage }
+  act evm2 { workers = V.singleton machine, reports = AllCoverage } `catch` \e -> do
+    when (e == Evm2DeadMachine) $ dropMachine machine
+    throwIO e
 
 -- | Run a call, or 'Nothing' when hevm has to do it. The 'VM' is that before
 -- the call. The first result is the 'VM' at the end of the call, before a
@@ -461,26 +538,26 @@ callEvm2 env evm2 machineOf counts judge entryOf tx vm0 = do
       writeIORef worker.wrote []
       writeIORef worker.touched []
       writeIORef worker.slotWrites []
-      let run = withWords (input ready forget) $ \p n -> alloca $ \len -> do
+      let run = untilKnown $ withWords (input ready forget) $ \p n -> alloca $ \len -> do
             when forget $ writeIORef worker.units IntMap.empty
             asked <- readIORef worker.asked
             out <- maybe c_machineCall (c_coreCall . fst) asked worker.machine p n len
             size <- peek len
+            checkFirst out size
             answer <- flip evalStateT out $ do
               answer <- getAnswer env evm2 shared worker entryOf vm ready
               when (isRight answer && isJust asked) $ getAdvice worker
               pure answer
             c_free out size
-            case answer of
-              Left (Missing learn) -> learn >> run
-              Left (Refused why) -> pure (Left why) -- its state is that before the call
-              Left CoreFailed -> do
-                writeIORef worker.asked Nothing
-                callEvm2 env evm2 machineOf counts judge entryOf tx vm0
-              Right done -> do
-                forM_ asked $ const $ writeIORef worker.asked Nothing
-                pure (Right done)
-      run
+            when (isRight answer) $ forM_ asked $ const $ writeIORef worker.asked Nothing
+            pure answer
+      run >>= \case
+        Left (Missing _ _) -> pure (Left "evm2: repeated missing state") -- the next call sends the state again
+        Left (Refused why) -> pure (Left why) -- its state is that before the call
+        Left CoreFailed -> do
+          writeIORef worker.asked Nothing
+          callEvm2 env evm2 machineOf counts judge entryOf tx vm0
+        Right done -> pure (Right done)
   input ready forget = blockWords ready.block . address tx.src . address tx.dst . num tx.value . (ready.state.gas :) . num tx.gasprice
     . bytes (forceBuf ready.state.calldata) . ((if evm2.reports == OnlyAnswer then 2 else if forget then 1 else 0) :)
 
@@ -506,9 +583,23 @@ revertedTo vm ready result = vm
   & #state % #codeContract !~ ready.state.codeContract
 
 data NoAnswer
-  = Missing (IO ()) -- ^ Do this and run the call again
+  = Missing MissingKey (IO ()) -- ^ This is missing. Do that and run the call again
   | Refused String
   | CoreFailed -- ^ Run the call without it. The core says why when it is asked for the next call
+
+-- | Something of the live chain that no machine has yet.
+data MissingKey = MissingAccount Addr | MissingSlot Addr W256
+  deriving (Eq, Show)
+
+-- | Run a call again as long as something is missing for it that can be had. If the same is
+-- missing twice in a row, to get it did not help and would not the next time. Then it stays
+-- 'Missing', and hevm has to run the call.
+untilKnown :: IO (Either NoAnswer a) -> IO (Either NoAnswer a)
+untilKnown act = go Nothing
+  where
+  go before = act >>= \case
+    Left (Missing key learn) | Just key /= before -> learn >> go (Just key)
+    result -> pure result
 
 getAnswer
   :: Env -> Evm2 -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
@@ -546,8 +637,8 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
-  1 -> Left . Missing <$> getMissing env shared 1
-  2 -> Left . Missing <$> getMissing env shared 2
+  1 -> Left . uncurry Missing <$> getMissingKey env shared 1
+  2 -> Left . uncurry Missing <$> getMissingKey env shared 2
   3 -> do
     why <- getBytes
     lift $ hold worker vm.env.contracts
@@ -555,23 +646,28 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
   5 -> do
     lift $ hold worker shared.start
     pure $ Left CoreFailed
-  _ -> do
+  4 -> do
     lift $ machineBroke evm2 shared worker
     pure $ Left $ Refused "evm2 panicked"
+  code -> lift $ unknownAnswer code
 
 -- | What the machine lacks: 1 an account, 2 a slot of the live chain. The action
 -- gets it, for all machines.
 getMissing :: Env -> Shared -> Word64 -> Reader (IO ())
-getMissing env shared kind = getAddress >>= \a -> case kind of
-  1 -> pure $ do
+getMissing env shared kind = snd <$> getMissingKey env shared kind
+
+-- | And what it is.
+getMissingKey :: Env -> Shared -> Word64 -> Reader (MissingKey, IO ())
+getMissingKey env shared kind = getAddress >>= \a -> case kind of
+  1 -> pure $ (MissingAccount a,) $ do
     c <- fetchAccount env a
     -- the machines first: a state sent to one leaves out what they know
     encoded <- either (fail . (("evm2: of the live contract " <> show a <> " ") <>)) pure $ account Nothing c
-    withWords (address a . encoded) $ c_learnAccount shared.base
+    withWords (address a . encoded) (c_learnAccount shared.base) >>= checkStatus "evm2_learn_account"
     atomicModifyIORef' shared.learned $ \m -> (Map.insert a c m, ())
-  _ -> getNum <&> \slot -> do
+  _ -> getNum <&> \slot -> (MissingSlot a slot,) $ do
     value <- fetchSlot env a slot
-    withWords (address a . num slot . num value) $ \p _ -> c_learnSlot shared.base p
+    withWords (address a . num slot . num value) (\p _ -> c_learnSlot shared.base p) >>= checkStatus "evm2_learn_slot"
 
 -- | An account that a call changed: what is new of it.
 data Change = Change
@@ -605,8 +701,9 @@ applyChange learned contracts change = Map.insert (LitAddr change.changedAt) new
   !storage = case old.storage of
     before | null change.slots -> before
     ConcreteStore before -> ConcreteStore $! foldl' (\m (k, v) -> Map.insert k v m) before change.slots
-    -- no machine gets such an account, see 'account'
-    before -> foldl' (\m (k, v) -> SStore (Lit k) (Lit v) m) before change.slots
+    -- No machine gets such an account, see 'account'. In a concrete 'VM' nothing can
+    -- go on with a symbolic storage.
+    _ -> throw $ Evm2CallFailed "evm2: non-concrete storage in applyChange"
   !new = old { balance = Lit change.balance, nonce = Just (fromIntegral change.nonce), storage } :: Contract
 
 -- | hevm had to run a call. If the core of a foundry worker chose it, tell it how
@@ -618,6 +715,7 @@ tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIO
     withWords how $ \p n -> alloca $ \len -> do
       out <- c_coreTellPlain core p n len
       size <- peek len
+      checkFirst out size
       flip evalStateT out $ word64 >>= \went -> when (went == 0) $ getAdvice worker
       c_free out size
   where

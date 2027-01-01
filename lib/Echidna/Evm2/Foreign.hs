@@ -17,17 +17,19 @@ available :: Bool
 available = True
 
 foreign import ccall safe "evm2_base_new" c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
-foreign import ccall safe "evm2_learn_slot" c_learnSlot :: Ptr Base -> Ptr Word64 -> IO ()
-foreign import ccall safe "evm2_learn_account" c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO ()
+foreign import ccall safe "evm2_learn_slot" c_learnSlot :: Ptr Base -> Ptr Word64 -> IO Word64
+foreign import ccall safe "evm2_learn_account" c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO Word64
 foreign import ccall safe "evm2_machine_new" c_machineNew :: Ptr Base -> IO (Ptr Machine)
-foreign import ccall safe "evm2_machine_reset" c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO ()
+foreign import ccall safe "evm2_machine_free" c_machineFree :: Ptr Machine -> IO ()
+foreign import ccall safe "evm2_machine_reset" c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO Word64
 foreign import ccall safe "evm2_machine_call" c_machineCall :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_machine_check" c_machineCheck :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
-foreign import ccall safe "evm2_machine_count" c_machineCount :: Ptr Machine -> IO ()
+foreign import ccall safe "evm2_machine_count" c_machineCount :: Ptr Machine -> IO Word64
 foreign import ccall safe "evm2_machine_counts" c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 foreign import ccall safe "evm2_precompile" c_precompile :: Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
-foreign import ccall safe "evm2_machine_judge" c_machineJudge :: Ptr Machine -> Word64 -> IO ()
-foreign import ccall safe "evm2_machine_judge_alone" c_machineJudgeAlone :: Ptr Machine -> IO ()
+foreign import ccall safe "evm2_machine_judge" c_machineJudge :: Ptr Machine -> Word64 -> IO Word64
+foreign import ccall safe "evm2_machine_judge_alone" c_machineJudgeAlone :: Ptr Machine -> IO Word64
+foreign import ccall safe "evm2_selftest" c_selftest :: IO Word64
 foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 
 -- the core of a foundry worker, evm2/src/cores.rs
@@ -49,28 +51,33 @@ available = False
 -- The configuration refuses every engine but hevm, so nothing calls these.
 c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
 c_baseNew = notBuilt
-c_learnSlot :: Ptr Base -> Ptr Word64 -> IO ()
+c_learnSlot :: Ptr Base -> Ptr Word64 -> IO Word64
 c_learnSlot = notBuilt
-c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO ()
+c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO Word64
 c_learnAccount = notBuilt
 c_machineNew :: Ptr Base -> IO (Ptr Machine)
 c_machineNew = notBuilt
-c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO ()
+c_machineFree :: Ptr Machine -> IO ()
+c_machineFree = notBuilt
+c_machineReset :: Ptr Machine -> Ptr Word64 -> CSize -> IO Word64
 c_machineReset = notBuilt
 c_machineCall :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 c_machineCall = notBuilt
 c_machineCheck :: Ptr Machine -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 c_machineCheck = notBuilt
-c_machineCount :: Ptr Machine -> IO ()
+c_machineCount :: Ptr Machine -> IO Word64
 c_machineCount = notBuilt
 c_machineCounts :: Ptr Machine -> Ptr CSize -> IO (Ptr Word64)
 c_machineCounts = notBuilt
 c_precompile :: Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
 c_precompile = notBuilt
-c_machineJudge :: Ptr Machine -> Word64 -> IO ()
+c_machineJudge :: Ptr Machine -> Word64 -> IO Word64
 c_machineJudge = notBuilt
-c_machineJudgeAlone :: Ptr Machine -> IO ()
+c_machineJudgeAlone :: Ptr Machine -> IO Word64
 c_machineJudgeAlone = notBuilt
+-- No panic was caught, and the flag that asks for it works in every build.
+c_selftest :: IO Word64
+c_selftest = pure 0
 c_free :: Ptr Word64 -> CSize -> IO ()
 c_free = notBuilt
 c_coreNew :: Ptr Base -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)
