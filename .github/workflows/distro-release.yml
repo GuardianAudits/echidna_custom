@@ -1,12 +1,15 @@
 name: "distro-echidna release"
-# Releases of the build for fuzzing on many hosts, apart from those of Echidna:
-# the tag is distro-echidna-v<version of package.yaml>, the text comes from
-# CHANGELOG-distro.md, and it never becomes the "latest" release.
+# Releases with the evm2 engine and echidna-hub. The tag has the version of
+# package.yaml:
+# - v<version> is a release of Echidna, with its text from CHANGELOG.md
+# - distro-echidna-v<version> is a build between them, with its text from
+#   CHANGELOG-distro.md. It never becomes the "latest" release.
 on:
   workflow_dispatch:
   push:
     tags:
       - "distro-echidna-v*"
+      - "v*"
 
 permissions: {}
 
@@ -19,6 +22,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      name: ${{ steps.version.outputs.name }}
     strategy:
       fail-fast: false # so that only a failed platform has to run again
       matrix:
@@ -56,11 +60,16 @@ jobs:
         id: version
         run: |
           version=$(sed -n 's/^version: *//p' package.yaml)
-          if [[ "$GIT_REF" == refs/tags/* && "$GIT_REF" != "refs/tags/distro-echidna-v$version" ]]; then
-            echo "the tag does not match version $version of package.yaml" >&2
-            exit 1
-          fi
+          name=distro-echidna
+          case "$GIT_REF" in
+            "refs/tags/v$version") name=echidna ;;
+            "refs/tags/distro-echidna-v$version") ;;
+            refs/tags/*)
+              echo "the tag does not match version $version of package.yaml" >&2
+              exit 1 ;;
+          esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
         env:
           GIT_REF: ${{ github.ref }}
 
@@ -74,9 +83,10 @@ jobs:
             wanted=$VERSION; if [ "$program" = echidna ]; then wanted="$VERSION with evm2"; fi
             [[ "$out" == *" $wanted" ]] || { echo "not version $wanted" >&2; exit 1; }
           done
-          tar -czf "distro-echidna-$VERSION-$TUPLE.tar.gz" -C ./redistributable/bin/ echidna echidna-hub
+          tar -czf "$NAME-$VERSION-$TUPLE.tar.gz" -C ./redistributable/bin/ echidna echidna-hub
         env:
           NIX_SYSTEM: ${{ matrix.system }}
+          NAME: ${{ steps.version.outputs.name }}
           VERSION: ${{ steps.version.outputs.version }}
           TUPLE: ${{ matrix.tuple }}
 
@@ -84,14 +94,14 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: distro-echidna-${{ matrix.tuple }}
-          path: distro-echidna-${{ steps.version.outputs.version }}-${{ matrix.tuple }}.tar.gz
+          path: ${{ steps.version.outputs.name }}-${{ steps.version.outputs.version }}-${{ matrix.tuple }}.tar.gz
 
       - name: Upload scfuzzbench Linux x86_64 artifact
         if: matrix.tuple == 'x86_64-linux'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: echidna-redistributable-x86_64-linux
-          path: distro-echidna-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz
+          path: ${{ steps.version.outputs.name }}-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz
 
   release:
     name: Create release
@@ -116,25 +126,27 @@ jobs:
 
       - name: Take the text of this version from the changelog
         run: |
-          awk -v v="## $VERSION" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG-distro.md > notes.md
+          awk -v v="## $VERSION" '$0 == v { on = 1; next } /^## / { on = 0 } on' "$CHANGELOG" > notes.md
           grep -q . notes.md
-          sha256sum distro-echidna-*.tar.gz > SHA256SUMS
+          sha256sum "$NAME"-*.tar.gz > SHA256SUMS
         env:
+          NAME: ${{ needs.nixBuild.outputs.name }}
+          CHANGELOG: ${{ needs.nixBuild.outputs.name == 'echidna' && 'CHANGELOG.md' || 'CHANGELOG-distro.md' }}
           VERSION: ${{ needs.nixBuild.outputs.version }}
 
       - name: Sign binaries
         uses: sigstore/gh-action-sigstore-python@04cffa1d795717b140764e8b640de88853c92acc # v3.3.0
         with:
-          inputs: ./distro-echidna-*.tar.gz
+          inputs: ./${{ needs.nixBuild.outputs.name }}-*.tar.gz
 
       - name: Create GitHub release and upload binaries
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
         with:
           draft: true
-          make_latest: "false"
-          name: "distro-echidna ${{ needs.nixBuild.outputs.version }}"
+          make_latest: ${{ needs.nixBuild.outputs.name == 'echidna' }}
+          name: "${{ needs.nixBuild.outputs.name == 'echidna' && 'Echidna' || 'distro-echidna' }} ${{ needs.nixBuild.outputs.version }}"
           body_path: notes.md
           files: |
-            ./distro-echidna-*.tar.gz
-            ./distro-echidna-*.tar.gz.sigstore.json
+            ./${{ needs.nixBuild.outputs.name }}-*.tar.gz
+            ./${{ needs.nixBuild.outputs.name }}-*.tar.gz.sigstore.json
             ./SHA256SUMS

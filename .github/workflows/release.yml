@@ -4,8 +4,7 @@ on:
   push:
     branches:
       - master
-    tags:
-      - "v*"
+    # tags v* are built by distro-release.yml, with evm2 and echidna-hub
   pull_request:
     branches:
       - master

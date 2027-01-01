@@ -96,8 +96,8 @@ cores: [echidna, medusish, foundry]
 - One call of 1,000 is a view and one the fallback function.
 
 What differs from Medusa on purpose: hevm confirms every failure, shortening runs beside
-the worker, and functions `test*` and `table*` are not called without
-`callTestFunctions`. All workers share the start corpus: each replays a part, and what it
+the worker, and functions `test*` and `table*` are not called with
+`callTestFunctions: false`. All workers share the start corpus: each replays a part, and what it
 keeps all can use. As in Medusa the numbers of the sources are always arguments, whatever
 `sourceNumbers` says.
 `switchesOff` takes single rules away, to measure what they are worth.
@@ -158,7 +158,7 @@ value has to be written by a handler. The log names the functions that can write
 
 | Key | Default | |
 |---|---|---|
-| `callTestFunctions` | `true` | `true` for a suite that has its handlers under names like `testDeposit` |
+| `callTestFunctions` | `true` | functions `test*` and `table*` are called like any other. `false` for a suite whose handlers have other names |
 | `foundryCallsViews` | `null` | views are called only when there are no echidna workers. `false`: never, as in `forge` |
 | `foundryCheckInterval` | `1` | every how many calls the invariants are asked. `0`: only at the end of a sequence |
 | `foundryInvariantReverts` | `false` | `true`: an invariant that reverts has failed, as in `forge` |

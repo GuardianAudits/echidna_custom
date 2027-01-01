@@ -1,11 +1,34 @@
-Releases of distro-echidna, for fuzzing on many hosts, are in [CHANGELOG-distro.md](CHANGELOG-distro.md).
+The distro-echidna builds, for fuzzing on many hosts, are in [CHANGELOG-distro.md](CHANGELOG-distro.md).
 
-## Unreleased
+## 5.0
+
+Echidna fuzzes in evm2, a fast EVM written in Rust, with several fuzzers in one
+program and, if you want, on many hosts. The distro-echidna builds are part of
+it, and [CHANGELOG-distro.md](https://github.com/GuardianAudits/echidna_custom/blob/v5.0/CHANGELOG-distro.md) has their full list of changes.
+
+### New
+
+* **evm2 engine.** Calls run in evm2 instead of hevm. hevm still deploys, and confirms every failure before it is reported. `engine: hevm` switches back, `engine: compare` runs every call in both and prints what differs
+* **Several fuzzers in one campaign.** `cores` gives each worker a way to choose its calls: `echidna`, `medusish` (the rules of Medusa), `foundry` (the code of Foundry's invariant fuzzer), and `echidna-deep` and `medusish-deep`, which also start at states that earlier sequences left. See [docs/cores.md](https://github.com/GuardianAudits/echidna_custom/blob/v5.0/docs/cores.md)
+* **Fuzzing on many hosts.** `--cluster-configs` starts one shard for every config file, and the shards share short, proven sequences through `echidna-hub`, which is in the archive. See [docs/cluster.md](https://github.com/GuardianAudits/echidna_custom/blob/v5.0/docs/cluster.md)
+* Sequences whose failure hevm does not confirm are kept in the folder `unconfirmed` of the corpus folder
+* Logical coverage for every handler: calls, successes, failures, revert reasons and ranges of arguments, in `logical_coverage.json`, on the status line and over MCP
+
+### Defaults that changed
+
+* `engine` is `evm2`
+* `cores` is `[echidna-deep, medusish-deep, foundry]` with evm2, `coverage: true` and `allEvents: false`. `cores: []` gives Echidna's own fuzzer only
+* `callTestFunctions` is `true`: functions `test*` and `table*` are called like any other. Set it to `false` for a suite whose handlers have other names
+* `maxTimeDelay` is 2147483648 seconds (about 68 years), and most waits stay within a week. Set it to 604800 for the old limit
+* `activeContracts`, `contractInteractions`, `smallSteps` and `knownAddresses` are on
+
+### Fixed
 
 * A call that emits `AssertionFailed` and then reverts is reported as a failed assertion again. Since the event checks moved from traces to logs, the revert discarded the event before it was checked, and the call was reported as passing.
 * hevm no longer keeps the input of every keccak until the end of a call. Only symbolic execution of hevm itself reads that set, and Echidna cleared it between transactions, but a long `setUp` held several gigabytes. A suite that took 8.6 GB with one worker now takes 2.6 GB
-
 * With `maxGasprice` above 0, a sender no longer gets the price of the unused gas at the end of each call. Echidna never takes money for gas, so senders became richer with every call.
+
+There is no Docker image of this release, because the image is built without evm2.
 
 ## 4.5.2
 
