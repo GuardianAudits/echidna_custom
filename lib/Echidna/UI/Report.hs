@@ -235,6 +235,11 @@ ppRpcWaits :: IO String
 ppRpcWaits = readIORef rpcWaits <&> \n ->
   if n == 0 then "" else ", waits because no RPC answered: " <> show n
 
+-- | How often workers were started again after a crash, if they were. It stands before
+-- 'ppTroubles': all behind the dead workers is taken for a part of them.
+ppRestarts :: Int -> String
+ppRestarts restarts = if restarts == 0 then "" else ", restarts: " <> show restarts
+
 -- | The workers that ended with an error, and the calls that hevm could not run.
 -- It stands at the end of the status line, where @--cluster-status@ reads it.
 ppTroubles :: Env -> [WorkerState] -> IO String

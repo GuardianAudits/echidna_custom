@@ -685,8 +685,15 @@ instance FromJSON StreamableRpcRequest where
       fail "jsonrpc must be \"2.0\""
     StreamableRpcRequest <$> o .:? "id" <*> o .: "method" <*> o .:? "params"
 
-runStreamableMCPServer :: Env -> VM Concrete -> [IORef WorkerState] -> IO ()
-runStreamableMCPServer env initialVm workerRefs = do
+-- | Where the states of the workers come from. Each action gives those of some workers.
+type WorkerSources = [IO [WorkerState]]
+
+readWorkers :: WorkerSources -> IO [WorkerState]
+readWorkers = fmap concat . sequence
+
+-- | The action gives the states of all workers, with what they did before a crash.
+runStreamableMCPServer :: Env -> VM Concrete -> IO [WorkerState] -> IO ()
+runStreamableMCPServer env initialVm readStates = do
   started <- getCurrentTime
   eventsRef <- newIORef (StreamableEventBuffer 0 [])
   coverageRef <- newIORef StreamableCoverageNotComputed
@@ -706,10 +713,10 @@ runStreamableMCPServer env initialVm workerRefs = do
       Left err ->
         hPutStrLn stderr ("echidna MCP event ingestion error: " <> displayException err)
   let settings = setPort conf.port . setHost (fromString $ T.unpack conf.host) $ defaultSettings
-  runSettings settings (streamableMCPApp env workerRefs st)
+  runSettings settings (streamableMCPApp env [readStates] st)
 
-streamableMCPApp :: Env -> [IORef WorkerState] -> StreamableMCPState -> Application
-streamableMCPApp env workerRefs st req respond =
+streamableMCPApp :: Env -> WorkerSources -> StreamableMCPState -> Application
+streamableMCPApp env sources st req respond =
   case (requestMethod req, pathInfo req) of
     (m, ["health"]) | m == methodGet ->
       respond $ responseLBS status200 jsonHeaders "{\"ok\":true}"
@@ -727,7 +734,7 @@ streamableMCPApp env workerRefs st req respond =
                 Error err ->
                   respond $ streamableJson status200 $ streamableMcpError Null (-32600) (T.pack err)
                 Success rpc -> do
-                  result <- handleStreamableRpc env workerRefs st rpc
+                  result <- handleStreamableRpc env sources st rpc
                   case result of
                     Nothing -> respond $ responseBuilder status202 jsonHeaders mempty
                     Just val' -> respond $ streamableJson status200 val'
@@ -759,8 +766,8 @@ jsonHeaders =
   [ (hContentType, "application/json")
   ]
 
-handleStreamableRpc :: Env -> [IORef WorkerState] -> StreamableMCPState -> StreamableRpcRequest -> IO (Maybe Value)
-handleStreamableRpc env workerRefs st req =
+handleStreamableRpc :: Env -> WorkerSources -> StreamableMCPState -> StreamableRpcRequest -> IO (Maybe Value)
+handleStreamableRpc env sources st req =
   case req.streamableRpcMethod of
     "initialize" ->
       pure . Just $ streamableMcpResult (fromMaybeNull req.streamableRpcId) streamableInitializeResult
@@ -773,9 +780,9 @@ handleStreamableRpc env workerRefs st req =
     "resources/list" ->
       pure . Just $ streamableMcpResult (fromMaybeNull req.streamableRpcId) streamableResourcesList
     "tools/call" -> do
-      Just <$> streamableToolsCall (fromMaybeNull req.streamableRpcId) env workerRefs st req.streamableRpcParams
+      Just <$> streamableToolsCall (fromMaybeNull req.streamableRpcId) env sources st req.streamableRpcParams
     "resources/read" -> do
-      Just <$> streamableResourcesRead (fromMaybeNull req.streamableRpcId) env workerRefs st req.streamableRpcParams
+      Just <$> streamableResourcesRead (fromMaybeNull req.streamableRpcId) env sources st req.streamableRpcParams
     _ ->
       pure . Just $ streamableMcpError (fromMaybeNull req.streamableRpcId) (-32601) "Method not found"
 
@@ -882,14 +889,14 @@ data StreamableToolResult
   | StreamableToolError Text
   | StreamableToolRpcError Int Text
 
-streamableToolsCall :: Value -> Env -> [IORef WorkerState] -> StreamableMCPState -> Maybe Value -> IO Value
-streamableToolsCall rid env workerRefs st params =
+streamableToolsCall :: Value -> Env -> WorkerSources -> StreamableMCPState -> Maybe Value -> IO Value
+streamableToolsCall rid env sources st params =
   case params of
     Just (Object o) ->
       case KM.lookup (K.fromText "name") o of
         Just (String name) -> do
           let args = KM.lookup (K.fromText "arguments") o
-          result <- runStreamableTool env workerRefs st name args
+          result <- runStreamableTool env sources st name args
           pure $ case result of
             StreamableToolOk value -> streamableMcpResult rid (streamableToolContent value)
             StreamableToolError msg -> streamableMcpResult rid (streamableToolError msg)
@@ -918,13 +925,13 @@ streamableToolError msg = object
   , "isError" .= True
   ]
 
-streamableResourcesRead :: Value -> Env -> [IORef WorkerState] -> StreamableMCPState -> Maybe Value -> IO Value
-streamableResourcesRead rid env workerRefs st params =
+streamableResourcesRead :: Value -> Env -> WorkerSources -> StreamableMCPState -> Maybe Value -> IO Value
+streamableResourcesRead rid env sources st params =
   case params of
     Just (Object o) ->
       case KM.lookup (K.fromText "uri") o of
         Just (String uri) -> do
-          result <- readStreamableResource env workerRefs st uri
+          result <- readStreamableResource env sources st uri
           pure $ case result of
             Left msg -> streamableMcpError rid (streamableResourceErrorCode msg) msg
             Right value ->
@@ -937,10 +944,10 @@ streamableResourcesRead rid env workerRefs st params =
         _ -> pure $ streamableMcpError rid (-32602) "Missing uri"
     _ -> pure $ streamableMcpError rid (-32602) "Missing params"
 
-runStreamableTool :: Env -> [IORef WorkerState] -> StreamableMCPState -> Text -> Maybe Value -> IO StreamableToolResult
-runStreamableTool env workerRefs st name args =
+runStreamableTool :: Env -> WorkerSources -> StreamableMCPState -> Text -> Maybe Value -> IO StreamableToolResult
+runStreamableTool env sources st name args =
   case name of
-    "get_status" -> StreamableToolOk <$> streamableStatus env workerRefs st
+    "get_status" -> StreamableToolOk <$> streamableStatus env sources st
     "get_events" ->
       case parseStreamableArgs args >>= validateStreamableEventsArgs st.streamableMaxEvents of
         Left msg -> pure $ StreamableToolError msg
@@ -959,13 +966,13 @@ runStreamableTool env workerRefs st name args =
     "get_coverage_executions" -> do
       result <- streamableCoverageExecutionsWhenReady env st
       pure $ either (StreamableToolRpcError streamableCoverageNotReadyCode) StreamableToolOk result
-    "get_logical_coverage" -> StreamableToolOk <$> streamableLogicalCoverage env workerRefs
+    "get_logical_coverage" -> StreamableToolOk <$> streamableLogicalCoverage env sources
     _ -> pure $ StreamableToolRpcError (-32602) ("Unknown tool: " <> name)
 
-readStreamableResource :: Env -> [IORef WorkerState] -> StreamableMCPState -> Text -> IO (Either Text Value)
-readStreamableResource env workerRefs st uri =
+readStreamableResource :: Env -> WorkerSources -> StreamableMCPState -> Text -> IO (Either Text Value)
+readStreamableResource env sources st uri =
   case streamableSplitUri uri of
-    ("echidna://run/status", _) -> Right <$> streamableStatus env workerRefs st
+    ("echidna://run/status", _) -> Right <$> streamableStatus env sources st
     ("echidna://run/events", query) ->
       case streamableEventsArgsFromQuery st.streamableMaxEvents query of
         Left msg -> pure $ Left msg
@@ -976,14 +983,14 @@ readStreamableResource env workerRefs st uri =
         Right parsed -> Right <$> streamableReproducers env st parsed
     ("echidna://coverage/lines", _) -> streamableCoverageLinesWhenReady env st
     ("echidna://coverage/executions", _) -> streamableCoverageExecutionsWhenReady env st
-    ("echidna://stats/logical-coverage", _) -> Right <$> streamableLogicalCoverage env workerRefs
+    ("echidna://stats/logical-coverage", _) -> Right <$> streamableLogicalCoverage env sources
     (path, _) | "echidna://run/reproducer/" `T.isPrefixOf` path ->
       streamableReproducer env st (StreamableReproducerArgs . streamableDecodeUriComponent $ T.drop (T.length "echidna://run/reproducer/") path)
     _ -> pure . Left $ "Unknown resource: " <> uri
 
-streamableLogicalCoverage :: Env -> [IORef WorkerState] -> IO Value
-streamableLogicalCoverage env workerRefs = do
-  workers <- mapM readIORef workerRefs
+streamableLogicalCoverage :: Env -> WorkerSources -> IO Value
+streamableLogicalCoverage env sources = do
+  workers <- readWorkers sources
   let conf = env.cfg.campaignConf
       merged =
         if not conf.logicalCoverage
@@ -991,9 +998,9 @@ streamableLogicalCoverage env workerRefs = do
           else mergeLogicalCoverage conf.logicalCoverageMaxReasons (map (.logicalCoverage) workers)
   pure (toJSON merged)
 
-streamableStatus :: Env -> [IORef WorkerState] -> StreamableMCPState -> IO Value
-streamableStatus env workerRefs st = do
-  workers <- mapM readIORef workerRefs
+streamableStatus :: Env -> WorkerSources -> StreamableMCPState -> IO Value
+streamableStatus env sources st = do
+  workers <- readWorkers sources
   tests <- mapM readIORef env.testRefs
   corpusSize <- totalCorpusSize env
   (points, codehashes) <- coverageStats env.coveragePoints env.coverageRefInit env.coverageRefRuntime

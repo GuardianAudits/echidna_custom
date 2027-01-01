@@ -29,6 +29,8 @@ data Campaign = Campaign
   , _tests :: [Test]
   , seed :: Int
   , coverage :: Map String [CoverageInfo]
+  , restarts :: Int
+    -- ^ How often workers were started again after a crash
   }
 
 instance ToJSON Campaign where
@@ -38,6 +40,7 @@ instance ToJSON Campaign where
     , "tests" .= _tests
     , "seed" .= seed
     , "coverage" .= coverage
+    , "restarts" .= restarts
     ]
 
 data Test = Test
@@ -99,8 +102,12 @@ instance ToJSON Transaction where
     , "value" .= value
     ]
 
-encodeCampaign :: Env -> [WorkerState] -> IO L.ByteString
-encodeCampaign env workerStates = do
+encodeCampaign
+  :: Env
+  -> Int -- ^ Restarts of all workers
+  -> [WorkerState]
+  -> IO L.ByteString
+encodeCampaign env restarts workerStates = do
   tests <- traverse readIORef env.testRefs
   frozenCov <- mergeCoverageMaps env.dapp env.coverageRefInit env.coverageRefRuntime
   -- TODO: this is ugly, refactor seed to live in Env
@@ -113,6 +120,7 @@ encodeCampaign env workerStates = do
     , _tests = mapTest env.dapp <$> tests
     , seed = seed
     , coverage = Map.mapKeys (("0x" ++) . (`showHex` "")) $ VU.toList <$> frozenCov
+    , restarts = restarts
     }
 
 mapTest :: DappInfo -> EchidnaTest -> Test

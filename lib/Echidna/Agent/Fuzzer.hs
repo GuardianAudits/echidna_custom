@@ -91,80 +91,88 @@ instance Show FuzzerAgent where
 instance Agent FuzzerAgent where
   getAgentId agent = FuzzerId agent.fuzzerId
 
-  runAgent agent bus env = do
-    let workerId = agent.fuzzerId
-        vm = agent.initialVm
-        dict = agent.initialDict
-        corpus = agent.initialCorpus
-        limit = agent.testLimit
-        ref = agent.stateRef
-        core = coreOf env.cfg.campaignConf.cores workerId
+  runAgent agent bus env = runFuzzerAgent (markReplayed env) agent bus env
 
-        -- not the number among all workers: so workers of a kind choose at random as
-        -- they would without the other kinds, and a campaign can be compared with both
-        effectiveSeed = dict.defSeed + placeOf env.cfg.campaignConf.cores workerId
-        rules = rulesFor env.cfg.campaignConf core
-        effectiveGenDict = dictFor rules dict { defSeed = effectiveSeed }
+-- | One worker less whose start files the campaign waits for.
+markReplayed :: Env -> IO ()
+markReplayed env = do
+  markInitialCorpusReplayWorkerComplete env.initialCorpusReplayRef
+  done <- initialCorpusReplayComplete env.initialCorpusReplayRef
+  when done $ writeIORef env.replayedCalls mempty
 
-        initialState = WorkerState
-          { workerId
-          , covSlot = agent.covSlot
-          , genDict = effectiveGenDict
-          , core
-          , rules
-          , coreNumbers = Nothing
-          , startFile = Nothing
-          , diedOf = Nothing
-          , nowRunning = Nothing
-          , beganAt = Nothing
-          , usedStarts = mempty
-          , beginnings = mempty
-          , storedValues = []
-          , newCoverage = False
-          , ncallseqs = 0
-          , ncalls = 0
-          , totalGas = 0
-          , runningThreads = []
-          , prioritizedSequences = []
-          , sampledFunctions = Map.empty
-          , logicalCoverage = emptyLogicalCoverage
-          }
+-- | 'runAgent' with another way to say that the start files are done. A worker that
+-- comes back after a crash can replay them again, and must not be counted again.
+runFuzzerAgent :: IO () -> FuzzerAgent -> Bus -> Env -> IO ()
+runFuzzerAgent replayDone agent bus env = do
+  let workerId = agent.fuzzerId
+      vm = agent.initialVm
+      dict = agent.initialDict
+      corpus = agent.initialCorpus
+      limit = agent.testLimit
+      ref = agent.stateRef
+      core = coreOf env.cfg.campaignConf.cores workerId
 
-    -- Callback to update the IORef with the current state
-    let callback = get >>= liftIO . writeIORef ref
+      -- not the number among all workers: so workers of a kind choose at random as
+      -- they would without the other kinds, and a campaign can be compared with both
+      effectiveSeed = dict.defSeed + placeOf env.cfg.campaignConf.cores workerId
+      rules = rulesFor env.cfg.campaignConf core
+      effectiveGenDict = dictFor rules dict { defSeed = effectiveSeed }
 
-    -- However the campaign ends, its last hit counts are in before anyone
-    -- hears that this worker stopped.
-    (reason, _) <- (`finally` handInCounts env agent.covSlot) $
-           withFoundry core $ \foundry ->
-           flip evalRandT (mkStdGen effectiveSeed) $
-           flip runReaderT env $
-             flip runStateT initialState $ do
-               liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))
-               -- not again when it only comes back to shrink
-               when (agent.emitStopEvent && rules.choose == MedusaChoice && core `notElem` map (coreOf env.cfg.campaignConf.cores) [0 .. workerId - 1]) $
-                 liftIO $ sayFunctions env core workerId
-               callback
-               forM_ foundry noteNumbers
-               maybe (replayCorpus callback vm) (replayAsRuns callback vm) foundry corpus
-               unless (null corpus) $
-                 liftIO $ do
-                   markInitialCorpusReplayWorkerComplete env.initialCorpusReplayRef
-                   done <- initialCorpusReplayComplete env.initialCorpusReplayRef
-                   when done $ writeIORef env.replayedCalls mempty
-               workerChan <- liftIO $ atomically $ dupTChan bus
-               fuzzerLoop foundry callback vm limit workerChan
+      initialState = WorkerState
+        { workerId
+        , covSlot = agent.covSlot
+        , genDict = effectiveGenDict
+        , core
+        , rules
+        , coreNumbers = Nothing
+        , startFile = Nothing
+        , diedOf = Nothing
+        , nowRunning = Nothing
+        , beganAt = Nothing
+        , usedStarts = mempty
+        , beginnings = mempty
+        , storedValues = []
+        , newCoverage = False
+        , ncallseqs = 0
+        , ncalls = 0
+        , totalGas = 0
+        , runningThreads = []
+        , prioritizedSequences = []
+        , sampledFunctions = Map.empty
+        , logicalCoverage = emptyLogicalCoverage
+        }
 
-    when agent.emitStopEvent $
-      liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (WorkerStopped reason))
+  -- Callback to update the IORef with the current state
+  let callback = get >>= liftIO . writeIORef ref
 
-    return ()
-    where
-    -- a worker that only shrinks needs no core
-    withFoundry Foundry | agent.testLimit > 0 = \act -> withCore env agent.fuzzerId agent.initialVm agent.initialDict.defSeed $ \core -> do
-      setUpRuns env agent.initialVm core
-      act (Just core)
-    withFoundry _ = ($ Nothing)
+  -- However the campaign ends, its last hit counts are in before anyone
+  -- hears that this worker stopped.
+  (reason, _) <- (`finally` handInCounts env agent.covSlot) $
+         withFoundry core $ \foundry ->
+         flip evalRandT (mkStdGen effectiveSeed) $
+         flip runReaderT env $
+           flip runStateT initialState $ do
+             liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (Worker.Log ("Starting FuzzerAgent " ++ show workerId)))
+             -- not again when it only comes back to shrink
+             when (agent.emitStopEvent && rules.choose == MedusaChoice && core `notElem` map (coreOf env.cfg.campaignConf.cores) [0 .. workerId - 1]) $
+               liftIO $ sayFunctions env core workerId
+             callback
+             forM_ foundry noteNumbers
+             maybe (replayCorpus callback vm) (replayAsRuns callback vm) foundry corpus
+             unless (null corpus) $ liftIO replayDone
+             workerChan <- liftIO $ atomically $ dupTChan bus
+             fuzzerLoop foundry callback vm limit workerChan
+
+  when agent.emitStopEvent $
+    liftIO $ pushCampaignEvent env (WorkerEvent workerId FuzzWorker (WorkerStopped reason))
+
+  return ()
+  where
+  -- a worker that only shrinks needs no core
+  withFoundry Foundry | agent.testLimit > 0 = \act -> withCore env agent.fuzzerId agent.initialVm agent.initialDict.defSeed $ \core -> do
+    setUpRuns env agent.initialVm core
+    act (Just core)
+  withFoundry _ = ($ Nothing)
 
 -- | Who misses a failure looks here first.
 sayFunctions :: Env -> CoreKind -> Int -> IO ()
