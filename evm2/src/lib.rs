@@ -1134,6 +1134,11 @@ impl Drop for Watched<'_> {
     }
 }
 
+// `tests` is taken by the module below.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod wire_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1812,6 +1817,7 @@ mod tests {
         // One account with more slots than there is memory for.
         let many_slots = [&[1, 0, 1][..], &[0; 4], &[1 | 8], &[0; 4], &[0], &[1 << 40]].concat();
         for input in [&[][..], &[1], &[1, 0], &[1, 0, 1], &[1, 0, 1, 2, 3], &many_slots] {
+            let input = [&[ffi::WIRE_VERSION][..], input].concat();
             assert!(unsafe { ffi::evm2_base_new(input.as_ptr(), input.len()) }.is_null(), "{input:?}");
         }
         assert!(unsafe { ffi::evm2_base_new(std::ptr::null(), 0) }.is_null());

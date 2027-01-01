@@ -100,6 +100,7 @@ import EVM.Types hiding (Env)
 import Echidna.Coverage.HitCounts (slotEntryFor)
 import Echidna.Events (emptyEvents)
 import Echidna.Evm2.Foreign
+import Echidna.Evm2.Protocol
 import Echidna.Evm2.Words
 import Echidna.Onchain (safeFetchContractFrom, safeFetchSlotFrom)
 import Echidna.SymExec.Symbolic (forceAddr, forceBuf, forceWord)
@@ -132,27 +133,27 @@ instance Exception Evm2Error where
     Evm2ConcurrentUse why -> why
     Evm2CallFailed why -> why
 
--- | The first word of an answer, as all functions of the library use it: 6 the machine is
--- dead, 7 another thread uses the machine or the core. What the others mean says each function.
+-- | The first word of an answer, as all functions of the library use it: 'ansDead' and
+-- 'ansBusy' are errors. What the others mean says each function.
 checkAnswer :: Word64 -> IO ()
-checkAnswer = \case
-  6 -> throwIO Evm2DeadMachine
-  7 -> throwIO $ Evm2ConcurrentUse "evm2: two threads use one machine"
-  _ -> pure ()
+checkAnswer code
+  | code == ansDead = throwIO Evm2DeadMachine
+  | code == ansBusy = throwIO $ Evm2ConcurrentUse "evm2: two threads use one machine"
+  | otherwise = pure ()
 
 -- | What a function returned that has no answer but whether it worked. The text is its name.
 checkStatus :: String -> Word64 -> IO ()
-checkStatus name = \case
-  0 -> pure ()
-  6 -> throwIO Evm2DeadMachine
-  7 -> throwIO $ Evm2ConcurrentUse $ "evm2: two threads use one machine in " <> name
-  status -> throwIO $ Evm2CallFailed $ "evm2: " <> name <> " failed (status " <> show status <> ")"
+checkStatus name status
+  | status == statusOk = pure ()
+  | status == ansDead = throwIO Evm2DeadMachine
+  | status == ansBusy = throwIO $ Evm2ConcurrentUse $ "evm2: two threads use one machine in " <> name
+  | otherwise = throwIO $ Evm2CallFailed $ "evm2: " <> name <> " failed (status " <> show status <> ")"
 
 -- | 'checkAnswer' for an answer that nobody has read yet. It is given back before the error.
 checkFirst :: Ptr Word64 -> CSize -> IO ()
 checkFirst out size = do
   code <- peek out
-  when (code == 6 || code == 7) $ c_free out size
+  when (code == ansDead || code == ansBusy) $ c_free out size
   checkAnswer code
 
 -- | An answer that the function does not have, so the two sides do not fit together.
@@ -260,8 +261,12 @@ sharedFor env evm2 vm = readMVar evm2.shared >>= \case
       let !contracts = vm.env.contracts
           live = if null (rpcUrls env) then 0 else 1
       encoded <- either (fail . ("evm2: in the starting state " <>)) pure $ traverse (account Nothing) contracts
-      base <- withWords ((fromIntegral vm.env.chainId :) . (live :) . accounts encoded) c_baseNew
-      when (base == nullPtr) $ fail "evm2: evm2_base_new panicked"
+      -- before the first words go over: those of another version could mean anything
+      got <- c_wireVersion
+      when (got /= wireVersion) $ fail $ "evm2 wire protocol mismatch: Haskell expects version " <> show wireVersion
+        <> ", libechidna_evm2 reports version " <> show got <> " (rebuild libechidna_evm2.a)"
+      base <- withWords ((wireVersion :) . (fromIntegral vm.env.chainId :) . (live :) . accounts encoded) c_baseNew
+      when (base == nullPtr) $ fail "evm2: evm2_base_new could not use the starting state"
       learned <- newIORef Map.empty
       learnedSlots <- newIORef Map.empty
       coverageOf <- coverageByKind env
@@ -377,7 +382,7 @@ sync evm2 shared worker !contracts = do
     reset withInput = do
       hold worker Map.empty -- in case this is interrupted
       withInput (c_machineReset worker.machine) >>= \case
-        4 -> Left "evm2 reset panicked" <$ machineBroke evm2 shared worker
+        status | status == ansReplaced -> Left "evm2 reset panicked" <$ machineBroke evm2 shared worker
         status -> do
           checkStatus "evm2_machine_reset" status
           Right () <$ hold worker contracts
@@ -428,8 +433,8 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
         size <- peek len
         checkFirst out size
         answers <- flip evalStateT out $ word64 >>= \case
-          0 -> times getOne
-          4 -> none <$ lift (machineBroke evm2 shared worker)
+          code | code == ansDone -> times getOne
+          code | code == ansReplaced -> none <$ lift (machineBroke evm2 shared worker)
           code -> lift $ unknownAnswer code
         answers <$ c_free out size
   _ -> pure none
@@ -437,6 +442,8 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
   input = blockWords vm.block . address sender . address target . (gas :) . num 0
     . (fromIntegral (length questions) :) . \end -> foldr bytes end questions
   none = Nothing <$ questions
+  -- what came of one question has numbers of its own, see @evm2/src/check.rs@. Only behind the
+  -- last one stands an answer as to a call
   getOne = word64 >>= \case
     0 -> do
       output <- getBytes
@@ -445,8 +452,8 @@ askAll env evm2 slot vm sender target gas questions = case workerOf evm2 slot.sl
     1 -> Nothing <$ getBytes <* getLogs
     2 -> Nothing <$ getBytes
     _ -> Nothing <$ (word64 >>= \case
-      1 -> void getAddress
-      2 -> getAddress >> void getNum
+      code | code == ansMissingAccount -> void getAddress
+      code | code == ansMissingSlot -> getAddress >> void getNum
       _ -> void getBytes)
 
 -- | Where the machine of a fuzz worker counts. When the engines are compared,
@@ -614,7 +621,7 @@ getAnswer
   :: Env -> Evm2 -> Shared -> Worker -> (Contract -> IO (Maybe CovEntry)) -> VM Concrete -> VM Concrete
   -> Reader (Either NoAnswer (VM Concrete, VMResult Concrete, VM Concrete, Bool))
 getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
-  0 -> do
+  code | code == ansDone -> do
     reverted <- (== 1) <$> word64
     gasLeft <- word64
     number <- getNum
@@ -654,21 +661,21 @@ getAnswer env evm2 shared worker entryOf vm ready = word64 >>= \case
     lift $ hold worker $ if reverted then vm.env.contracts else contracts
     grew <- if evm2.reports == OnlyAnswer then pure False else getCoverage env evm2 worker entryOf (fromEnum $ getResult result)
     pure $ Right (end, result, after, grew)
-  1 -> Left . uncurry Missing <$> getMissingKey (withWordsIn worker.reqBuf) env shared 1
-  2 -> Left . uncurry Missing <$> getMissingKey (withWordsIn worker.reqBuf) env shared 2
-  3 -> do
+  code | code == ansMissingAccount || code == ansMissingSlot ->
+    Left . uncurry Missing <$> getMissingKey (withWordsIn worker.reqBuf) env shared code
+  code | code == ansRefused -> do
     why <- getBytes
     lift $ hold worker vm.env.contracts
     pure $ Left $ Refused $ T.unpack $ decodeUtf8Lenient why
-  5 -> do
+  code | code == ansCoreFailed -> do
     lift $ hold worker shared.start
     pure $ Left CoreFailed
-  4 -> do
+  code | code == ansReplaced -> do
     lift $ machineBroke evm2 shared worker
     pure $ Left $ Refused "evm2 panicked"
   code -> lift $ unknownAnswer code
 
--- | What the machine lacks: 1 an account, 2 a slot of the live chain. The action
+-- | What the machine lacks: 'ansMissingAccount' or 'ansMissingSlot'. The action
 -- gets it, for all machines.
 getMissing :: Env -> Shared -> Word64 -> Reader (IO ())
 getMissing env shared kind = snd <$> getMissingKey withWords env shared kind
@@ -679,7 +686,7 @@ getMissingKey
   :: (Words -> (Ptr Word64 -> CSize -> IO Word64) -> IO Word64)
   -> Env -> Shared -> Word64 -> Reader (MissingKey, IO ())
 getMissingKey send env shared kind = getAddress >>= \a -> case kind of
-  1 -> pure $ (MissingAccount a,) $ do
+  _ | kind == ansMissingAccount -> pure $ (MissingAccount a,) $ do
     c <- fetchAccount env a
     -- the machines first: a state sent to one leaves out what they know
     encoded <- either (fail . (("evm2: of the live contract " <> show a <> " ") <>)) pure $ account Nothing c
@@ -752,7 +759,7 @@ tellResult evm2 slot result = forM_ (workerOf evm2 slot.slotIx) $ \ref -> readIO
       out <- c_coreTellPlain core p n len
       size <- peek len
       checkFirst out size
-      flip evalStateT out $ word64 >>= \went -> when (went == 0) $ getAdvice worker
+      flip evalStateT out $ word64 >>= \went -> when (went == ansDone) $ getAdvice worker
       c_free out size
   where
     how = case result of

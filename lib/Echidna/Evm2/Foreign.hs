@@ -16,6 +16,7 @@ available :: Bool
 #ifdef EVM2
 available = True
 
+foreign import ccall safe "evm2_wire_version" c_wireVersion :: IO Word64
 foreign import ccall safe "evm2_base_new" c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
 foreign import ccall safe "evm2_learn_slot" c_learnSlot :: Ptr Base -> Ptr Word64 -> IO Word64
 foreign import ccall safe "evm2_learn_account" c_learnAccount :: Ptr Base -> Ptr Word64 -> CSize -> IO Word64
@@ -49,6 +50,8 @@ foreign import ccall safe "evm2_core_free" c_coreFree :: Ptr Core -> IO ()
 available = False
 
 -- The configuration refuses every engine but hevm, so nothing calls these.
+c_wireVersion :: IO Word64
+c_wireVersion = notBuilt
 c_baseNew :: Ptr Word64 -> CSize -> IO (Ptr Base)
 c_baseNew = notBuilt
 c_learnSlot :: Ptr Base -> Ptr Word64 -> IO Word64

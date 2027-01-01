@@ -57,6 +57,7 @@ Do not break these. If a task seems to need it, stop and ask.
 | `Exec.hs` | Runs one transaction, in hevm or through the chosen engine |
 | `Evm2.hs` | Runs calls in evm2 and writes the changes back into the hevm `VM` |
 | `Evm2/Words.hs`, `Evm2/Foreign.hs` | The 64-bit word format of the C interface; the foreign imports |
+| `Evm2/Protocol.hs` | The version of that format and the codes of its answers |
 | `Evm2/Precompiles.hs` | Gives hevm the precompiles that it lacks, from evm2 |
 | `FoundryRuns.hs`, `FoundryBatch.hs` | Whole runs of `foundry` workers in Rust; what goes in and comes out |
 | `HevmQueue.hs`, `Shorten.hs` | Failures that wait for hevm; the threads that confirm and shorten them |
@@ -181,7 +182,8 @@ Campaigns run for days: keep long-lived state strict, or its thunks fill the hea
   a C dependency still end the process. Whether a panic unwinds also depends on the final link, which GHC
   makes: `echidna --evm2-selftest` shows it for a linked program, and the release workflow runs it on each one.
 - A change to the words of the C interface needs the same change in `evm2/src/` and in `lib/Echidna/`, in one
-  commit. Nothing checks the format at compile time.
+  commit, and a higher number in `WIRE_VERSION` (`ffi.rs`) and `wireVersion` (`Evm2/Protocol.hs`). Nothing checks
+  the format at compile time; a library of another version is refused before the first call.
 
 The first word of an answer of `evm2_machine_call` and `evm2_core_call` says how it went:
 

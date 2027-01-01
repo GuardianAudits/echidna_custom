@@ -4,7 +4,8 @@ module Tests.Engines (engineTests) where
 import Control.Concurrent.MVar (readMVar, withMVar)
 import Control.Concurrent.STM (readTVarIO)
 import Control.Exception (displayException, try)
-import Control.Monad (forM, forM_, unless, void)
+import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad.State.Strict (evalStateT)
 import Data.Aeson (FromJSON(..), eitherDecodeFileStrict, withObject, (.:))
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
@@ -41,7 +42,9 @@ import Echidna.Config (parseConfig)
 import Echidna.Coverage.HitCounts (HitCountSnapshot(..), snapshotHitCounts)
 import Echidna.Evm2 (Evm2Error(..), MissingKey(..), NoAnswer(..), askAll, callEvm2, checkAnswer, checkStatus, evm2Selftest, replayEvm2, resetWorkerMachine, slotWritesBy, slotWritesWithPrevBy, touchedBy, untilKnown, workerOf, writtenBy)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Evm2.Protocol (wireVersion)
 import Echidna.Evm2.Words (bytes, newWordBuf, withWords, withWordsIn)
+import Echidna.Evm2.Words qualified as Words
 import Echidna.Solidity (compileContracts)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState)
 import Echidna.Types.Cluster (BreakCollector(..), BreakReport(..), KnownBreak(..))
@@ -74,6 +77,25 @@ engineTests = testGroup "Engine Tests" $
         expected <- readWords withWords ws
         actual <- readWords (withWordsIn buf) ws
         actual @?= expected
+  -- evm2/src/tests.rs has the same words. Who changes them raises the version on both sides
+  , testCase "golden wire vectors match Rust FFI encoding in both directions" $ do
+      let golden :: (Eq a, Show a) => (a -> Words.Words) -> Words.Reader a -> a -> [Word64] -> IO ()
+          golden write get value expected = do
+            write value [] @?= expected
+            -- and it takes no word of what stands behind
+            back <- withWords ((expected ++) . (0xfeed :)) $ \p _ -> evalStateT ((,) <$> get <*> Words.word64) p
+            back @?= (value, 0xfeed)
+      golden Words.num Words.getNum 0 [0, 0, 0, 0]
+      golden Words.num Words.getNum 1 [1, 0, 0, 0]
+      golden Words.num Words.getNum 0x0102030405060708111213141516171821222324252627283132333435363738
+        [0x3132333435363738, 0x2122232425262728, 0x1112131415161718, 0x0102030405060708]
+      golden Words.address Words.getAddress 0x00a329c0648769a73afac7f9381e08fb43dbea72
+        [0x381e08fb43dbea72, 0x648769a73afac7f9, 0x00a329c0, 0]
+      golden Words.bytes Words.getBytes "" [0]
+      golden Words.bytes Words.getBytes "\xde\xad\xbe\xef" [4, 0xefbeadde]
+      golden Words.bytes Words.getBytes "\x01\x02\x03\x04\x05\x06\x07\x08\x09" [9, 0x0807060504030201, 0x09]
+      wireVersion @?= 1
+      when Evm2.available $ Evm2.c_wireVersion >>= (@?= wireVersion)
   ] <> if not Evm2.available then [] else
   [ run "both engines on every call" "basic/Engines.sol" "Engines" "basic/engines-compare.yaml"
       [ ("no call was compared", noted "calls compared")

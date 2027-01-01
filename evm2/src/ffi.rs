@@ -16,12 +16,23 @@ use std::{
     sync::{Arc, Once, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
 };
 
-/// `evm2_machine_call`, `evm2_machine_check` and the functions of `cores.rs` also answer 1 to 3, each of
-/// them says what for. `Echidna.Evm2` has the same numbers.
+/// The version of the format of all these lists. `Echidna.Evm2.Protocol` has the same number, and
+/// `evm2_base_new` refuses input of another one. Raise both with every change to the words of any function.
+pub const WIRE_VERSION: u64 = 1;
+
+/// `MISSING_ACCOUNT`, `MISSING_SLOT` and `REFUSED` are for functions that run a call. `evm2_machine_check` and
+/// some functions of `cores.rs` give 1 to 4 a meaning of their own, each of them says what for.
+/// `Echidna.Evm2.Protocol` has the same numbers.
 pub(crate) mod answers {
     pub const DONE: u64 = 0;
     /// Only of functions that return one word: they panicked, or could not read their input.
     pub const FAILED: u64 = 1;
+    /// An account of the live chain is not known. Its address follows.
+    pub const MISSING_ACCOUNT: u64 = 1;
+    /// A slot of the live chain is not known. Its address and key follow.
+    pub const MISSING_SLOT: u64 = 2;
+    /// evm2 does not do this call as hevm does. A text says why.
+    pub const REFUSED: u64 = 3;
     /// evm2 panicked. The machine is a new one in the starting state.
     pub const REPLACED: u64 = 4;
     /// The Foundry core failed. A text says why.
@@ -244,13 +255,24 @@ fn print_few_panics() {
     });
 }
 
-/// Input: chain id, 1 with a live chain, count, then address and account each. Answer: null if the
-/// input cannot be used. The other functions take that for a base too: then there is no machine.
+/// The version of the format that this library was built with, see `WIRE_VERSION`. 0 if it broke off.
+#[unsafe(no_mangle)]
+pub extern "C" fn evm2_wire_version() -> u64 {
+    ffi_guard(|| 0, || WIRE_VERSION)
+}
+
+/// Input: `WIRE_VERSION`, chain id, 1 with a live chain, count, then address and account each. Answer: null if
+/// the version is another one or the input cannot be used. The other functions take that for a base too: then
+/// there is no machine.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_base_new(input: *const u64, len: usize) -> *const Base {
     ffi_guard(ptr::null, || {
         print_few_panics();
         let mut input = unsafe { reader(input, len) };
+        // The words behind another version may mean anything, so they are not read.
+        if input.u64() != WIRE_VERSION {
+            return ptr::null();
+        }
         let mut base = Base::new(input.u64()).with_live(input.u64() != 0);
         for _ in 0..input.u64() {
             let address = input.address();
@@ -515,16 +537,16 @@ pub(crate) fn not_done(why: Unsupported) -> Writer {
     let mut out = Writer::default();
     match why {
         Unsupported::Account(address) => {
-            out.u64(1);
+            out.u64(answers::MISSING_ACCOUNT);
             out.address(&address);
         }
         Unsupported::Slot(address, key) => {
-            out.u64(2);
+            out.u64(answers::MISSING_SLOT);
             out.address(&address);
             out.word(&key);
         }
         other => {
-            out.u64(3);
+            out.u64(answers::REFUSED);
             out.bytes(other.to_string().as_bytes());
         }
     }
@@ -543,7 +565,7 @@ pub(crate) fn write_logs(out: &mut Writer, logs: &[Log]) {
 
 /// The first part of the answer to a finished call: how it ended, and its changes once they are kept.
 pub(crate) fn write_result(out: &mut Writer, machine: &Machine, done: &Done) {
-    out.u64(0);
+    out.u64(answers::DONE);
     out.u64((done.stop == InstrStop::Revert) as u64);
     out.u64(done.gas_left);
     out.word(&done.number);
