@@ -77,24 +77,28 @@ engineTests = testGroup "Engine Tests" $
         expected <- readWords withWords ws
         actual <- readWords (withWordsIn buf) ws
         actual @?= expected
-  -- evm2/src/tests.rs has the same words. Who changes them raises the version on both sides
+  -- evm2/src/tests.rs reads the same file. Who changes it raises the version on both sides
   , testCase "golden wire vectors match Rust FFI encoding in both directions" $ do
-      let golden :: (Eq a, Show a) => (a -> Words.Words) -> Words.Reader a -> a -> [Word64] -> IO ()
-          golden write get value expected = do
-            write value [] @?= expected
+      file <- readFile "basic/evm2-wire-golden.txt"
+      let vectors :: Map String [Word64]
+          vectors = Map.fromList [ (name, read <$> values) | line <- lines file, not ("#" `isPrefixOf` line), name : values <- [words line] ]
+          golden :: (Eq a, Show a) => String -> (a -> Words.Words) -> Words.Reader a -> a -> IO ()
+          golden name write get value = do
+            expected <- maybe (assertFailure $ name <> " is not in the file") pure $ Map.lookup name vectors
+            (name, write value []) @?= (name, expected)
             -- and it takes no word of what stands behind
             back <- withWords ((expected ++) . (0xfeed :)) $ \p _ -> evalStateT ((,) <$> get <*> Words.word64) p
             back @?= (value, 0xfeed)
-      golden Words.num Words.getNum 0 [0, 0, 0, 0]
-      golden Words.num Words.getNum 1 [1, 0, 0, 0]
-      golden Words.num Words.getNum 0x0102030405060708111213141516171821222324252627283132333435363738
-        [0x3132333435363738, 0x2122232425262728, 0x1112131415161718, 0x0102030405060708]
-      golden Words.address Words.getAddress 0x00a329c0648769a73afac7f9381e08fb43dbea72
-        [0x381e08fb43dbea72, 0x648769a73afac7f9, 0x00a329c0, 0]
-      golden Words.bytes Words.getBytes "" [0]
-      golden Words.bytes Words.getBytes "\xde\xad\xbe\xef" [4, 0xefbeadde]
-      golden Words.bytes Words.getBytes "\x01\x02\x03\x04\x05\x06\x07\x08\x09" [9, 0x0807060504030201, 0x09]
-      wireVersion @?= 1
+      Map.lookup "version" vectors @?= Just [wireVersion]
+      golden "u256_zero" Words.num Words.getNum 0
+      golden "u256_one" Words.num Words.getNum 1
+      golden "u256_pattern" Words.num Words.getNum 0x0102030405060708111213141516171821222324252627283132333435363738
+      golden "addr_default" Words.address Words.getAddress 0x00a329c0648769a73afac7f9381e08fb43dbea72
+      golden "bytes_empty" Words.bytes Words.getBytes ""
+      golden "bytes_4" Words.bytes Words.getBytes "\xde\xad\xbe\xef"
+      golden "bytes_9" Words.bytes Words.getBytes "\x01\x02\x03\x04\x05\x06\x07\x08\x09"
+      -- there is none that nobody looks at
+      Map.keys vectors @?= List.sort ["version", "u256_zero", "u256_one", "u256_pattern", "addr_default", "bytes_empty", "bytes_4", "bytes_9"]
       when Evm2.available $ Evm2.c_wireVersion >>= (@?= wireVersion)
   ] <> if not Evm2.available then [] else
   [ run "both engines on every call" "basic/Engines.sol" "Engines" "basic/engines-compare.yaml"

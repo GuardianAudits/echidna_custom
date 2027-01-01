@@ -7,6 +7,7 @@ import Data.Aeson.Key (Key)
 import Data.IORef (IORef, atomicModifyIORef', readIORef, writeIORef)
 import Data.Map (Map)
 import Data.Map qualified as Map
+import Data.Maybe (isJust)
 import Data.Primitive.PrimVar (PrimVar)
 import Data.Set (Set)
 import Data.Text (Text)
@@ -25,13 +26,14 @@ import Echidna.SourceAnalysis.Slither (SlitherInfo)
 import Echidna.SourceMapping (CodehashMap)
 import Echidna.Types.Evm2 (Evm2)
 import Echidna.Types.Cache
-import Echidna.Types.Campaign (CampaignConf)
+import Echidna.Types.Campaign (CampaignConf, strategyFor)
 import Echidna.Types.Cluster (BreakCollector, ClusterConf, ClusterEnv)
 import Echidna.SourceAnalysis.Literals (ProjectCode)
 import Echidna.Types.Core (CoreKind(..), isMedusish)
 import Echidna.Types.SavedState (StartPool)
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
+import Echidna.Types.Feedback (Strategy)
 import Echidna.Types.HevmQueue (HevmQueue)
 import Echidna.Types.InterWorker (Bus)
 import Echidna.Types.Signature (SolCall)
@@ -243,6 +245,9 @@ data Env = Env
     -- 'Echidna.Execution.shareCalls'
 
   -- === Feedback and interactions. Written by 'Echidna.Execution'.
+  , strategies :: !(Map CoreKind Strategy)
+    -- ^ What the feedback of the campaign means for each kind of worker, made once. Read it with
+    -- 'strategyOf'
   , seenInteractions :: IORef (Set (CoreKind, Text, Addr))
     -- ^ Seen (coreKind, function, active contract) storage-writing triples when contractInteractions is on
   , sharedWholeCalls :: IORef (Set SolCall)
@@ -286,6 +291,10 @@ data Env = Env
   , rpcWaits :: IORef Int
   -- | How many errors of each class nobody expected, see 'Echidna.Errors.noteUnexpectedError'.
   , unexpectedErrors :: IORef (Map String Int)
+  -- | Ends the campaign for this reason: the first one counts, and the report at the end still
+  -- comes. Any thread can call it. Written once, by 'Echidna.UI.campaign'; before, and where no
+  -- campaign runs, it does nothing.
+  , abortCampaign :: IORef (String -> IO ())
 
   -- === Cluster and MCP. 'Echidna.Execution' and 'Echidna.MCP' send over the bus. The rest is
   -- made by 'Echidna.prepareContract' and written by the modules of "Echidna.Cluster"; breaks
@@ -302,6 +311,10 @@ corpusFor :: Env -> CoreKind -> IORef Corpus
 corpusFor env = \case
   Echidna -> env.corpusRef
   kind -> env.otherCorpora Map.! kind
+
+-- | What the feedback of the campaign means for workers of this kind.
+strategyOf :: Env -> CoreKind -> Strategy
+strategyOf env kind = Map.findWithDefault (strategyFor env.cfg.campaignConf (isJust env.starts) kind) kind env.strategies
 
 -- | The tests that workers of this kind ask after calls.
 invariantsOf :: Env -> CoreKind -> [(IORef EchidnaTest, ByteString)]

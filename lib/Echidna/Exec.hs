@@ -30,7 +30,7 @@ import Data.Primitive.PrimArray (indexPrimArray)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, fromJust, isJust, isNothing)
 import Data.Primitive.PrimArray (readPrimArray)
-import Data.Primitive.PrimVar (atomicReadInt, fetchAddInt)
+import Data.Primitive.PrimVar (fetchAddInt)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Vector qualified as V
@@ -38,7 +38,7 @@ import Optics.Core
 import Optics.State.Operators
 import System.Environment (lookupEnv, getEnvironment)
 import System.Process qualified as P
-import UnliftIO.Exception (tryAny)
+import UnliftIO.Exception (fromException, tryAny)
 
 import EVM (bytecode, replaceCodeOfSelf, loadContract, exec1, clearTStorages, currentContract)
 import EVM.ABI
@@ -50,6 +50,7 @@ import EVM.GetCode qualified as GetCode
 import EVM.Solidity (SolcContract(..))
 import EVM.Types hiding (Env, Gas)
 
+import Echidna.Errors (noteUnexpectedError)
 import Echidna.Events (emptyEvents)
 import Echidna.Evm2 (askAll, askEvm2, callEvm2, callName, countsIn, entryLike, judgeIn, judgedBy, noteCompared, noteGas, noteRefused, revertedTo, sameOutcome, tellResult, workerOf)
 import Echidna.Evm2.Precompiles (hevmSettings)
@@ -417,7 +418,8 @@ execTxForWorker = execTxUsing $ \kinds observe slot tx -> unlessHevmStops False 
 -- instruction or a precompiled contract, or cannot reach the chain. No fuzz
 -- worker may end with that: the arguments of any suite can lead there. The call
 -- then counts as reverted. It is told at the 1st, 10th, 100th... time, and the
--- status line has their number.
+-- status line has their number. hevm says so with an 'ExecException'. Any other
+-- error is a mistake somewhere, and too many of these end the campaign.
 unlessHevmStops
   :: (MonadIO m, MonadState (VM Concrete) m, MonadReader Env m)
   => a -- ^ what else it gives then
@@ -436,6 +438,7 @@ unlessHevmStops nothing tx act = do
         n <- atomicModifyIORef' env.hevmStopped $ \n -> (n + 1, n + 1)
         when (n `elem` takeWhile (<= n) (iterate (* 10) 1)) $ pushCampaignEvent env $ Worker.Failure $
           "hevm cannot run a call, it counts as reverted (" <> show n <> "): " <> callName tx <> ", " <> firstLine (showError env e)
+        when (isNothing $ fromException @ExecException e) $ noteUnexpectedError env "hevm call failed" e
       pure (result, nothing)
 
 -- | A call that hevm cannot run, as if it had reverted.

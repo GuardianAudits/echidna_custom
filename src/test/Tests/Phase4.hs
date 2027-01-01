@@ -2,12 +2,13 @@
 -- RPC, and lines of the log that come as events. None of it needs a compiler or evm2.
 module Tests.Phase4 (phase4Tests) where
 
-import Control.Concurrent.STM (TChan, atomically, tryReadTChan)
-import Control.Exception (ErrorCall(..), IOException, SomeException, displayException, throwIO, toException, try)
+import Control.Concurrent.STM (TChan, atomically, modifyTVar', readTVarIO, tryReadTChan)
+import Control.Exception (AsyncException(..), ErrorCall(..), IOException, SomeException, throwIO, toException, try)
 import Control.Monad (forM, forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Map.Strict qualified as Map
+import Data.Sequence ((|>))
 import System.Directory (listDirectory)
 import System.FilePath (takeExtension)
 import System.IO.Temp (withSystemTempDirectory)
@@ -17,8 +18,10 @@ import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import Common (emptyEnv, testConfig)
 import Echidna.Errors
 import Echidna.Evm2 (Evm2Error(..), newEvm2)
+import Echidna.Shorten (runWaiting)
 import Echidna.Types.Campaign (CampaignConf(..))
 import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.HevmQueue (HevmQueue(..), newHevmQueue)
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.UI.Report (ppRpcWaits)
 import Echidna.Unconfirmed (Dispute(..), Run(..), keep)
@@ -34,7 +37,6 @@ phase4Tests = testGroup "Diagnostics"
           classifyException (toException failedRead) @?= "IOException"
           classifyException (toException $ ErrorCall "a text that is different each time") @?= "ErrorCall"
           classifyException (toException Evm2DeadMachine) @?= "Evm2Error"
-          classifyException (toException $ UnexpectedErrorLimitExceeded "ErrorCall" 1) @?= "UnexpectedErrorLimitExceeded"
 
       , testCase "they are counted by class, and together they reach the limit" $ do
           counts <- newIORef mempty
@@ -42,18 +44,52 @@ phase4Tests = testGroup "Diagnostics"
           answers @?= [("ErrorCall", 1, False), ("Evm2Error", 2, False), ("ErrorCall", 3, True), ("ErrorCall", 4, True)]
           readIORef counts >>= (@?= Map.fromList [("ErrorCall", 3), ("Evm2Error", 1)])
 
-      , testCase "the log has the first ones, and at the limit it is over" $ do
+      , testCase "the log has the first ones, and at the limit the campaign ends" $ do
           env <- emptyEnv testConfig
           events <- subscribeEvents env
+          reasons <- newIORef []
+          writeIORef env.abortCampaign $ \why -> modifyIORef' reasons (why :)
           forM_ [2 .. maxUnexpectedErrors] $ \_ -> noteUnexpectedError env "a test" anError
           said <- drain events
           [ text | Failure text <- said ] @?=
             [ "a test (ErrorCall): first line", "a test (ErrorCall): first line", "a test (ErrorCall): first line"
             , "a test (ErrorCall): first line (10 times)" ]
-          -- this one and all that come later
-          forM_ [maxUnexpectedErrors, maxUnexpectedErrors + 1] $ \n ->
-            try (noteUnexpectedError env "a test" anError) >>= (@?= Left (UnexpectedErrorLimitExceeded "ErrorCall" n))
+          readIORef reasons >>= (@?= [])
+          -- this one and all that come later, and the caller goes on
+          forM_ [maxUnexpectedErrors, maxUnexpectedErrors + 1] $ \n -> do
+            noteUnexpectedError env "a test" anError
+            why <- take 1 <$> readIORef reasons
+            why @?= ["too many unexpected errors (" <> show n <> ", last: ErrorCall)"]
           errorSummary env >>= (@?= [("ErrorCall", maxUnexpectedErrors + 1)])
+
+      , testCase "what ends a thread from outside goes on and is not counted" $ do
+          env <- emptyEnv testConfig
+          events <- subscribeEvents env
+          try (noteUnexpectedError env "a test" $ toException ThreadKilled) >>= (@?= Left ThreadKilled)
+          readIORef env.unexpectedErrors >>= (@?= mempty)
+          length <$> drain events >>= (@?= 0)
+
+      , testCase "an error of evm2 goes on to where a worker gets a new machine, and is not counted" $ do
+          env <- emptyEnv testConfig
+          events <- subscribeEvents env
+          try (noteUnexpectedError env "a test" $ toException Evm2DeadMachine) >>= (@?= Left Evm2DeadMachine)
+          readIORef env.unexpectedErrors >>= (@?= mempty)
+          length <$> drain events >>= (@?= 0)
+
+      , testCase "a thread that confirms failures goes on after both kinds of errors" $ do
+          env <- emptyEnv testConfig
+          events <- subscribeEvents env
+          queue <- newHevmQueue
+          forM_ [toException Evm2DeadMachine, anError] $ \e -> do
+            atomically $ modifyTVar' queue.waiting (|> throwIO e)
+            runWaiting env queue >>= (@?= True)
+          -- neither comes again
+          length <$> readTVarIO queue.waiting >>= (@?= 0)
+          errorSummary env >>= (@?= [("ErrorCall", 1)])
+          said <- drain events
+          [ text | Failure text <- said ] @?=
+            [ "hevm confirmation failed: Evm2DeadMachine"
+            , "hevm confirmation failed (ErrorCall): first line" ]
 
       , testCase "the addresses of the RPCs stay out of the log" $ do
           env <- emptyEnv testConfig
@@ -69,9 +105,6 @@ phase4Tests = testGroup "Diagnostics"
           writeIORef env.unexpectedErrors $ Map.fromList [("ErrorCall", 1), ("Evm2Error", 2), ("IOException", 12)]
           errorSummary env >>= (@?= [("IOException", 12), ("Evm2Error", 2), ("ErrorCall", 1)])
           ppUnexpectedErrors env >>= (@?= ["Unexpected errors: IOException (12), Evm2Error (2), ErrorCall (1)"])
-
-      , testCase "the limit says what it is about" $
-          displayException (UnexpectedErrorLimitExceeded "ErrorCall" 100) @?= "too many unexpected errors: 100, the last one was ErrorCall"
       ]
 
   , testCase "each campaign counts its own waits for an RPC" $ do

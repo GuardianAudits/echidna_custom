@@ -2,7 +2,7 @@
 -- of worker each number is.
 module Tests.Supervision (supervisionTests, drain, failures, keepingHandlers) where
 
-import Control.Concurrent (ThreadId, forkFinally, killThread, myThreadId, threadDelay, throwTo)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, myThreadId, threadDelay, throwTo)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (TChan, atomically, dupTChan, tryReadTChan)
 import Control.Exception
@@ -36,7 +36,7 @@ import Echidna.Types.Core (CoreKind(..), coreOf)
 import Echidna.Types.Worker (CampaignEvent(..), WorkerEvent(..), WorkerType(..))
 import Echidna.UI
   ( CampaignAbortedException(..), Restart(..), StartFile, WorkerLife(..), WorkerRun(..)
-  , belowWorkerFloor, budgetOf, maxSymbolicRestarts, maxWorkerRestarts, onceIf, restartRefillSec
+  , belowWorkerFloor, budgetOf, campaign, maxSymbolicRestarts, maxWorkerRestarts, onceIf, restartRefillSec
   , runSupervised, runSupervisedBudget, superviseWorker, totalRestarts, ui, withEarlier, withoutCounts, workerStates )
 
 import Tests.Cores (prepareWith)
@@ -270,6 +270,24 @@ supervisionTests = testGroup "Supervision of workers"
       after <- drain toldAgain
       map (takeWhile (/= ' ')) (sort $ stops after) @?= ["Crashed", "Killed"]
       length (filter ("FATAL: stopping campaign: " `isPrefixOf`) $ failures after) @?= 1
+
+  , testCase "a thread beside the workers can end the campaign, and is ended with it" $ keepingHandlers $ do
+      (env, vm, dict) <- prepareWith "cores/Cores.sol" 7 "Steps" $ \conf -> conf
+        { uiConf = UIConf { maxTime = Nothing, operationMode = NonInteractive None }
+        , campaignConf = conf.campaignConf { cores = [Echidna], workers = Just 1, testLimit = 1_000_000_000 } }
+      told <- atomically $ dupTChan env.eventQueue
+      startedVar <- newEmptyMVar
+      -- as a thread that confirms failures does when there were too many errors
+      beside <- forkIO $ do
+        takeMVar startedVar
+        abort <- readIORef env.abortCampaign
+        abort "a reason"
+      let files = [("first", Nothing <$ putMVar startedVar ())]
+      result <- inTime $ try $ runReaderT (campaign env (killThread beside) vm dict files Nothing) env
+      void result @?= Left (CampaignAbortedException "a reason")
+      events <- drain told
+      filter ("FATAL" `isPrefixOf`) (failures events) @?= ["FATAL: stopping campaign: a reason"]
+      map (takeWhile (/= ' ')) (stops events) @?= ["Killed"]
 
   , testGroup "coreOf"
       [ testCase "without kinds all are echidna workers" $

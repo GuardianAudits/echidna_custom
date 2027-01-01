@@ -30,18 +30,19 @@ import Data.Hashable (hash)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (find, sortOn)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Sequence (Seq(..))
 import Data.Set qualified as Set
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Random (mkStdGen)
 import System.Timeout (timeout)
-import UnliftIO.Exception (bracket, bracket_, finally, mask, onException, tryAny)
+import UnliftIO.Exception (SomeException, bracket, bracket_, finally, fromException, mask, onException, tryAny)
 
 import EVM.Types (VM, VMType(Concrete))
 
-import Echidna.Evm2 (dropMachine)
+import Echidna.Errors (noteUnexpectedError)
+import Echidna.Evm2 (Evm2Error, dropMachine)
 import Echidna.HevmQueue (bumpWake, hasWaiting, isShortenedLater)
 import Echidna.Minimize.Replay (execFast, newQueriesWithFFI, privateEnv)
 import Echidna.Onchain (showError)
@@ -131,13 +132,20 @@ runWaiting env queue = do
     case next of
       Nothing -> pure False
       Just job -> do
-        restore (tryAny job >>= either complain pure)
+        restore (tryAny job >>= either (noteFailed env "hevm confirmation failed") pure)
           `onException` atomically (modifyTVar' queue.waiting (job :<|) >> ended)
         True <$ atomically ended
   where
   ended = count (-1) >> bumpWake queue
   count n = modifyTVar' queue.underWay (+ n) >> modifyTVar' queue.confirming (+ n)
-  complain e = pushCampaignEvent env $ Failure $ "hevm could not check a sequence: " <> showError env e
+
+-- | Tell that something here failed, and go on. 'noteUnexpectedError' throws an 'Evm2Error' again,
+-- for those who start a worker again. Nobody does that with the threads beside the workers: the
+-- first one would end them, and no failure would be confirmed any more.
+noteFailed :: Env -> String -> SomeException -> IO ()
+noteFailed env place e
+  | isJust (fromException @Evm2Error e) = pushCampaignEvent env $ Failure $ place <> ": " <> showError env e
+  | otherwise = noteUnexpectedError env place e
 
 -- | This fuzz worker does not fuzz any more, or stays dead. The time to shorten begins for all
 -- with the last one.
@@ -367,7 +375,7 @@ shortenOne env vm queue = do
     now <- Map.findWithDefault begin place <$> readIORef queue.shortening
     tryAny (attempt env vm test now) >>= \case
       Left e -> do
-        pushCampaignEvent env $ Failure $ "a failing sequence stays as long as it is: " <> showError env e
+        noteFailed env "shortening failed" e
         finish ref test
       Right (next, simplest) -> do
         let ends = simplest || not (hasTriesLeft env (tries + 1))

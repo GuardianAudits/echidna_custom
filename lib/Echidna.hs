@@ -12,7 +12,7 @@ import Data.List (find, nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -31,7 +31,7 @@ import EVM.Fetch qualified
 import EVM.Solidity (BuildOutput(..), Contracts(Contracts), Method(..), Mutability(..), SolcContract(..))
 import EVM.Types hiding (Env)
 
-import Echidna.Evm2 (newEvm2)
+import Echidna.Evm2 (checkWireVersion, newEvm2)
 import Echidna.Evm2.Precompiles (hevmSettings)
 import Echidna.Types.Engine (Engine(..))
 import Echidna.ABI
@@ -218,6 +218,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   hitCountUsed <- newPrimVar 0
   hevmStopped <- newIORef 0
   unexpectedErrors <- newIORef Map.empty
+  abortCampaign <- newIORef (const (pure ())) -- see 'Echidna.UI.campaign'
   foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || any isMedusish cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
   corpusRef <- newIORef emptyCorpus
@@ -241,7 +242,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   let asked wanted = [ (ref, abiCalldata (encodeSig signature) mempty) | (ref, EchidnaTest { testType = AssertionTest how signature _ }) <- zip testRefs tests, wanted how signature ]
       foundryInvariants = asked $ \how signature -> how /= OnRevertOrFalse && signature `Set.member` world.invariants
       medusishInvariants = asked $ \how _ -> how == OnRevertOrFalse
-  evm2 <- if cfg.campaignConf.engine == Hevm then pure Nothing else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
+  evm2 <- if cfg.campaignConf.engine == Hevm then Nothing <$ checkWireVersion else Just <$> newEvm2 (getNWorkers cfg.campaignConf)
   forkContracts <- newIORef mempty
   fetchSession <- EVM.Fetch.mkSession cfg.campaignConf.corpusDir (fromIntegral <$> cfg.rpcBlock)
   contractNameCache <- newIORef mempty
@@ -256,15 +257,16 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
       sourceCache = buildOutput.sources
       runnableLines = buildRunnableLines sourceCache (Map.elems dapp.solcByName)
       projectCode = mempty -- see 'prepareContract'
+      strategies = Map.fromList [ (kind, strategyFor cfg.campaignConf (isJust starts) kind) | kind <- [minBound .. maxBound] ]
   pure $ Env { cfg, dapp, sourceCache, runnableLines, projectCode, codehashMap, fetchSession, forkContracts, contractNameCache
-             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, seenInteractions, sharedWholeCalls, lastSharedPoints, slotExtrema, storedStatsEnabled, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
+             , chainId, eventQueue, bus, coverageRefInit, coverageRefRuntime, coveragePoints, coverageEdgePoints, corpusRef, otherCorpora, starts, strategies, seenInteractions, sharedWholeCalls, lastSharedPoints, slotExtrema, storedStatsEnabled, initialCorpusReplayRef, replayedCalls, testRefs, foundryInvariants, medusishInvariants, world
              , hitCountBudget, hitCountUsed
              , coverageSlots, deploymentSlot, slotsRead = Nothing
              , slitherInfo, useColor
              , evm2
              , foundBy
              , hevmQueue = Nothing
-             , hevmStopped, rpcWaits, unexpectedErrors
+             , hevmStopped, rpcWaits, unexpectedErrors, abortCampaign
              , cluster = Nothing
              , breakCollector = Nothing
              }

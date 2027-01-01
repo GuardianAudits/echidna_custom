@@ -19,9 +19,11 @@ module Echidna.Evm2.Protocol
 import Data.Word (Word64)
 
 -- | The version of the format of all words that go over, see "Echidna.Evm2.Words". It is
--- @WIRE_VERSION@ there. Raise both with every change to the words of any function.
+-- @WIRE_VERSION@ there. Raise both with every change to the words of any function, and the one
+-- in @tests/solidity/basic/evm2-wire-golden.txt@. The upper half of the 32 bits is a mark and
+-- stays: so no version looks like a chain id or a count, as 1 would.
 wireVersion :: Word64
-wireVersion = 1
+wireVersion = 0xe200_0001
 
 ansDone, ansMissingAccount, ansMissingSlot, ansRefused, ansReplaced, ansCoreFailed, ansDead, ansBusy :: Word64
 -- It worked, and the result follows

@@ -63,7 +63,7 @@ Do not break these. If a task seems to need it, stop and ask.
 | `FoundryRuns.hs`, `FoundryBatch.hs` | Whole runs of `foundry` workers in Rust; what goes in and comes out |
 | `HevmQueue.hs`, `Shorten.hs` | Failures that wait for hevm; the threads that confirm and shorten them |
 | `Unconfirmed.hs` | Writes sequences on which the engines disagree, and where they part |
-| `Errors.hs` | Counts errors that nobody expected, by class, and stops when there are too many |
+| `Errors.hs` | Counts errors that nobody expected, by class, and ends the campaign when there are too many |
 | `UI.hs` | Starts the workers; interactive UI and status line |
 | `MCP.hs` | MCP tools to inspect a running campaign |
 | `Cluster/Hub/State.hs` | The decisions of the hub, pure |
@@ -184,8 +184,9 @@ Campaigns run for days: keep long-lived state strict, or its thunks fill the hea
   a C dependency still end the process. Whether a panic unwinds also depends on the final link, which GHC
   makes: `echidna --evm2-selftest` shows it for a linked program, and the release workflow runs it on each one.
 - A change to the words of the C interface needs the same change in `evm2/src/` and in `lib/Echidna/`, in one
-  commit, and a higher number in `WIRE_VERSION` (`ffi.rs`) and `wireVersion` (`Evm2/Protocol.hs`). Nothing checks
-  the format at compile time; a library of another version is refused before the first call.
+  commit, and a higher number in `WIRE_VERSION` (`ffi.rs`), `wireVersion` (`Evm2/Protocol.hs`) and
+  `tests/solidity/basic/evm2-wire-golden.txt`, whose words the tests of both sides check. Nothing checks the
+  format at compile time; a library of another version is refused at the start.
 
 The first word of an answer of `evm2_machine_call` and `evm2_core_call` says how it went:
 

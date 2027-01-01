@@ -17,8 +17,10 @@ use std::{
 };
 
 /// The version of the format of all these lists. `Echidna.Evm2.Protocol` has the same number, and
-/// `evm2_base_new` refuses input of another one. Raise both with every change to the words of any function.
-pub const WIRE_VERSION: u64 = 1;
+/// `evm2_base_new` refuses input of another one. Raise both with every change to the words of any function, and
+/// the one in `tests/solidity/basic/evm2-wire-golden.txt`. The upper half of the 32 bits is a mark and stays: so
+/// no version looks like a chain id or a count, as 1 would.
+pub const WIRE_VERSION: u64 = 0xe200_0001;
 
 /// `MISSING_ACCOUNT`, `MISSING_SLOT` and `REFUSED` are for functions that run a call. `evm2_machine_check` and
 /// some functions of `cores.rs` give 1 to 4 a meaning of their own, each of them says what for.

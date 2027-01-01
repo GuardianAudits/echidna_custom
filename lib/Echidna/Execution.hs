@@ -252,7 +252,7 @@ callseqWith coreRun origin publishState vm choices = do
   dictBefore <- gets (.genDict)
   -- the background thread starts from the states before the calls that found something
   let keepsStates = isJust env.cluster
-  allowHooks <- gets (.strategy.allowHooks)
+  allowHooks <- (.allowHooks) . strategyOf env <$> gets (.core)
   let
     watched vmi tx = do
       (r, new) <- foundNew $ execFunc vmi tx

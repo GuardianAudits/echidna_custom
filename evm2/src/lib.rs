@@ -687,7 +687,8 @@ pub struct Change {
 }
 
 /// Reads the changes of a call out of the journal, whose first entry for an
-/// account or slot has the value from before the call.
+/// account or slot has the value from before the call. By their addresses, the
+/// lowest first, so the same call always gives the same list.
 fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
     let mut accounts: HashMap<Address, Option<AccountInfo>> = HashMap::default();
     let mut slots: HashMap<(Address, U256), U256> = HashMap::default();
@@ -728,6 +729,8 @@ fn changes(state: &mut evm2::evm::State<'_>) -> Vec<Change> {
         slots.sort_unstable_by_key(|&(key, _)| key);
         out.push(Change { address, info, created, new_code, slots });
     }
+    // Nothing promises the order of the set above, and Echidna keeps the first ones of what it gets.
+    out.sort_unstable_by_key(|change| change.address);
     out
 }
 
@@ -1803,6 +1806,28 @@ mod tests {
         let mut machine = Machine::new(base.clone());
         assert_eq!(unsafe { ffi::evm2_machine_judge(&mut machine, 1) }, 0);
         assert_eq!(ffi_call(&mut machine)[0], 0);
+    }
+
+    /// Echidna remembers the first ones of what calls write, so their order must not be that of a hash set.
+    #[test]
+    fn changes_come_in_the_order_of_their_addresses() {
+        // The first code calls these, in an order that is not that of their addresses, and each writes one slot.
+        let called = [7, 3, 9, 2, 8, 5, 4, 6];
+        let mut first = Vec::new();
+        for to in called {
+            first.extend([op::PUSH0; 5]);
+            first.extend([op::PUSH1, FIRST + to, op::GAS, op::CALL, op::POP]);
+        }
+        first.push(op::STOP);
+        let mut codes = vec![first];
+        codes.extend(called.map(|_| vec![op::PUSH1, 1, op::PUSH0, op::SSTORE, op::STOP]));
+
+        let mut machine = machine(&codes);
+        call(&mut machine, 0).expect("it runs in evm2");
+        let all: Vec<_> = machine.changes.iter().map(|change| change.address).collect();
+        assert!(all.is_sorted_by(|a, b| a < b), "{all:?}");
+        let wrote: Vec<_> = machine.changes.iter().filter(|change| !change.slots.is_empty()).map(|change| change.address).collect();
+        assert_eq!(wrote, (2..=9).map(|n| Address::with_last_byte(FIRST + n)).collect::<Vec<_>>());
     }
 
     #[test]

@@ -3,12 +3,11 @@
 module Tests.Feedback (feedbackTests) where
 
 import Control.Concurrent (killThread)
-import Control.Concurrent.STM (newBroadcastTChanIO)
 import Control.Monad (forM_, when)
 import Control.Monad.ST (stToIO)
 import Data.ByteString.Char8 qualified as BS8
-import Data.IORef (newIORef, readIORef)
-import Data.List (foldl', isInfixOf)
+import Data.IORef (readIORef)
+import Data.List (foldl', isInfixOf, isPrefixOf)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Primitive.PrimVar (readPrimVar)
@@ -20,18 +19,16 @@ import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import EVM.ABI (AbiValue(..))
 import EVM.Types (Addr)
 
-import Common (overrideQuiet, runContract)
-import Echidna.Agent.Fuzzer (FuzzerAgent(..))
-import Echidna.Config (checkCores, defaultConfig, parseConfig)
+import Common (emptyEnv, overrideQuiet, runContract)
+import Echidna.Config (checkCores, checkDeterministic, defaultConfig, parseConfig)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.Exec (initialVM)
 import Echidna.Execution (computeShareWeight, maxInteractionsPerFn, maxSeenInteractions, stepInteraction)
 import Echidna.Feedback (ShareChannel(..), shareTargetsFor)
 import Echidna.Prune (startPruning)
 import Echidna.Shorten (withThreads)
-import Echidna.Types.Agent (runAgent)
-import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), defaultDeterministicRefreshSeqs, initialWorkerState, ppCampaignFeedback, strategyFor)
-import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
+import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), defaultDeterministicRefreshSeqs, getNFuzzWorkers, initialWorkerState, ppCampaignFeedback, strategyFor)
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor, strategyOf)
 import Echidna.Types.Core (CoreKind(..), FoundryRuns(..), isMedusish)
 import Echidna.Types.Corpus (Corpus, clearWays, corpusAtSetUp, corpusEntries, corpusFromList, corpusFromState, corpusNeededStates, corpusSize, emptyCorpus, insertCorpus)
 import Echidna.Types.Engine (Engine(..))
@@ -175,20 +172,17 @@ strategyTests = testGroup "Strategy"
       assertBool "a kind has none" $ and
         [ hooks mode starts kind | mode <- [minBound ..], starts <- [True, False], kind <- [minBound ..], kind /= Foundry ]
 
-  , testCase "a worker gets its strategy once, when it starts" $ do
-      -- what tests and the UI begin with is that of an echidna worker without a config
-      initialWorkerState.strategy @?= strategyFor defaultConfig.campaignConf False Echidna
-      let kinds = [minBound ..]
+  , testCase "each kind has its strategy ready, that of the config" $ do
+      let kinds = [minBound .. maxBound]
           feedback = (feedbackFromLegacy True True) { foundryHooks = FoundryHooksNever, epochRefresh = RefreshRevive } :: FeedbackConf
-      (env, vm, dict) <- prepare "cores/Cores.sol" "Steps" Hevm $ \conf ->
-        conf { cores = kinds, workers = Just 5, fairCorpus = True, feedback, testLimit = 0 }
-      bus <- newBroadcastTChanIO
-      forM_ (zip [0 ..] kinds) $ \(number, kind) -> do
-        stateRef <- newIORef initialWorkerState
-        runAgent (FuzzerAgent number number vm dict [] 0 stateRef True) bus env
-        worker <- readIORef stateRef
-        (worker.core, worker.strategy) @?= (kind, strategyFor env.cfg.campaignConf True kind)
-        worker.strategy.allowHooks @?= (kind /= Foundry)
+      -- with and without a pool of states
+      forM_ [[], [EchidnaDeep]] $ \cores -> do
+        env <- emptyEnv defaultConfig { campaignConf = defaultConfig.campaignConf { cores, fairCorpus = True, feedback } }
+        isJust env.starts @?= not (null cores)
+        Map.keys env.strategies @?= kinds
+        forM_ kinds $ \kind -> do
+          (kind, strategyOf env kind) @?= (kind, strategyFor env.cfg.campaignConf (isJust env.starts) kind)
+          (strategyOf env kind).allowHooks @?= (kind /= Foundry)
   ]
 
 -- | The conditions as they stood in 'Echidna.Agent.Fuzzer' and 'Echidna.Execution' in version
@@ -484,11 +478,30 @@ deterministicTests = testGroup "Deterministic"
   , testCase "more workers are refused, also those of the command line" $ do
       forM_ ["0", "2"] $ \workers ->
         wrong ("deterministic: true\nworkers: " <> workers) "deterministic: true requires workers: 1 (or unset)"
-      conf <- campaign "deterministic: true\nengine: hevm\ncores: []"
-      let refused changed = either id (const "nothing") $ checkCores defaultConfig { campaignConf = changed }
+      cfg <- right "deterministic: true\nengine: hevm\ncores: []"
+      let refused changed = either id (const "nothing") $ checkDeterministic cfg { campaignConf = changed }
+          conf = cfg.campaignConf
       refused conf @?= "nothing"
-      forM_ [conf { workers = Just 4 }, conf { symExec = True }] $ \changed ->
-        assertBool (refused changed) $ "deterministic: true requires" `isInfixOf` refused changed
+      refused conf { workers = Nothing } @?= "nothing"
+      refused conf { workers = Just 4 } @?= "deterministic: true requires workers: 1 (or unset)"
+      -- also where nobody asks
+      getNFuzzWorkers conf { workers = Just 4 } @?= 1
+
+  , testCase "what goes by the clock or comes from outside is refused" $ do
+      let refused yaml = either id (const "nothing") . checkDeterministic <$> right ("engine: hevm\n" <> yaml)
+      forM_ [ ("symExec: true", "symExec: false"), ("cores: [echidna-deep, foundry]", "cores without foundry"), ("timeout: 60", "no timeout")
+            , ("cluster:\n  isolated: true", "no cluster"), ("mcp:\n  enabled: true", "mcp.enabled: false")
+            , ("rpcUrl: http://127.0.0.1:9", "rpcBlock with an rpcUrl") ] $ \(yaml, needed) -> do
+        why <- refused $ "deterministic: true\n" <> yaml
+        assertBool (yaml <> ": " <> why) $ ("deterministic: true requires " <> needed) `isPrefixOf` why
+        refused yaml >>= (@?= "nothing")
+      refused "deterministic: true\nrpcUrl: http://127.0.0.1:9\nrpcBlock: 1" >>= (@?= "nothing")
+
+  , testCase "the kinds of workers that it has without the key cores are all allowed" $ do
+      cfg <- right "deterministic: true"
+      checkDeterministic cfg @?= Right ()
+      checkCores cfg @?= Right ()
+      assertBool "foundry" $ Foundry `notElem` cfg.campaignConf.cores
 
   , testCase "nothing runs beside the worker" $ when Evm2.available $ do
       let beside deterministic = do
@@ -536,9 +549,16 @@ campaign :: String -> IO CampaignConf
 campaign yaml = either assertFailure pure $ decoded yaml
 
 decoded :: String -> Either String CampaignConf
-decoded yaml = case Y.decodeEither' (BS8.pack yaml) of
-  Right (conf :: EConfigWithUsage) -> Right conf.econfig.campaignConf
+decoded yaml = (.campaignConf) <$> decodedWhole yaml
+
+decodedWhole :: String -> Either String EConfig
+decodedWhole yaml = case Y.decodeEither' (BS8.pack yaml) of
+  Right (conf :: EConfigWithUsage) -> Right conf.econfig
   Left e -> Left $ show e
+
+-- | The whole config
+right :: String -> IO EConfig
+right yaml = either assertFailure pure $ decodedWhole yaml
 
 feedbackOf :: String -> IO FeedbackConf
 feedbackOf yaml = (.feedback) <$> campaign yaml

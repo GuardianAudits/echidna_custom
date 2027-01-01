@@ -125,8 +125,11 @@ instance FromJSON EConfigWithUsage where
         coverageEnabled <- v ..:? "coverage" ..!= True
         engine <- engineParser
         explicitCores <- v ..:? "cores"
+        deterministic <- v ..:? "deterministic" ..!= False
         let defaultSotaCores
-              | engine /= Hevm && coverageEnabled && not allEv = [EchidnaDeep, MedusishDeep, Foundry]
+              | engine /= Hevm && coverageEnabled && not allEv =
+                  -- see 'checkDeterministic'
+                  [EchidnaDeep, MedusishDeep] <> [ Foundry | not deterministic ]
               | otherwise = []
         testLimit <- v ..:? "testLimit" ..!= defaultTestLimit
         stopOnFail <- v ..:? "stopOnFail" ..!= False
@@ -142,7 +145,6 @@ instance FromJSON EConfigWithUsage where
         coverageFormats <- v ..:? "coverageFormats" ..!= [Txt,Html,Lcov]
         coverageExcludes <- v ..:? "coverageExcludes" ..!= []
         coverageLineHits <- v ..:? "coverageLineHits" ..!= True
-        deterministic <- v ..:? "deterministic" ..!= False
         givenWorkers <- v ..:? "workers"
         when (deterministic && any (/= 1) givenWorkers) $ fail "deterministic: true requires workers: 1 (or unset)"
         serverPort <- v ..:? "server"
@@ -365,11 +367,28 @@ instance FromJSON EConfigWithUsage where
         Nothing -> pure Nothing
         _ -> fail "Unrecognized format type (should be text, json, or none)")
 
+-- | What would make two campaigns with the same seed differ, if a 'deterministic' one has it. It
+-- is for the whole config at the end: the command line and the environment change much of this
+-- after the file was read.
+checkDeterministic :: EConfig -> Either String ()
+checkDeterministic cfg
+  | not conf.deterministic = Right ()
+  | any (/= 1) conf.workers = requires "workers: 1 (or unset)"
+  | conf.symExec = requires "symExec: false"
+  -- how long their runs in Rust take decides what they do next
+  | Foundry `elem` conf.cores = requires "cores without foundry"
+  | isJust cfg.uiConf.maxTime = requires "no timeout, end it with testLimit"
+  | isJust cfg.clusterConf = requires "no cluster"
+  | cfg.mcpConf.enabled = requires "mcp.enabled: false"
+  | isJust cfg.rpcUrl && isNothing cfg.rpcBlock = requires "rpcBlock with an rpcUrl"
+  | otherwise = Right ()
+  where
+    conf = cfg.campaignConf
+    requires what = Left $ "deterministic: true requires " <> what
+
 -- | What the kinds of workers of a campaign do not work with, if it has it.
 checkCores :: EConfig -> Either String ()
 checkCores cfg
-  -- the command line can change both after the config was read
-  | conf.deterministic, getNFuzzWorkers conf + fromEnum conf.symExec > 1 = Left "deterministic: true requires workers: 1 (or unset) and symExec: false"
   -- hevm would take too long for their sequences, and says nothing of the steps of Medusa
   | kind : _ <- filter (/= Echidna) conf.cores, conf.engine == Hevm = Left $ nameOf kind <> " workers need engine: evm2"
   -- Without coverage nothing is kept. A core also learns from what evm2 sees

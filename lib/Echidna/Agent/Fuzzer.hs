@@ -59,8 +59,8 @@ import qualified Data.List.NonEmpty as NE
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
 import Echidna.Types.Cluster (SequenceOrigin(..))
-import Echidna.Types.Campaign (CoreNumbers(..), fillsDictionary, WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor, strategyFor)
-import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusReplayComplete, markInitialCorpusReplayWorkerComplete)
+import Echidna.Types.Campaign (CoreNumbers(..), fillsDictionary, WorkerState(..), CampaignConf(..), emptySampleStats, maxSampledFunctions, rulesFor)
+import Echidna.Types.Config (Env(..), EConfig(..), corpusFor, initialCorpusReplayComplete, markInitialCorpusReplayWorkerComplete, strategyOf)
 import Echidna.Types.Core (Build(..), Choose(..), CoreKind(..), Decide(..), Rules(..), coreOf, isDeep, isMedusish, nameOf, placeOf)
 import Echidna.Types.Corpus
   ( Corpus, CorpusEntry(..), corpusAtSetUp, corpusFromState, corpusNull, emptyCorpus
@@ -128,7 +128,6 @@ runFuzzerAgent replayDone agent bus env = do
         , genDict = effectiveGenDict
         , core
         , rules
-        , strategy = strategyFor env.cfg.campaignConf (isJust env.starts) core
         , coreNumbers = Nothing
         , startFile = Nothing
         , diedOf = Nothing
@@ -514,7 +513,7 @@ chooseStart
   :: (MonadRandom m, MonadReader Env m, MonadState WorkerState m, MonadIO m)
   => m (Maybe SavedState, [Tx], Next)
 chooseStart = do
-  strategy <- gets (.strategy)
+  strategy <- strategyOf <$> ask <*> gets (.core)
   own <- ownMaterial
   poolRef <- asks (.starts)
   pool <- maybe (pure emptyPool) (liftIO . readIORef) poolRef
@@ -699,7 +698,7 @@ genStandardSeq
 genStandardSeq material deployedContracts = do
        env <- ask
        rules <- gets (.rules)
-       strategy <- gets (.strategy)
+       strategy <- strategyOf env <$> gets (.core)
        let world = env.world
            mutConsts = case fromIntegral <$> strategy.mutationConsts of
              [c1, c2, c3, c4] -> (c1, c2, c3, c4)
@@ -736,7 +735,7 @@ genMedusishSeq
 genMedusishSeq material deployedContracts = do
   env <- ask
   rules <- gets (.rules)
-  strategy <- gets (.strategy)
+  strategy <- strategyOf env <$> gets (.core)
   (slots, changed) <- (if strategy.medusaRepeat then medusishBaseActive else medusishBaseWith)
     (fmap (.txs) . selectBy strategy.selectMode) material.freshShare material.room material.corpus
   decideBy rules.decide $ zipWith ($) (fmap (inNewBlock env.cfg.txConf) : repeat id) $ slots <&> \case

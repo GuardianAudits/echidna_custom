@@ -97,12 +97,12 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
       launch cluster args (NE.toList opts.cliFilePath) opts.cliRpcUrl (loadWith opts) >>= exitWith
     Fuzz opts Nothing -> fuzz opts
 
--- | Whether this very program catches a panic of the engine. How it was linked decides
--- that, so no test of the library alone can tell.
+-- | Whether this very program catches a panic of the engine, and speaks the same version of the
+-- wire format. How it was linked decides that, so no test of the library alone can tell.
 selftest :: IO ()
 selftest = evm2Selftest >>= \case
-  True -> putStrLn "evm2 selftest: panic caught" >> exitSuccess
-  False -> hPutStrLn stderr "evm2 selftest: FAILED" >> exitFailure
+  True -> putStrLn "evm2 selftest: panic caught, same wire version" >> exitSuccess
+  False -> hPutStrLn stderr "evm2 selftest: FAILED (no engine, a panic that was not caught, or another wire version)" >> exitFailure
 
 loadWith :: Options -> FilePath -> IO EConfig
 loadWith opts path = parseConfig path >>= \c -> adjustForVerificationMode <$> overrideConfig c.econfig opts
@@ -123,6 +123,7 @@ fuzz opts@Options{..} = do
 
   forM_ cfg.clusterConf $ \cluster ->
     checkCluster cfg cluster >>= either (die . ("cluster: " <>)) pure
+  either die pure $ checkDeterministic cfg
   either (die . ("cores: " <>)) pure $ checkCores cfg
 
   printProjectName cfg.projectName

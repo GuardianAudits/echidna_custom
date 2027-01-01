@@ -166,8 +166,9 @@ belowWorkerFloor cores total dead
   -- not all kinds of the config: with few workers some never had one
   gone = nub (coreOf cores <$> workers) \\ (coreOf cores <$> living)
 
--- | Too many fuzz workers died, see 'belowWorkerFloor'. It comes after the last report,
--- so that the program ends with an error code.
+-- | Too many fuzz workers died, see 'belowWorkerFloor', or there were too many errors that nobody
+-- expected, see 'Echidna.Errors.noteUnexpectedError'. It comes after the last report, so that the
+-- program ends with an error code.
 newtype CampaignAbortedException = CampaignAbortedException String
   deriving (Eq, Show)
 
@@ -408,7 +409,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
   corpusSaverStopVar <- spawnListener (saveCorpusEvent env)
   -- what workers did before they crashed, by their number
   earlierRef <- liftIO $ newIORef Map.empty
-  -- the fuzz workers that stay dead, and why the campaign ends because of them
+  -- the fuzz workers that stay dead, and why the campaign ends before its time
   deadRef <- liftIO $ newIORef Set.empty
   abortRef <- liftIO $ newIORef Nothing
   workersVar <- newEmptyMVar
@@ -416,21 +417,28 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
   noteWaitingOnce <- liftIO $ onceIf True $ noteWaiting env
 
   let
-    -- A fuzz worker stays dead. It calls this itself, so that its own 'WorkerStopped'
-    -- and the end of the log come after what is said here. The others are
-    -- stopped from another thread, which waits for all to be there.
+    -- Ends the campaign, for the first reason that comes. The caller can be a worker or one of the
+    -- threads that 'stopBeside' ends, so another thread does all of it: one that ends itself cannot
+    -- go on with the others. It waits for all workers to be there. The caller only waits for what
+    -- is said here, so that its own 'WorkerStopped' and the end of the log come after that.
+    abortWithReason :: String -> IO ()
+    abortWithReason reason = do
+      first <- atomicModifyIORef' abortRef $ \case
+        Nothing -> (Just reason, True)
+        before -> (before, False)
+      when first $ do
+        pushCampaignEvent env $ Failure $ "FATAL: stopping campaign: " <> reason
+        saidVar <- newEmptyMVar
+        void $ forkIO $ do
+          (stopBeside >> noteWaiting env) `finally` putMVar saidVar ()
+          readMVar workersVar >>= stopWorkers
+        takeMVar saidVar
+
+    -- A fuzz worker stays dead. It calls this itself.
     buryFuzzer workerId = do
       markWorkerFinished env workerId
       dead <- atomicModifyIORef' deadRef $ \before -> let now = Set.insert workerId before in (now, now)
-      forM_ (belowWorkerFloor conf.campaignConf.cores nFuzzWorkers dead) $ \reason -> do
-        first <- atomicModifyIORef' abortRef $ \case
-          Nothing -> (Just reason, True)
-          before -> (before, False)
-        when first $ do
-          pushCampaignEvent env $ Failure $ "FATAL: stopping campaign: " <> reason
-          stopBeside
-          noteWaiting env
-          void $ forkIO $ readMVar workersVar >>= stopWorkers
+      forM_ (belowWorkerFloor conf.campaignConf.cores nFuzzWorkers dead) abortWithReason
 
     spawnWorkers = do
       workers <- forM (zip corpusChunks [0..(nworkers-1)]) $
@@ -443,6 +451,7 @@ campaign env stopBeside vm dict initialCorpus cliSelectedContract = do
     -- after the last report
     finish states = liftIO (readIORef abortRef) >>= maybe (pure states) (throwM . CampaignAbortedException)
 
+  liftIO $ writeIORef env.abortCampaign abortWithReason
   pruners <- liftIO $ startPruning env vm dict.defSeed
 
   case effectiveMode of

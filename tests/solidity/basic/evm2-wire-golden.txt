@@ -1,0 +1,14 @@
+# What Haskell and evm2 say to each other, in 64-bit words: a name, then the words in their order.
+# evm2/src/tests.rs and src/test/Tests/Engines.hs both read this file, with the value of each name.
+# Who changes the format raises the version: here, in evm2/src/ffi.rs and in lib/Echidna/Evm2/Protocol.hs.
+version 0x00000000e2000001
+# numbers, the lowest word first. The pattern is 0x0102..08 1112..18 2122..28 3132..38
+u256_zero 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000
+u256_one 0x0000000000000001 0x0000000000000000 0x0000000000000000 0x0000000000000000
+u256_pattern 0x3132333435363738 0x2122232425262728 0x1112131415161718 0x0102030405060708
+# 0x00a329c0648769a73afac7f9381e08fb43dbea72
+addr_default 0x381e08fb43dbea72 0x648769a73afac7f9 0x0000000000a329c0 0x0000000000000000
+# bytes: how many, then eight in a word, the first one lowest. de ad be ef, and 01 to 09
+bytes_empty 0x0000000000000000
+bytes_4 0x0000000000000004 0x00000000efbeadde
+bytes_9 0x0000000000000009 0x0807060504030201 0x0000000000000009

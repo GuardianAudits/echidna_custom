@@ -7,6 +7,7 @@
 module Echidna.Evm2
   ( Evm2
   , newEvm2
+  , checkWireVersion
   , startWorker
   , resetWorkerMachine
   , dropMachine
@@ -160,10 +161,21 @@ checkFirst out size = do
 unknownAnswer :: Word64 -> IO a
 unknownAnswer code = throwIO $ Evm2CallFailed $ "evm2: unknown answer " <> show code
 
--- | Whether this program catches a panic of the library. Without that each one ends the
--- process. 'False' in a build without the engine.
+-- | Whether this program catches a panic of the library, and both have the same 'wireVersion'.
+-- Without the first each panic ends the process. 'False' in a build without the engine.
 evm2Selftest :: IO Bool
-evm2Selftest = if available then (== 1) <$> c_selftest else pure False
+evm2Selftest
+  | available = (\caught version -> caught == 1 && version == wireVersion) <$> c_selftest <*> c_wireVersion
+  | otherwise = pure False
+
+-- | An error if the library that is linked has another 'wireVersion': its words could mean
+-- anything. 'Echidna.mkEnv' asks before the first of them goes over, with every engine, because
+-- hevm takes precompiles from the library too. Later each worker would crash of it again and again.
+checkWireVersion :: IO ()
+checkWireVersion = when available $ do
+  got <- c_wireVersion
+  when (got /= wireVersion) $ fail $ "evm2 wire protocol mismatch: Haskell expects version " <> show wireVersion
+    <> ", libechidna_evm2 reports version " <> show got <> " (rebuild libechidna_evm2.a)"
 
 -- | The same object in memory. Both are evaluated first: a computation that
 -- has not run yet is never the same as its result, and that would make every
@@ -217,8 +229,10 @@ codeOf c = case c.code of
 
 -- | A machine for each fuzz worker and one for replays; deployment stays in hevm.
 newEvm2 :: Int -> IO Evm2
-newEvm2 nworkers = Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing)
-  <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty <*> newIORef mempty <*> newIORef mempty
+newEvm2 nworkers = do
+  checkWireVersion
+  Evm2 <$> newMVar Nothing <*> V.replicateM nworkers (newIORef Nothing)
+    <*> (newMVar =<< newIORef Nothing) <*> pure NewCoverage <*> newIORef Map.empty <*> newIORef mempty <*> newIORef mempty
 
 -- | The machine of the fuzz worker with this coverage slot, if it has one.
 workerOf :: Evm2 -> Int -> Maybe (IORef (Maybe Worker))
@@ -261,10 +275,6 @@ sharedFor env evm2 vm = readMVar evm2.shared >>= \case
       let !contracts = vm.env.contracts
           live = if null (rpcUrls env) then 0 else 1
       encoded <- either (fail . ("evm2: in the starting state " <>)) pure $ traverse (account Nothing) contracts
-      -- before the first words go over: those of another version could mean anything
-      got <- c_wireVersion
-      when (got /= wireVersion) $ fail $ "evm2 wire protocol mismatch: Haskell expects version " <> show wireVersion
-        <> ", libechidna_evm2 reports version " <> show got <> " (rebuild libechidna_evm2.a)"
       base <- withWords ((wireVersion :) . (fromIntegral vm.env.chainId :) . (live :) . accounts encoded) c_baseNew
       when (base == nullPtr) $ fail "evm2: evm2_base_new could not use the starting state"
       learned <- newIORef Map.empty

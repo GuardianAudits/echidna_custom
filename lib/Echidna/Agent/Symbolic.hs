@@ -28,7 +28,7 @@ import Data.IORef (IORef, writeIORef, readIORef)
 import Data.Foldable (foldlM)
 import Data.List.NonEmpty qualified as NEList
 import Data.Map qualified as Map
-import Data.Maybe (fromJust, isJust)
+import Data.Maybe (fromJust)
 import Data.Text (Text, unpack)
 
 import EVM.Types (VM(..), VMType(Concrete))
@@ -48,7 +48,7 @@ import Echidna.SymExec.Exploration (exploreContract, getTargetMethodFromTx, getR
 import Echidna.SymExec.Verification (verifyMethod, isSuitableToVerifyMethod)
 import Echidna.Types.Agent
 import Echidna.LogicalCoverage.Types (emptyLogicalCoverage)
-import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), getNFuzzWorkers, strategyFor)
+import Echidna.Types.Campaign (WorkerState(..), CampaignConf(..), getNFuzzWorkers)
 import Echidna.Types.Config (Env(..), EConfig(..))
 import Echidna.Types.Core (CoreKind(..), rulesOf)
 import Echidna.Types.InterWorker (AgentId(..), Bus, WrappedMessage(..), Message(..), SymbolicCmd(..), FuzzerCmd(..), BroadcastMsg(NewCoverageInfo))
@@ -94,7 +94,6 @@ instance Agent SymbolicAgent where
           , genDict = effectiveGenDict
           , core = Echidna
           , rules = rulesOf Echidna
-          , strategy = strategyFor env.cfg.campaignConf (isJust env.starts) Echidna
           , coreNumbers = Nothing
           , startFile = Nothing
           , diedOf = Nothing
