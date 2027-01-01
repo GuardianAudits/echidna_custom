@@ -1,6 +1,6 @@
 //! Tests through the C functions, used as Echidna uses them.
 use super::*;
-use crate::{Account, exchange::AT_ONCE, ffi::*};
+use crate::{Account, exchange::AT_ONCE, ffi::*, write};
 use foundry_core::Found;
 use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::hex;
@@ -590,7 +590,7 @@ fn the_state_after_setup_has_slots_that_are_zero_and_what_was_learned() {
     start.accounts.get_mut(&TARGET).unwrap().storage.extend(slots);
     let learned = Address::with_last_byte(0xA0);
     {
-        let mut known = start.learned.write().unwrap();
+        let mut known = write(&start.learned);
         known.accounts.insert(learned, Account { info: Some(AccountInfo::default()), ..Default::default() });
         known.accounts.insert(Address::with_last_byte(0xA1), Account::default());
         known.slots.insert((TARGET, U256::from(5)), U256::from(6));

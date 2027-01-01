@@ -8,11 +8,12 @@
 //!   takes in the rest when it is there. After the first `AT_ONCE` files every second run is its own.
 //! - What they find later. This is ours: the workers of forge pass on their finds when they test one
 //!   function (`WorkerCorpus::sync`, the same file, 1923), but not in invariant tests.
+use crate::lock;
 use alloy_primitives::B256;
 use foundry_core::{Call, Found};
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 /// How many finds may wait for one worker. Newer ones push out the oldest.
@@ -73,7 +74,7 @@ struct Inbox {
 
 impl Exchange {
     fn shared(&self) -> MutexGuard<'_, Shared> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
     #[cfg(test)]

@@ -65,6 +65,7 @@ use crate::{
     },
     is_precompile,
     observed::{self, Collector, collected, collector},
+    read,
 };
 use alloy_dyn_abi::{DynSolType, DynSolValue, Specifier};
 use alloy_json_abi::{AbiItem, JsonAbi, StateMutability};
@@ -904,7 +905,7 @@ fn settings(input: &mut Reader<'_>) -> Result<(Settings, U256, U256, bool), Stri
 
 /// The state after setUp. Of a live chain it has what is known by now.
 fn state(base: &Base) -> State {
-    let learned = base.learned.read().unwrap();
+    let learned = read(&base.learned);
     let mut slots: HashMap<Address, HashMap<U256, U256>> = HashMap::default();
     for ((address, key), value) in &learned.slots {
         slots.entry(*address).or_default().insert(*key, *value);

@@ -1,7 +1,7 @@
 //! What is new for a medusish worker, by Medusa's rule: a step that no worker
 //! of its kind made before. Translated from Medusa,
 //! fuzzing/coverage/coverage_tracer.go.
-use crate::coverage::CodeKey;
+use crate::{coverage::CodeKey, lock};
 use alloy_primitives::{Address, map::{HashMap, HashSet}};
 use std::sync::Mutex;
 
@@ -29,12 +29,12 @@ pub struct History(Mutex<HashSet<(Place, Step)>>);
 
 impl History {
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        lock(&self.0).len()
     }
 
     #[cfg(test)]
     pub fn same(&self, steps: &HashSet<(Place, Step)>) -> bool {
-        *self.0.lock().unwrap() == *steps
+        *lock(&self.0) == *steps
     }
 }
 
@@ -75,7 +75,7 @@ impl Steps {
         if self.new.is_empty() {
             return false;
         }
-        let mut known = history.0.lock().unwrap();
+        let mut known = lock(&history.0);
         // every step has to go in, so this does not stop at the first new one
         self.new.drain(..).fold(false, |new, (place, step)| known.insert((self.places[place as usize].0, step)) | new)
     }

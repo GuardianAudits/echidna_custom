@@ -31,9 +31,24 @@ use evm2::{
         MessageResult, MessageResultExt, op,
     },
 };
-use std::{fmt, sync::{Arc, Mutex, RwLock, atomic::AtomicBool}};
+use std::{fmt, sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, atomic::AtomicBool}};
 
 type T = BaseEvmTypes;
+
+// All workers share what is behind these locks. Rust refuses a lock for ever after a panic under it. Then one
+// panic would stop every worker, but what is there is whole: at most the last entry is missing. So these
+// three go on with it.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn read<T>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rwlock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn write<T>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rwlock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// One account as Echidna knows it.
 #[derive(Clone, Default)]
@@ -76,7 +91,7 @@ impl Base {
     }
 
     pub fn history(&self, kind: u64) -> Arc<History> {
-        self.histories.lock().unwrap().entry(kind).or_default().clone()
+        lock(&self.histories).entry(kind).or_default().clone()
     }
 
     /// The address at which Medusa's rule counts what runs at this one.
@@ -132,7 +147,7 @@ type Missing = Arc<Mutex<Option<Unsupported>>>;
 
 impl Db {
     fn miss<V>(&self, why: Unsupported) -> Result<V, Unsupported> {
-        *self.missing.lock().unwrap() = Some(why.clone());
+        *lock(&self.missing) = Some(why.clone());
         Err(why)
     }
 }
@@ -154,7 +169,7 @@ impl Database for Db {
         if is_precompile(address) || *address == CONSOLE {
             return Ok(None);
         }
-        match self.base.learned.read().unwrap().accounts.get(address) {
+        match read(&self.base.learned).accounts.get(address) {
             Some(account) => Ok(account.info.clone()),
             None if !self.base.live => Ok(Some(AccountInfo::default())),
             None => self.miss(Unsupported::Account(*address)),
@@ -174,7 +189,7 @@ impl Database for Db {
                 return Ok(U256::ZERO);
             }
         }
-        let learned = self.base.learned.read().unwrap();
+        let learned = read(&self.base.learned);
         match learned.slots.get(&(*address, *key)) {
             Some(value) => Ok(*value),
             None if learned.accounts.get(address).is_some_and(|account| account.complete) => Ok(U256::ZERO),
@@ -1001,7 +1016,7 @@ impl Machine {
         for precompile in (1..=0x11).chain([0x100]) {
             state.prewarm(&Address::from_word(U256::from(precompile).into()));
         }
-        self.db.missing.lock().unwrap().take();
+        lock(&self.db.missing).take();
         let lost = |_| Unsupported::Account(tx.target);
         let mut target = state.account(&tx.target).map_err(lost)?;
         let code = target.load_code().map_err(lost)?;
@@ -1034,7 +1049,7 @@ impl Machine {
         if let Some(why) = watcher.abort.take() {
             return Err(why);
         }
-        if let Some(why) = self.db.missing.lock().unwrap().take() {
+        if let Some(why) = lock(&self.db.missing).take() {
             return Err(why);
         }
         let result = result.unwrap_or_else(|error| panic!("evm2 failed: {error}"));
@@ -1098,17 +1113,22 @@ impl<'a> Watched<'a> {
 }
 
 impl Drop for Watched<'_> {
-    /// This may run while a panic goes on, and a second one would end the process. evm2 gives no inspector
-    /// back during a call, and panics if it is asked to. But the guard that marks the call is inside
+    /// This may run while a panic goes on, and a second one that left it would end the process. evm2 gives no
+    /// inspector back during a call, and panics if it is asked to. But the guard that marks the call is inside
     /// `execute_message` and was dropped before this one. `Stack::run` has changed back to our stack, too.
+    ///
+    /// Should it panic all the same, the watcher is lost. Whatever needs it next panics, and the machine is
+    /// replaced then.
     fn drop(&mut self) {
-        if let Some(both) = self.evm.clear_inspector_as::<probe::Both>() {
-            *self.watcher = Some(both.watcher);
-            *self.probe = Some(both.probe);
-            *self.isolated = both.isolated;
-        } else if let Some(watcher) = self.evm.clear_inspector_as::<Box<Watcher>>() {
-            *self.watcher = Some(*watcher);
-        }
+        ffi::ffi_guard(|| (), || {
+            if let Some(both) = self.evm.clear_inspector_as::<probe::Both>() {
+                *self.watcher = Some(both.watcher);
+                *self.probe = Some(both.probe);
+                *self.isolated = both.isolated;
+            } else if let Some(watcher) = self.evm.clear_inspector_as::<Box<Watcher>>() {
+                *self.watcher = Some(*watcher);
+            }
+        })
     }
 }
 
@@ -1695,7 +1715,7 @@ mod tests {
             assert_eq!(ffi::evm2_learn_account(shared, [8, 0, 0, 0].as_ptr(), 4), 1);
             assert_eq!(ffi::evm2_learn_slot(shared, [7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0].as_ptr()), 0);
         }
-        let learned = base.learned.read().unwrap();
+        let learned = read(&base.learned);
         assert_eq!(learned.accounts.len(), 1);
         assert_eq!(learned.slots.iter().next(), Some((&(Address::with_last_byte(7), U256::ONE), &U256::from(2))));
     }
@@ -1725,6 +1745,39 @@ mod tests {
         assert_eq!(Arc::strong_count(&base), 1, "nothing of them is left");
     }
 
+    /// `Watched` relies on it when it is dropped.
+    #[test]
+    fn a_panic_while_another_one_goes_on_is_caught() {
+        struct Breaks;
+        impl Drop for Breaks {
+            fn drop(&mut self) {
+                ffi::ffi_guard(|| (), || panic!("the second"))
+            }
+        }
+        let first = std::panic::catch_unwind(|| -> () {
+            let _breaks = Breaks;
+            panic!("the first")
+        });
+        assert_eq!(first.unwrap_err().downcast_ref::<&str>(), Some(&"the first"));
+    }
+
+    #[test]
+    fn a_panic_under_a_lock_does_not_stop_the_others() {
+        let base = base(&[COUNTER.to_vec()]);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> () {
+            let _learned = write(&base.learned);
+            let _histories = lock(&base.histories);
+            panic!("under two locks")
+        }));
+        assert!(panicked.is_err() && base.learned.is_poisoned() && base.histories.is_poisoned());
+        let slot = [7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+        assert_eq!(unsafe { ffi::evm2_learn_slot(Arc::as_ptr(&base), slot.as_ptr()) }, 0);
+        assert_eq!(read(&base.learned).slots.len(), 1);
+        let mut machine = Machine::new(base.clone());
+        assert_eq!(unsafe { ffi::evm2_machine_judge(&mut machine, 1) }, 0);
+        assert_eq!(ffi_call(&mut machine)[0], 0);
+    }
+
     #[test]
     fn the_selftest_catches_its_panic() {
         assert_eq!(unsafe { ffi::evm2_selftest() }, 1);
@@ -1750,7 +1803,7 @@ mod tests {
 
         // What cannot be read is not learned, and the other workers can still use the lock.
         assert_eq!(unsafe { ffi::evm2_learn_account(shared, [1].as_ptr(), 1) }, 1);
-        assert!(base.learned.read().unwrap().accounts.is_empty());
+        assert!(read(&base.learned).accounts.is_empty());
 
         let mut machine = Machine::new(base.clone());
         let short = [0; 3];

@@ -1,7 +1,7 @@
 //! Coverage by pieces of straight code: Echidna marks every instruction and
 //! every jump, here each piece and jump is reported once per worker and depth.
 use alloy_primitives::{B256, hex, keccak256, map::{HashMap, HashSet}};
-use crate::history::{Step, Steps};
+use crate::{history::{Step, Steps}, read, write};
 use evm2::interpreter::op;
 use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}}};
 
@@ -103,11 +103,11 @@ pub struct Codes(RwLock<HashMap<(bool, B256), Arc<Code>>>, AtomicUsize);
 
 impl Codes {
     fn get(&self, creation: bool, hash: B256, bytes: &[u8]) -> Arc<Code> {
-        if let Some(code) = self.0.read().unwrap().get(&(creation, hash)) {
+        if let Some(code) = read(&self.0).get(&(creation, hash)) {
             return code.clone();
         }
         let code = Arc::new(Code::new(creation, bytes));
-        let mut codes = self.0.write().unwrap();
+        let mut codes = write(&self.0);
         // Some creation codes never come back: constructor arguments that
         // `code_program` cannot tell from the code make a new one each time.
         if self.1.fetch_add(bytes.len(), Ordering::Relaxed) > 40 << 20 {
@@ -623,7 +623,9 @@ impl Seen {
     }
 
     /// Nothing was covered yet. The codes keep their numbers, and their counts.
-    pub fn forget(&mut self) {
+    ///
+    /// Only for `Machine::forget`, which has to hear of the new `generation`.
+    pub(super) fn forget(&mut self) {
         for unit in &mut self.units {
             unit.marks.iter_mut().for_each(|mark| mark.depths = 0);
             unit.edges.fill(0);
@@ -686,7 +688,9 @@ impl Seen {
     /// Before a call, and before a run that may be taken back: forget everything
     /// once there were too many codes. Echidna then hears about old blocks
     /// again, which changes nothing.
-    pub fn before_call(&mut self) {
+    ///
+    /// Only for `Machine::before_call`, for the same reason as `forget`.
+    pub(super) fn before_call(&mut self) {
         if self.full && self.run.is_none() {
             *self = Self { counting: self.counting, generation: self.generation + 1, ..Self::default() };
         }

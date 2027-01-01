@@ -6,13 +6,14 @@
 //!
 //! How a call went is the first word of a list, or the only word that a function without a list
 //! returns. `answers` has the numbers that mean the same everywhere.
-use crate::{Account, Base, Block, Change, Done, Machine, Patch, Tx, Unsupported, coverage::Ending};
+use crate::{Account, Base, Block, Change, Done, Machine, Patch, Tx, Unsupported, coverage::Ending, read, write};
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::InstrStop};
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
+    io::{Write, stderr},
+    panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook},
     ptr,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Once, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
 };
 
 /// `evm2_machine_call`, `evm2_machine_check` and the functions of `cores.rs` also answer 1 to 3, each of
@@ -205,11 +206,50 @@ unsafe fn status_of(machine: *mut Machine, work: impl FnOnce(&mut Machine) -> u6
     ffi_guard(|| answers::FAILED, || unsafe { with_machine(machine, work) }.or_code().unwrap_or_else(|code| code))
 }
 
+/// The panics of this library until now.
+static PANICS: AtomicU64 = AtomicU64::new(0);
+/// What the first of them said, and where it was.
+static FIRST_PANIC: OnceLock<String> = OnceLock::new();
+
+/// Whether this panic is printed: the first one, and then at each power of ten.
+fn is_printed(number: u64) -> bool {
+    number > 0 && number == 10_u64.pow(number.ilog10())
+}
+
+/// A panic that is caught goes on with the next call, and a campaign makes thousands of calls each second.
+/// So a mistake that always comes back must not fill the log: from now on few of them are printed.
+/// Tests print all of theirs.
+fn print_few_panics() {
+    static ONCE: Once = Once::new();
+    if cfg!(test) {
+        return;
+    }
+    ONCE.call_once(|| {
+        let print = take_hook();
+        set_hook(Box::new(move |panic| {
+            let number = PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+            if number == 1 {
+                let _ = FIRST_PANIC.set(panic.to_string());
+            }
+            if !is_printed(number) {
+                return;
+            }
+            print(panic);
+            if number > 1 {
+                // A panic in here would end the process, and `eprintln` panics if it cannot write.
+                let first = FIRST_PANIC.get().map_or("", String::as_str);
+                let _ = writeln!(stderr(), "evm2: {number} panics until now, few are printed. The first one: {first}");
+            }
+        }));
+    });
+}
+
 /// Input: chain id, 1 with a live chain, count, then address and account each. Answer: null if the
 /// input cannot be used. The other functions take that for a base too: then there is no machine.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn evm2_base_new(input: *const u64, len: usize) -> *const Base {
     ffi_guard(ptr::null, || {
+        print_few_panics();
         let mut input = unsafe { reader(input, len) };
         let mut base = Base::new(input.u64()).with_live(input.u64() != 0);
         for _ in 0..input.u64() {
@@ -227,9 +267,9 @@ pub unsafe extern "C" fn evm2_learn_slot(base: *const Base, input: *const u64) -
     ffi_guard(|| answers::FAILED, || {
         let Some(base) = (unsafe { base.as_ref() }) else { return answers::DEAD };
         let mut input = unsafe { reader(input, 12) };
-        // All of it is read before the lock is taken: a panic under the lock would spoil it for all workers.
+        // All of it is read before the lock is taken, so input that cannot be read changes nothing.
         let (slot, value) = ((input.address(), input.word()), input.word());
-        base.learned.write().unwrap().slots.insert(slot, value);
+        write(&base.learned).slots.insert(slot, value);
         answers::DONE
     })
 }
@@ -241,7 +281,7 @@ pub unsafe extern "C" fn evm2_learn_account(base: *const Base, input: *const u64
         let Some(base) = (unsafe { base.as_ref() }) else { return answers::DEAD };
         let mut input = unsafe { reader(input, len) };
         let (address, account) = (input.address(), input.account(None));
-        base.learned.write().unwrap().accounts.insert(address, account);
+        write(&base.learned).accounts.insert(address, account);
         answers::DONE
     })
 }
@@ -289,7 +329,7 @@ pub unsafe extern "C" fn evm2_machine_reset(machine: *mut Machine, input: *const
             for _ in 0..input.u64() {
                 let address = input.address();
                 let base = machine.base.clone();
-                let learned = base.learned.read().unwrap();
+                let learned = read(&base.learned);
                 let old = base.accounts.get(&address).or_else(|| learned.accounts.get(&address));
                 patch.0.insert(address, input.account(old));
             }
@@ -586,4 +626,14 @@ pub(crate) fn write_end(out: &mut Writer, machine: &mut Machine, done: &Done) {
     out.u64(done.new as u64);
     // 1: the numbers of the codes start again with the next call, 2: take the counts first
     out.u64(machine.seen().after_call());
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_first_panic_is_printed_and_then_at_powers_of_ten() {
+        let printed: Vec<_> = (0..=100_000).filter(|number| super::is_printed(*number)).collect();
+        assert_eq!(printed, [1, 10, 100, 1_000, 10_000, 100_000]);
+        assert!(!super::is_printed(u64::MAX));
+    }
 }

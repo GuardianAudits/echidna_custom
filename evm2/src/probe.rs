@@ -228,7 +228,7 @@ impl Machine {
             // setUp can write to the slots of an address without code
             let empty = |account: &Account| account.storage.is_empty() && account.info.as_ref().is_none_or(|info| info.is_empty());
             let known = self.base.accounts.get(address).map(empty);
-            known.or_else(|| self.base.learned.read().unwrap().accounts.get(address).map(empty)).unwrap_or(true)
+            known.or_else(|| read(&self.base.learned).accounts.get(address).map(empty)).unwrap_or(true)
         };
         let state = self.evm.state_mut();
         let patch = written.iter().map(|(address, keys)| {
