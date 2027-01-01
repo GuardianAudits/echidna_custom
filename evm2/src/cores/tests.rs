@@ -867,18 +867,73 @@ fn what_a_file_compared_is_kept_until_every_worker_has_it() {
         first.end();
         first.begin();
         first.end();
-        assert_eq!(base.exchange.files_light()[at..], [false], "the second worker has not read it");
+        assert_eq!(base.exchange.files_light(), [false], "the second worker has not read it");
+        assert_eq!(base.exchange.files_done(), [file.clone()]);
         if at == 0 {
             second.begin();
             second.end();
-            assert_eq!(base.exchange.files_light(), [true]);
+            assert_eq!(base.exchange.files_retained(), 0);
         }
     }
-    // One that is gone reads nothing more.
+    // One that is gone reads nothing more, so nothing stays for it.
     drop(second);
+    assert_eq!(base.exchange.files_retained(), 0);
     first.begin();
-    assert_eq!(base.exchange.files_light(), [true; 2]);
-    assert_eq!(base.exchange.files_done(), files);
+    assert_eq!(first.files_left()[0], 0);
+}
+
+#[test]
+fn exchange_compacts_done_after_all_workers_read_and_handles_restart() {
+    let base = Arc::new(base(&sum()));
+    let given = Given { exchange: Some(0), ..USUAL };
+    let [mut first, mut second] = campaign(&base, given);
+    let files = [1, 2, 3].map(|calls| vec![solution(); calls]);
+    let give = |worker: &mut Worker| files.iter().for_each(|file| assert_eq!(worker.import(file), [0, 1]));
+    // Reads what is new, and makes no call.
+    let visit = |worker: &mut Worker| {
+        worker.begin();
+        assert_eq!(worker.end()[0], 0);
+    };
+    give(&mut first);
+    give(&mut second);
+    files.iter().for_each(|file| assert_eq!(&first.whole_run(), file));
+    visit(&mut first);
+    assert_eq!(base.exchange.files_retained(), 3, "the second worker has read none");
+    assert_eq!([&mut first, &mut second].map(Worker::files_left), [[0, 3], [3, 3]]);
+    visit(&mut second);
+    assert_eq!(base.exchange.files_retained(), 0);
+    assert_eq!([&mut first, &mut second].map(Worker::files_left), [[0, 3]; 2]);
+    let knew = second.stats()[3..6].to_vec();
+
+    // While the second one is gone nothing waits for it.
+    drop(second);
+    let later = vec![solution(); 4];
+    assert_eq!(first.import(&later), [0, 1]);
+    assert_eq!(first.whole_run(), later);
+    assert_eq!(base.exchange.files_retained(), 1);
+    visit(&mut first);
+    assert_eq!(base.exchange.files_retained(), 0);
+    assert_eq!(first.files_left(), [0, 3]);
+
+    // It starts again and is given the same files, one of them twice. Nobody replays them for it, and
+    // it knows the same as before.
+    let mut second = Worker::beside(&base, Given { worker: 1, workers: 2, ..given });
+    give(&mut second);
+    assert_eq!(second.import(&files[0]), [0, 1]);
+    assert_eq!((second.files_left(), base.exchange.files_waiting()), ([3, 3], 0));
+    visit(&mut second);
+    assert_eq!((second.files_left(), second.corpus()), ([0, 3], 3));
+    assert_eq!(second.stats()[3..6], knew);
+
+    // And both take part as before.
+    let newest = vec![solution(); 5];
+    assert_eq!(second.import(&newest), [0, 1]);
+    assert_eq!(second.whole_run(), newest);
+    visit(&mut second);
+    assert_eq!(base.exchange.files_done(), [newest], "the first worker has not read it");
+    visit(&mut first);
+    assert_eq!(base.exchange.files_retained(), 0);
+    assert_eq!([&mut first, &mut second].map(Worker::files_left), [[0, 3]; 2]);
 }
 
 #[test]
@@ -921,13 +976,13 @@ fn a_file_is_kept_whole_when_a_test_failed_or_hevm_had_to_run_a_call() {
     workers[1].next();
     workers[1].tell_plain(1);
     assert_eq!(workers[1].end(), [0, 1]);
+    assert_eq!(base.exchange.files_done(), [file, another]);
     for worker in &mut workers {
         worker.begin();
         assert_eq!((worker.files_left(), worker.corpus()), ([0, 2], 2));
         assert_eq!(worker.next()[0], 0);
     }
-    let kept = base.exchange.files_done();
-    assert_eq!(kept, [file, another]);
+    assert_eq!(base.exchange.files_retained(), 0);
 }
 
 #[test]

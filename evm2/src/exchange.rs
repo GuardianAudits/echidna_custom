@@ -10,9 +10,9 @@
 //!   function (`WorkerCorpus::sync`, the same file, 1923), but not in invariant tests.
 use crate::lock;
 use alloy_primitives::B256;
-use foundry_core::{Call, Found};
+use foundry_core::{Call, Edge, Found};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -32,17 +32,21 @@ pub struct Exchange(Mutex<Shared>);
 
 #[derive(Default)]
 struct Shared {
-    /// The hashes of all files that were given, because every worker is given the same ones.
-    known: HashSet<B256>,
+    /// The hashes of all files that were given, because every worker is given the same ones, and
+    /// their numbers in the start corpus.
+    known: HashMap<B256, Option<usize>>,
     start_files: usize,
     waiting: VecDeque<File>,
-    /// Never gets shorter: each worker remembers how far it has read.
-    done: Vec<Replayed>,
-    /// How many of `done` each worker has read, by its number.
+    /// What was replayed and some worker has not read yet. What all have read goes: each worker has it
+    /// in a smaller form.
+    done: VecDeque<Replayed>,
+    /// So many are gone from the front of `done`. The places in `read` and `Mail::read` count them.
+    dropped: usize,
+    /// The files of the start corpus among them, by their numbers, with the edges that were new. A
+    /// worker that starts again is given the calls once more, but nobody replays them for it.
+    dropped_start_files: HashMap<usize, Vec<Edge>>,
+    /// How much each worker has read of all that was replayed, by its number.
     read: Vec<usize>,
-    /// So many of `done` were read by all, and are there without what their calls compared: each
-    /// worker has that in a smaller form.
-    light: usize,
     /// The finds for each worker, by its number.
     inboxes: Vec<Inbox>,
 }
@@ -87,12 +91,19 @@ impl Exchange {
         self.shared().waiting.len()
     }
 
-    /// For each file that was replayed, whether what its calls compared is gone.
+    /// How many files that were replayed are still there for a worker that has not read them.
+    #[cfg(test)]
+    pub fn files_retained(&self) -> usize {
+        self.shared().done.len()
+    }
+
+    /// For each of these, whether what its calls compared is missing.
     #[cfg(test)]
     pub fn files_light(&self) -> Vec<bool> {
         self.shared().done.iter().map(|file| file.found.is_light()).collect()
     }
 
+    /// And its calls.
     #[cfg(test)]
     pub fn files_done(&self) -> Vec<Vec<Call>> {
         self.shared().done.iter().map(|file| file.found.calls()).collect()
@@ -101,15 +112,28 @@ impl Exchange {
 
 impl Shared {
     fn done(&mut self, file: File, found: Found) {
-        self.done.push(Replayed { number: file.number, found: Arc::new(found) });
+        self.done.push_back(Replayed { number: file.number, found: Arc::new(found) });
     }
 
-    fn lighten_what_all_read(&mut self) {
-        let all_read = self.read.iter().copied().min().unwrap_or_default().min(self.done.len());
-        for file in self.done.get_mut(self.light..all_read).into_iter().flatten() {
-            file.found = Arc::new(file.found.light());
+    /// How many were replayed, also those that are gone.
+    fn replayed(&self) -> usize {
+        self.dropped + self.done.len()
+    }
+
+    /// A worker that is gone has read everything, see `Mail::drop`.
+    fn compact_what_all_read(&mut self) {
+        let total = self.replayed();
+        let all_read = self.read.iter().copied().min().unwrap_or(total).min(total);
+        for file in self.done.drain(..all_read.saturating_sub(self.dropped)) {
+            self.dropped += 1;
+            if let Some(number) = file.number {
+                self.dropped_start_files.insert(number, file.found.edges.clone());
+            }
         }
-        self.light = self.light.max(all_read);
+        // A large start corpus leaves a large buffer.
+        if self.done.is_empty() && self.done.capacity() > 64 {
+            self.done.shrink_to(0);
+        }
     }
 
     fn give_back(&mut self, mut file: File) {
@@ -127,8 +151,11 @@ impl Shared {
 pub struct Mail {
     exchange: Arc<Exchange>,
     worker: usize,
-    /// How much of `Shared::done` it has read.
+    /// How much it has read of all that was replayed, as in `Shared::read`.
     read: usize,
+    /// Files of the start corpus that were gone when this worker started, by their numbers, until it
+    /// takes them in.
+    missed: BTreeMap<usize, Arc<Found>>,
     /// The file that it replays now.
     file: Option<File>,
     /// It left the next file for later, and makes a run of its own.
@@ -140,33 +167,45 @@ pub struct Mail {
 }
 
 impl Mail {
-    /// Every worker has an inbox from the first one on, also before it starts.
+    /// Every worker has an inbox from the first one on, also before it starts, and what is replayed
+    /// stays until it has read it. One that starts again begins with what is still there.
     pub fn new(exchange: Arc<Exchange>, worker: usize, workers: usize, finds: bool) -> Self {
         let mut shared = exchange.shared();
         let count = shared.inboxes.len().max(workers).max(worker + 1);
         shared.inboxes.resize_with(count, || Inbox { open: true, ..Default::default() });
         shared.inboxes[worker].open = finds;
-        shared.read.resize(count, 0);
-        shared.read[worker] = 0;
+        let read = shared.dropped;
+        shared.read.resize(count, read);
+        shared.read[worker] = read;
         drop(shared);
-        Self { exchange, worker, read: 0, file: None, file_later: false, finds, sent: 0, received: 0 }
+        let missed = BTreeMap::new();
+        Self { exchange, worker, read, missed, file: None, file_later: false, finds, sent: 0, received: 0 }
     }
 
     /// Takes a file to be replayed, unless another worker brought it before. A file of the start
-    /// corpus has a place among them.
+    /// corpus has a place among them. If all others have read it already, this worker started later
+    /// than they did, and gets it without a replay.
     pub fn give_file(&mut self, hash: B256, calls: Vec<Call>, place: Option<u64>) {
         let mut shared = self.exchange.shared();
-        if shared.known.insert(hash) {
+        let Some(known) = shared.known.get(&hash).copied() else {
             let number = place.map(|_| shared.start_files);
+            shared.known.insert(hash, number);
             shared.start_files += place.is_some() as usize;
             shared.waiting.push_back(File { calls, number, place, tries: 0 });
+            return;
+        };
+        // Before its first run a worker has read nothing, so what is gone now was gone when it started.
+        if let Some(number) = known.filter(|_| place.is_some())
+            && let Some(edges) = shared.dropped_start_files.get(&number)
+        {
+            self.missed.insert(number, Arc::new(Found::new(&calls, edges.clone())));
         }
     }
 
     /// Begins with the next file, if one is left and it is not the turn of an own run.
     pub fn take_file(&mut self) -> bool {
         let mut shared = self.exchange.shared();
-        self.file_later = !self.file_later && shared.done.len() >= AT_ONCE;
+        self.file_later = !self.file_later && shared.replayed() >= AT_ONCE;
         self.file = if self.file_later { None } else { shared.waiting.pop_front() };
         self.file.is_some()
     }
@@ -195,18 +234,23 @@ impl Mail {
     /// The files that were replayed since the last time, by this worker or by another one.
     pub fn new_files(&mut self) -> Vec<Replayed> {
         let mut shared = self.exchange.shared();
-        let new = shared.done[self.read..].to_vec();
-        self.read += new.len();
+        let missed = std::mem::take(&mut self.missed).into_iter();
+        let missed = missed.map(|(number, found)| Replayed { number: Some(number), found });
+        let offset = self.read.saturating_sub(shared.dropped);
+        let new = missed.chain(shared.done.iter().skip(offset).cloned()).collect();
+        self.read = shared.replayed();
         shared.read[self.worker] = self.read;
-        shared.lighten_what_all_read();
+        shared.compact_what_all_read();
         new
     }
 
     /// Files of the start corpus that this worker has not taken in yet, and how many there are.
     pub fn files_left(&self) -> [u64; 2] {
         let shared = self.exchange.shared();
-        let read = shared.done[..self.read].iter().filter(|file| file.number.is_some()).count();
-        [shared.start_files - read, shared.start_files].map(|count| count as u64)
+        let offset = self.read.saturating_sub(shared.dropped);
+        let in_queue = shared.done.iter().take(offset).filter(|file| file.number.is_some()).count();
+        let read = (shared.dropped_start_files.len() + in_queue).saturating_sub(self.missed.len());
+        [shared.start_files.saturating_sub(read), shared.start_files].map(|count| count as u64)
     }
 
     /// Gives a find to all others.
@@ -248,5 +292,6 @@ impl Drop for Mail {
         shared.inboxes[self.worker] = Inbox::default();
         // It reads no more, so nothing has to stay for it.
         shared.read[self.worker] = usize::MAX;
+        shared.compact_what_all_read();
     }
 }
