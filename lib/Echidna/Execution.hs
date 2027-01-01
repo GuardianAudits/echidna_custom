@@ -55,7 +55,7 @@ import Echidna.Types.Core (CoreKind(..), Decide(..), Keep(..), Rules(..), Values
 import Echidna.Types.Coverage (coverageStats)
 import Echidna.Types.InterWorker (WrappedMessage(..), Message(..), BroadcastMsg(NewCoverageInfo), AgentId(..))
 import Echidna.SymExec.Symbolic (forceAddr)
-import Echidna.Types.SavedState (Link(..), addFrontierState, SavedState(..), StartPool(..), addState, addDiverseFrontierState, emptyPool)
+import Echidna.Types.SavedState (Link(..), SavedState(..), StartPool(..), addDiverseFrontierState, addFrontierState, addState, refreshPool)
 import Echidna.Types.Signature (FunctionName)
 import Echidna.Types.Test
 import Echidna.Test (assertionFailed, checkETest, checkETestWith, compactVMForReport, getResultFromVM, isFalse)
@@ -410,7 +410,7 @@ callseqWith coreRun origin publishState vm choices = do
         if pool.staleSeqs == 0 || brokeNew || ptsNow >= pool.milestonePts + 500
           then (pool { staleSeqs = nowSec, milestonePts = max pool.milestonePts ptsNow }, Nothing)
           else if nowSec - pool.staleSeqs >= 900
-            then (emptyPool { staleSeqs = nowSec, milestonePts = ptsNow, epochCount = pool.epochCount + 1 }, Just (pool.epochCount + 1))
+            then (refreshPool nowSec ptsNow pool, Just (pool.epochCount + 1))
             else (pool, Nothing)
       forM_ doRefresh $ \epochN -> liftIO $ do
         atomicModifyIORef' env.slotExtrema $ const (MapStrict.empty, ())

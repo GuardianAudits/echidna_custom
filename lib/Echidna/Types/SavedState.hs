@@ -47,13 +47,16 @@ data StartPool = StartPool
     -- ^ The way to where the sequences of the corpora of these kinds began, which have only
     -- the calls after that. Those that are missing here began after setUp
   , clock :: !Int
-    -- ^ One further with every state that comes in and every sequence that begins at one
+    -- ^ One further with every state that comes in, every sequence that begins at one and
+    -- every refresh. States get their numbers from it, so it never goes back, see 'refreshPool'
   , frontier :: ![Int]
     -- ^ Break lane: up to 4 most recent first-failure state IDs
   , diverseFrontier :: ![Int]
     -- ^ Diverse lane: up to 4 recent extremum / global-new-code state IDs, deduplicated by root ancestor
   , staleSeqs :: !Int
-    -- ^ Sequences run across all workers since last new test failure or >=32 new instructions
+    -- ^ POSIX time in seconds of the last progress reset: a new test failure, enough new
+    -- instructions since 'milestonePts', or a refresh. 0 before the first one. In spite of the
+    -- name no sequences are counted: a trigger that counts them is planned, behind a flag
   , milestonePts :: !Int
     -- ^ Global instruction count at last progress reset
   , epochCount :: !Int
@@ -62,6 +65,31 @@ data StartPool = StartPool
 
 emptyPool :: StartPool
 emptyPool = StartPool Map.empty Map.empty 0 [] [] 0 0 0
+
+-- | Begin a new epoch at this POSIX time in seconds, with so many instructions covered: all
+-- states leave the pool, and sequences of the corpora count as begun after setUp.
+--
+-- The 'clock' goes on and must never start again. Links outlive their states: a worker that
+-- runs a sequence during the refresh still holds the 'way' to where it began, and leaves new
+-- states with it afterwards. If numbers were given twice, 'nearest' would find an unrelated new
+-- state under the number of an old one, and the calls after it would run from the wrong state.
+-- With new numbers only, an old link finds nothing, and all calls from setUp on are made.
+refreshPool :: Int -> Int -> StartPool -> StartPool
+refreshPool nowSec ptsNow pool = (refreshPoolKeepingBeginnings nowSec ptsNow pool) { beginnings = Map.empty }
+
+-- | 'refreshPool', but the ways to where the sequences of the corpora began stay. Their states
+-- are gone, so 'nearest' gives all calls from setUp on for them. No campaign uses it yet: these
+-- ways can be too long for a sequence, which changes what the workers run ('PassedOver').
+refreshPoolKeepingBeginnings :: Int -> Int -> StartPool -> StartPool
+refreshPoolKeepingBeginnings nowSec ptsNow pool = pool
+  { states = Map.empty
+  , clock = pool.clock + 1
+  , frontier = []
+  , diverseFrontier = []
+  , staleSeqs = nowSec
+  , milestonePts = ptsNow
+  , epochCount = pool.epochCount + 1
+  }
 
 data FrontierLane = NoFrontier | BreakLane | DiverseLane
   deriving (Eq, Show)

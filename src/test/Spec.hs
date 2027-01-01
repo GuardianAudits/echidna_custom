@@ -27,6 +27,7 @@ import Tests.Optimization (optimizationTests)
 import Tests.Overflow (overflowTests)
 import Tests.Research (researchTests)
 import Tests.Sample (sampleTests)
+import Tests.SavedState (savedStateTests)
 import Tests.Seed (seedTests)
 import Tests.SourceMapping (sourceMappingTests)
 import Tests.Symbolic (symbolicTests)
@@ -37,6 +38,7 @@ main = withCurrentDirectory "./tests/solidity" . defaultMain $
          testGroup "Echidna"
            [ atomicTests
            , hitCountTests
+           , savedStateTests
            , configTests
            , compilationTests
            , seedTests
