@@ -5,7 +5,9 @@ plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
 Without a `cluster` section or a `--cluster-...` option it fuzzes like that
 Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
-## Unreleased
+## 5.0
+
+Released as Echidna 5.0, see [CHANGELOG.md](CHANGELOG.md).
 
 ### Added
 
@@ -35,6 +37,9 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ### Fixed
 
+* The cheatcodes of forge-std's checks with a message, `assertApproxEqRel` and comparisons of `bytes`, with both engines. A failure of such a check was missed before, see CHANGELOG.md
+* A campaign with `foundry` workers could end with a heap overflow when it was started again with a large corpus. Each of these workers kept every start file in memory until it had read the last one. A file is now freed as soon as it is read
+* Calls that stand in several start files are kept in memory once. `echidna-deep` and `medusish-deep` workers save their sequences with the whole way from `setUp`, up to five times `seqLen` calls, so most calls of their corpus repeat
 * Waits for an RPC are counted for each campaign and no longer for the whole process
 * A panic in the evm2 engine outside of a call no longer ends the process. Every C function of the library catches it now, not only the one that runs calls, and `panic = "unwind"` stands explicitly in the release profile. Echidna is told apart whether a machine panicked and was replaced, is dead, or is used by two threads at once, and functions that gave no answer before say whether they worked
 * States in the pool of the `-deep` workers never get a number twice. Before, the numbers began again at each refresh after 15 minutes without progress, and a sequence could go on from an unrelated state
@@ -42,16 +47,6 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * The driver of `foundry-core` builds again, with `Base::new`, so its tests run
 * A call that hevm runs, such as a wait, no longer counts as one that wrote what the last call in evm2 did. At the start of a sequence a `-deep` worker could remember values of the sequence before
 * Shrinking changes each element of an array by a chance of its own, as it did for the fields of a struct. Before, all elements became smaller at once, so a number that the failure needs kept the others large
-
-## 5.0
-
-Released as Echidna 5.0, see [CHANGELOG.md](CHANGELOG.md).
-
-### Fixed
-
-* The cheatcodes of forge-std's checks with a message, `assertApproxEqRel` and comparisons of `bytes`, with both engines. A failure of such a check was missed before, see CHANGELOG.md
-* A campaign with `foundry` workers could end with a heap overflow when it was started again with a large corpus. Each of these workers kept every start file in memory until it had read the last one. A file is now freed as soon as it is read
-* Calls that stand in several start files are kept in memory once. `echidna-deep` and `medusish-deep` workers save their sequences with the whole way from `setUp`, up to five times `seqLen` calls, so most calls of their corpus repeat
 
 ## 4.5.2.3
 
