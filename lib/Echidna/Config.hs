@@ -187,7 +187,8 @@ instance FromJSON EConfigWithUsage where
         shrinkTimeout <- shrinkTimeoutParser
         maxUnexpectedErrors <- v ..:? "maxUnexpectedErrors" ..!= defaultMaxUnexpectedErrors
         unexpectedErrorWindow <- v ..:? "unexpectedErrorWindow" ..!= defaultUnexpectedErrorWindow
-        when (unexpectedErrorWindow < 1) $ fail "unexpectedErrorWindow: a number of seconds from 1. To never stop, set maxUnexpectedErrors: 0"
+        when (unexpectedErrorWindow < 1 || unexpectedErrorWindow > 86400) $
+          fail "unexpectedErrorWindow: a number of seconds from 1 to 86400. To never stop, set maxUnexpectedErrors: 0"
         let -- whole runs in Rust are taken when they are faster, which is measured with a clock
             foundryRuns = if deterministic && givenFoundryRuns == WholeRuns then StepByStep else givenFoundryRuns
             feedback

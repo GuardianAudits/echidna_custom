@@ -206,15 +206,19 @@ shortenTests = testGroup "Shortening at the end of a campaign"
       let env = env0 { hevmQueue = Just queue { tripwireMicros = 300_000 } } :: Env
       failed <- readIORef ref
       forM_ [0 .. length env.testRefs - 1] $ \place -> claimTest queue [place] >>= (@?= Just place)
-      withAsync (waitUntilDoneWith Nothing env vm) $ \helper -> do
-        -- more than one look, which finds nothing and is no mistake
-        threadDelay 1_000_000
-        isNothing <$> poll helper >>= assertBool "it did not wait"
-        readTVarIO queue.tripwires >>= (@?= 0)
-        writeIORef ref (failed { state = Solved } :: EchidnaTest)
-        (_, summary) <- inTime $ wait helper
-        summary @?= ShrinkSummary { shortened = 1, total = 1, timedOut = False }
-      readTVarIO queue.tripwires >>= (@?= 1)
+      withAsync (waitUntilDoneWith Nothing env vm) $ \helper1 ->
+        withAsync (waitUntilDoneWith Nothing env vm) $ \helper2 -> do
+          -- more than one look, which finds nothing and is no mistake
+          threadDelay 1_000_000
+          isNothing <$> poll helper1 >>= assertBool "helper1 did not wait"
+          isNothing <$> poll helper2 >>= assertBool "helper2 did not wait"
+          readTVarIO queue.tripwires >>= (@?= 0)
+          writeIORef ref (failed { state = Solved } :: EchidnaTest)
+          (_, s1) <- inTime $ wait helper1
+          (_, s2) <- inTime $ wait helper2
+          s1 @?= ShrinkSummary { shortened = 1, total = 1, timedOut = False }
+          s2 @?= ShrinkSummary { shortened = 1, total = 1, timedOut = False }
+      readTVarIO queue.tripwires >>= assertBool "tripwire did not fire" . (>= 1)
       errorSummary env >>= (@?= [("MissedWake", 1)])
   , testCase "hevm runs no more than two at once" $ do
       (env, vm, queue, _, _) <- withFailureIn Hevm $ \conf -> conf { workers = Just 4, shrinkLimit = 0 }

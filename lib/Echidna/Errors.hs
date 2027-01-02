@@ -39,8 +39,8 @@ classifyException (SomeException e) = show (typeOf e)
 -- came within 'unexpectedErrorWindow' this ends the campaign with 'abortCampaign', and the caller
 -- goes on until it is stopped: an exception would only start a worker again, or end a thread beside
 -- the workers without a word. Errors that come now and then never end it, however many they are in
--- some days. Nor does any number of them in a 'deterministic' campaign: how fast they come depends
--- on the machine, and the same seed would not give the same campaign.
+-- some days. In a 'deterministic' campaign the window is ignored and 'maxUnexpectedErrors' is a
+-- total count, so the stop does not depend on the speed of the machine.
 --
 -- Two kinds of errors are not counted but thrown again. Who ends a thread from outside does not
 -- want it to go on. And after an 'Evm2Error' a worker needs a new machine, which it gets when it
@@ -55,10 +55,14 @@ noteUnexpectedError env place e
       when (ofClass <= 3 || ofClass `elem` takeWhile (<= ofClass) (iterate (* 10) 10)) $
         pushCampaignEvent env $ Failure $ place <> " (" <> cls <> "): " <> firstLine (hideRpcOf env $ displayException e)
           <> if ofClass > 3 then " (" <> show ofClass <> " times)" else ""
-      when (not conf.deterministic && isBurst limit window now errors) $ do
-        abort <- readIORef env.abortCampaign
-        abort $ "too many unexpected errors (" <> show limit <> " within " <> show window <> " seconds, "
-          <> show errors.total <> " in all, last: " <> cls <> ")"
+      if conf.deterministic
+        then when (limit > 0 && errors.total >= limit) $ do
+          abort <- readIORef env.abortCampaign
+          abort $ "too many unexpected errors (" <> show errors.total <> " in all, last: " <> cls <> ")"
+        else when (isBurst limit window now errors) $ do
+          abort <- readIORef env.abortCampaign
+          abort $ "too many unexpected errors (" <> show limit <> " within " <> show window <> " seconds, "
+            <> show errors.total <> " in all, last: " <> cls <> ")"
   where
   conf = env.cfg.campaignConf
   limit = conf.maxUnexpectedErrors

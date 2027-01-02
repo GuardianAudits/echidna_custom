@@ -49,6 +49,9 @@ data HevmQueue = HevmQueue
   , tripwires :: TVar Int
     -- ^ How often such a look found something that 'wake' had not told. Each time is a mistake
     -- in Echidna: something changed without 'Echidna.HevmQueue.bumpWake'
+  , lastTripwireWake :: TVar (Maybe Word64)
+    -- ^ The 'wake' value at which the tripwire last counted an unexpected error, so many waiting
+    -- helpers do not spend the burst budget on one missed wake
   }
 
 -- | Half a minute. Nothing should ever depend on it: without it a forgotten
@@ -95,9 +98,10 @@ newHevmQueue = do
   hevmSlots <- newQSem 2
   wake <- newTVarIO 0
   tripwires <- newTVarIO 0
+  lastTripwireWake <- newTVarIO Nothing
   pure HevmQueue
     { waiting, underWay, confirming, unsure, shortening, claimed, cutShort, shrinkSummary
-    , finished, campaignDeadline, hevmSlots, wake, tripwireMicros = fallbackTripwireMicros, tripwires }
+    , finished, campaignDeadline, hevmSlots, wake, tripwireMicros = fallbackTripwireMicros, tripwires, lastTripwireWake }
 
 -- | A failing sequence that is being made shorter. evm2 says that it still fails.
 data Shortening = Shortening

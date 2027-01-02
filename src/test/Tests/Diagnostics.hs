@@ -97,21 +97,26 @@ diagnosticsTests = testGroup "Diagnostics"
             ppUnexpectedErrors env >>= (@?= ["Unexpected errors: ErrorCall (120)"])
             ppErrorCount env >>= (@?= ", unexpected errors: 120")
 
-      , testCase "in a deterministic campaign the clock ends nothing" $ do
-          (env, reasons, _) <- withClock $ \conf -> conf { maxUnexpectedErrors = 5, deterministic = True }
-          forM_ [1 .. 20 :: Int] $ \_ -> noteUnexpectedError env "a test" anError
+      , testCase "in a deterministic campaign the limit is a count without a clock" $ do
+          (env, reasons, pass) <- withClock $ \conf -> conf { maxUnexpectedErrors = 5, unexpectedErrorWindow = 10, deterministic = True }
+          forM_ [1 .. 4 :: Int] $ \_ -> noteUnexpectedError env "a test" anError >> pass 30
           readIORef reasons >>= (@?= [])
-          errorSummary env >>= (@?= [("ErrorCall", 20)])
+          noteUnexpectedError env "a test" anError
+          readIORef reasons >>= (@?= ["too many unexpected errors (5 in all, last: ErrorCall)"])
+          (env0, reasons0, _) <- withClock $ \conf -> conf { maxUnexpectedErrors = 0, deterministic = True }
+          forM_ [1 .. 10 :: Int] $ \_ -> noteUnexpectedError env0 "a test" anError
+          readIORef reasons0 >>= (@?= [])
 
       , testCase "the limit and the window in the config" $ do
           let limits :: CampaignConf -> (Int, Int)
               limits conf = (conf.maxUnexpectedErrors, conf.unexpectedErrorWindow)
               limitsOf yaml = either (Left . show) (Right . limits . (.campaignConf)) (Y.decodeEither' yaml :: Either Y.ParseException EConfig)
           forM_ [ ("", (50, 60)), ("maxUnexpectedErrors: 7", (7, 60)), ("unexpectedErrorWindow: 3600", (50, 3600))
-                , ("maxUnexpectedErrors: 0\nunexpectedErrorWindow: 1", (0, 1)), ("maxUnexpectedErrors: -1", (-1, 60)) ] $ \(yaml, wanted) ->
+                , ("maxUnexpectedErrors: 0\nunexpectedErrorWindow: 1", (0, 1)), ("maxUnexpectedErrors: -1", (-1, 60))
+                , ("unexpectedErrorWindow: 86400", (50, 86400)) ] $ \(yaml, wanted) ->
             limitsOf yaml @?= Right wanted
-          forM_ ["unexpectedErrorWindow: 0", "unexpectedErrorWindow: -5"] $ \yaml -> case limitsOf yaml of
-            Left why -> assertBool why $ "unexpectedErrorWindow: a number of seconds from 1" `isInfixOf` why
+          forM_ ["unexpectedErrorWindow: 0", "unexpectedErrorWindow: -5", "unexpectedErrorWindow: 86401"] $ \yaml -> case limitsOf yaml of
+            Left why -> assertBool why $ "unexpectedErrorWindow: a number of seconds from 1 to 86400" `isInfixOf` why
             Right other -> assertFailure $ "it was taken: " <> show other
           file <- (.econfig.campaignConf) <$> parseConfig "basic/default.yaml"
           limits file @?= limits defaultConfig.campaignConf

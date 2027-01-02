@@ -413,8 +413,8 @@ two runs would differ:
 | `mcp` with `enabled: true` | somebody can change the campaign while it runs |
 | `rpcUrl` without `rpcBlock` | the chain goes on between two runs |
 
-Errors that nobody expected do not stop such a campaign either, whatever `maxUnexpectedErrors` says: how
-fast they come depends on the machine.
+In a deterministic campaign, `unexpectedErrorWindow` is ignored and `maxUnexpectedErrors` acts as a
+total count so the stop does not depend on the speed of the machine (`0` still disables it).
 
 Give a `seed`, or each run draws another one, and begin with the same corpus folder: a run also
 replays what the one before it left there.
@@ -432,7 +432,10 @@ campaign stops with a report and an error code:
 | Key | Default | |
 |---|---|---|
 | `maxUnexpectedErrors` | `50` | so many within the window stop the campaign. `0`: none do |
-| `unexpectedErrorWindow` | `60` | the window in seconds, from 1. It ends at the newest error, so errors that come now and then do not add up over the days |
+| `unexpectedErrorWindow` | `60` | the window in seconds, from `1` to `86400`. It ends at the newest error, so errors that come now and then do not add up over the days |
+
+A `MissedWake` error means a waiting shortening thread woke on its 30-second fallback timer and found
+work that had not been announced; it is counted once per missed wakeup and points to a bug in Echidna.
 
 The window does not depend on how fast the suite is. In a fast one a single handler with which hevm
 always has an error can reach the limit, and so can the replay of an old corpus at the start. Look at

@@ -120,8 +120,14 @@ checkTripwire env queue seen look = do
   found <- look
   now <- readTVarIO queue.wake
   when (found && now == seen) $ do
-    atomically $ modifyTVar' queue.tripwires (+ 1)
-    noteUnexpectedError env "shorten wake tripwire" $ toException MissedWake
+    firstForWake <- atomically $ do
+      modifyTVar' queue.tripwires (+ 1)
+      prev <- readTVar queue.lastTripwireWake
+      if prev == Just seen
+        then pure False
+        else True <$ writeTVar queue.lastTripwireWake (Just seen)
+    when firstForWake $
+      noteUnexpectedError env "shorten wake tripwire" $ toException MissedWake
 
 -- | Let hevm run the next thing that waits for it. When nothing does, make one attempt to
 -- shorten a sequence, if this thread does that. 'False' when there was nothing to do.
@@ -330,7 +336,7 @@ unfinishedTests env = do
 -- When all sequences were short already, there is nothing to report about it.
 stopShortening :: Env -> HevmQueue -> IO ShrinkSummary
 stopShortening env queue = do
-  -- the others wake up after all of this: then they see that it is over, and how it ended
+  -- sleeping threads wake up after all of this: then they see that it is over, and how it ended
   modifyTestRefs env close $ \hadTriesLeft -> do
     failed <- length . filter didFail <$> traverse readIORef env.testRefs
     -- by their places: an echidna worker that is just shrinking its test opens it again,

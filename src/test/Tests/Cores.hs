@@ -62,12 +62,12 @@ import Echidna.Transaction (changeTx, genTx)
 import Echidna.Types (ExecException(..))
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
-import Echidna.Types.Feedback (feedbackFromLegacy)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
 import Echidna.Types.Cluster (ClusterConf(..), SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep(..), NewRule(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
 import Echidna.Types.Corpus (corpusEntries, corpusFromList, corpusNull, corpusSize, emptyCorpus)
 import Echidna.Types.Engine (Engine(..))
+import Echidna.Types.Feedback (feedbackFromLegacy)
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.SavedState (Beginning(..), SavedState(..), StartPool(..), addState, emptyPool, nearest, ofNoPool, useState)
 import Echidna.Types.Stored (emptyStoredPool)
@@ -79,9 +79,11 @@ import Echidna.UI.Report (ppCampaign)
 
 coreTests :: TestTree
 coreTests = testGroup "Kinds of workers"
-  [ testCase "without a cores line the calls of a seed stay the same" $
+  [ testCase "a plain echidna worker keeps the calls of a seed the same" $
       withSolcVersion (Just (>= solcV (0,8,25))) $ do
-        let recorded = 0x837b5e5fff7b4132f7655e8c63b2d8fae7be908d60c9f9316df13e01f8305cc
+        -- Re-recorded after log-scale default time delays (d6ce349d) and weight-balanced corpus
+        -- draws (ec0e430e) changed the RNG draws of a seed while keeping Hevm and FastEvm identical.
+        let recorded = 0x0837b5e5fff7b4132f7655e8c63b2d8fae7be908d60c9f9316df13e01f8305cc
         hevm <- fingerprint Hevm
         -- first whether the engines agree: only then another number can be the one to record
         when Evm2.available $ fingerprint FastEvm >>= assertEqual "evm2 does not do the same as hevm" hevm
@@ -1022,9 +1024,9 @@ layOut strategy seqLen = evalStateT $ map name <$> arrange strategy seqLen nextE
     Kept _ -> "?"
     Fresh -> "."
 
--- | A hash of everything that some 300 sequences leave behind: the corpus, the
--- failed tests with their calls, and how much was covered. The numbers in the
--- test are those from before there were kinds of workers.
+-- | A hash of everything that some 300 sequences of a single plain Echidna worker leave behind:
+-- the corpus, the failed tests with their calls, and how much was covered. Evm2-only feedback
+-- switches are off so Hevm and FastEvm take the same calls and produce the same hash.
 fingerprint :: Engine -> IO W256
 fingerprint engine = do
   (env, end) <- runContract "cores/Cores.sol" (Just "Steps") conf FuzzWorker
