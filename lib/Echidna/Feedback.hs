@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 -- | What the campaign makes of a sequence once it has run: which kinds of workers get it, at
 -- what weight, which states go into the pool, and when the pool is refreshed. What counts as
 -- new, and the switches for all of this, are in "Echidna.Types.Feedback".

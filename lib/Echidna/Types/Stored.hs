@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 -- | What workers of deep kinds do with the numbers that calls wrote to the storage.
 module Echidna.Types.Stored where
 

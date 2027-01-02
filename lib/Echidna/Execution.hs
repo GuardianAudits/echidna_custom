@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE DataKinds #-}
 

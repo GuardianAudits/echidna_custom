@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 -- | What Haskell and the Rust library say to each other is lists of 64-bit words:
 -- numbers and addresses are four of them, the lowest first; bytes are a length
 -- and then words.

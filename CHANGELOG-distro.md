@@ -5,6 +5,14 @@ plus the features below; `4.5.2.1` is the first distro build on Echidna 4.5.2.
 Without a `cluster` section or a `--cluster-...` option it fuzzes like that
 Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
+## Unreleased
+
+### Changed
+
+* The GHC flags `-fspecialize-aggressively` and `-fexpose-all-unfoldings` are global again, as before 5.0. Setting them only in single modules saved no build time in the measurements, and the list of modules had to be kept right by hand
+* The test suite is built with `-threaded` and runs on two capabilities, as the programs do on theirs. One test still runs after another
+* The release workflow has the input `full_matrix`, which builds all four platforms without a tag
+
 ## 5.0
 
 Released as Echidna 5.0, see [CHANGELOG.md](CHANGELOG.md).

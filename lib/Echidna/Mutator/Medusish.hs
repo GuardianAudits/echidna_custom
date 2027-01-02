@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 -- | How a medusish worker puts a sequence together: which calls come from the
 -- corpus and where, and which are fresh. Translated from Medusa,
 -- fuzzing/fuzzer_worker_sequence_generator.go.

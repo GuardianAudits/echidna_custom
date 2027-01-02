@@ -6,6 +6,11 @@ name: "distro-echidna release"
 #   CHANGELOG-distro.md. It never becomes the "latest" release.
 on:
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: 'Build all 4 platforms (including Linux aarch64 and macOS)'
+        type: boolean
+        default: false
   push:
     tags:
       - "distro-echidna-v*"
@@ -35,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false # so that only a failed platform has to run again
       matrix:
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-latest","name":"Linux (x86_64)","tuple":"x86_64-linux","system":"x86_64-linux","timeout":180}]' || '[{"os":"ubuntu-latest","name":"Linux (x86_64)","tuple":"x86_64-linux","system":"x86_64-linux","timeout":180},{"os":"ubuntu-24.04-arm","name":"Linux (aarch64)","tuple":"aarch64-linux","system":"aarch64-linux","timeout":340},{"os":"macos-15","name":"macOS (x86_64)","tuple":"x86_64-macos","system":"x86_64-darwin","timeout":240},{"os":"macos-15","name":"macOS (aarch64)","tuple":"aarch64-macos","system":"aarch64-darwin","timeout":240}]') }}
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && !inputs.full_matrix && '[{"os":"ubuntu-latest","name":"Linux (x86_64)","tuple":"x86_64-linux","system":"x86_64-linux","timeout":180}]' || '[{"os":"ubuntu-latest","name":"Linux (x86_64)","tuple":"x86_64-linux","system":"x86_64-linux","timeout":180},{"os":"ubuntu-24.04-arm","name":"Linux (aarch64)","tuple":"aarch64-linux","system":"aarch64-linux","timeout":340},{"os":"macos-15","name":"macOS (x86_64)","tuple":"x86_64-macos","system":"x86_64-darwin","timeout":240},{"os":"macos-15","name":"macOS (aarch64)","tuple":"aarch64-macos","system":"aarch64-darwin","timeout":240}]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6

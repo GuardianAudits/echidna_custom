@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 -- | The threads beside the workers of a campaign with other cores than Echidna's. They let
 -- hevm run what waits for it, and make the sequences of failed tests shorter. At the end
 -- of the campaign the workers help them.

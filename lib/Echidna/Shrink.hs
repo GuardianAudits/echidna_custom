@@ -1,4 +1,3 @@
-{-# OPTIONS_GHC -fspecialize-aggressively -fexpose-all-unfoldings #-}
 module Echidna.Shrink (shrinkTest, shrinkTestWith, removeReverts, replaceByNoCall, tidy) where
 
 import Control.Monad ((<=<))

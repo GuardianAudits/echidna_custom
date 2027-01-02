@@ -12,6 +12,8 @@ ghc-options:
   - -feager-blackholing
   # https://github.com/haskell/cabal/issues/4739
   - -optP-Wno-nonportable-include-path
+  - -fspecialize-aggressively
+  - -fexpose-all-unfoldings
   - -Wunused-packages
 
 dependencies:
@@ -190,6 +192,11 @@ tests:
       - time
       - vector
       - yaml
+    # the scheduler that the executables ship with. Spec.hs still runs one test after another
+    ghc-options:
+      - -threaded
+      - -rtsopts
+      - '"-with-rtsopts=-N2"'
     when:
         - condition: (os(linux) || os(windows)) && flag(static)
           ghc-options:

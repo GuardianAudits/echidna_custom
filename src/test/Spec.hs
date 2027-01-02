@@ -1,5 +1,9 @@
+import Control.Monad (when)
+import Data.Maybe (isNothing)
 import System.Directory (withCurrentDirectory)
+import System.Environment (lookupEnv, setEnv)
 import Test.Tasty (defaultMain, testGroup)
+
 import Tests.ABIv2 (abiv2Tests)
 import Tests.Assertion (assertionTests)
 import Tests.Atomic (atomicTests)
@@ -41,45 +45,51 @@ import Tests.Symbolic (symbolicTests)
 import Tests.Values (valuesTests)
 
 main :: IO ()
-main = withCurrentDirectory "./tests/solidity" . defaultMain $
-         testGroup "Echidna"
-           [ atomicTests
-           , hitCountTests
-           , corpusTests
-           , savedStateTests
-           , feedbackTests
-           , storedNumbersTests
-           , storedNumbersIntegrationTests
-           , configTests
-           , compilationTests
-           , seedTests
-           , shortenTests
-           , integrationTests
-           , valuesTests
-           , coreTests
-           , foundryWorkerTests
-           , literalTests
-           , coverageTests
-           , logicalCoverageTests
-           , sourceMappingTests
-           , abiv2Tests
-           , assertionTests
-           , overflowTests
-           , optimizationTests
-           , researchTests
-           , foundryTests
-           , dictionaryTests
-           , encodingJSONTests
-           , minimizeTests
-           , onchainTests
-           , mcpParseTests
-           , sampleTests
-           , foundryTestGenTests
-           , cheatTests
-           , engineTests
-           , clusterTests
-           , launchTests
-           , supervisionTests
-           , diagnosticsTests
-           , symbolicTests
-           ]
+main = withCurrentDirectory "./tests/solidity" $ do
+  -- Tasty takes as many threads as there are capabilities. But the tests share the working
+  -- directory with what the compiler writes there, and the signal handlers of the process, and
+  -- some measure time. So one after another, unless TASTY_NUM_THREADS or -j says otherwise
+  chosen <- lookupEnv "TASTY_NUM_THREADS"
+  when (isNothing chosen) $ setEnv "TASTY_NUM_THREADS" "1"
+  defaultMain $
+    testGroup "Echidna"
+      [ atomicTests
+      , hitCountTests
+      , corpusTests
+      , savedStateTests
+      , feedbackTests
+      , storedNumbersTests
+      , storedNumbersIntegrationTests
+      , configTests
+      , compilationTests
+      , seedTests
+      , shortenTests
+      , integrationTests
+      , valuesTests
+      , coreTests
+      , foundryWorkerTests
+      , literalTests
+      , coverageTests
+      , logicalCoverageTests
+      , sourceMappingTests
+      , abiv2Tests
+      , assertionTests
+      , overflowTests
+      , optimizationTests
+      , researchTests
+      , foundryTests
+      , dictionaryTests
+      , encodingJSONTests
+      , minimizeTests
+      , onchainTests
+      , mcpParseTests
+      , sampleTests
+      , foundryTestGenTests
+      , cheatTests
+      , engineTests
+      , clusterTests
+      , launchTests
+      , supervisionTests
+      , diagnosticsTests
+      , symbolicTests
+      ]
