@@ -413,8 +413,30 @@ two runs would differ:
 | `mcp` with `enabled: true` | somebody can change the campaign while it runs |
 | `rpcUrl` without `rpcBlock` | the chain goes on between two runs |
 
+Errors that nobody expected do not stop such a campaign either, whatever `maxUnexpectedErrors` says: how
+fast they come depends on the machine.
+
 Give a `seed`, or each run draws another one, and begin with the same corpus folder: a run also
 replays what the one before it left there.
+
+## Errors that nobody expected
+
+After some errors a campaign can go on: a call that hevm fails to run counts as reverted, and a
+failure that could not be made shorter keeps its sequence. Echidna counts them by their class. The log
+has the first three of each and then the 10th, the 100th and so on, the status line says
+`unexpected errors: 12`, and the report at the end `Unexpected errors: IOException (12)`.
+
+When many come in a short time something is broken, and the results would be worth little. So the
+campaign stops with a report and an error code:
+
+| Key | Default | |
+|---|---|---|
+| `maxUnexpectedErrors` | `50` | so many within the window stop the campaign. `0`: none do |
+| `unexpectedErrorWindow` | `60` | the window in seconds, from 1. It ends at the newest error, so errors that come now and then do not add up over the days |
+
+The window does not depend on how fast the suite is. In a fast one a single handler with which hevm
+always has an error can reach the limit, and so can the replay of an old corpus at the start. Look at
+the log first, and then set a higher number or `0`.
 
 ## Memory
 

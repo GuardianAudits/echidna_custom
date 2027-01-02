@@ -17,6 +17,7 @@ import Data.Primitive.PrimVar (newPrimVar)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Vector qualified as V
+import GHC.Clock (getMonotonicTimeNSec)
 import System.Console.ANSI (hNowSupportsANSI)
 import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
@@ -54,6 +55,7 @@ import Echidna.Types.Core (CoreKind(..), isDeep, isMedusish, kindsIn)
 import Echidna.Types.Corpus (emptyCorpus)
 import Echidna.Types.Coverage (hitCountBudgetFor, newCovSlot)
 import Echidna.Types.Coverage.Atomic (assertWordSize)
+import Echidna.Types.Errors (noErrors)
 import Echidna.Types.Random
 import Echidna.Types.SavedState (emptyPool)
 import Echidna.Types.Signature (ContractName, knownBzzrPrefixes)
@@ -217,7 +219,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
   coverageEdgePoints <- newPrimVar 0
   hitCountUsed <- newPrimVar 0
   hevmStopped <- newIORef 0
-  unexpectedErrors <- newIORef Map.empty
+  unexpectedErrors <- newIORef noErrors
   abortCampaign <- newIORef (const (pure ())) -- see 'Echidna.UI.campaign'
   foundBy <- if length (kindsIn cfg.campaignConf.cores) > 1 || any isMedusish cfg.campaignConf.cores then Just <$> newIORef [] else pure Nothing
   let hitCountBudget = hitCountBudgetFor cfg.campaignConf.hitCounts
@@ -266,7 +268,7 @@ mkEnv cfg buildOutput givenTests world slitherInfo = do
              , evm2
              , foundBy
              , hevmQueue = Nothing
-             , hevmStopped, rpcWaits, unexpectedErrors, abortCampaign
+             , hevmStopped, rpcWaits, unexpectedErrors, errorClock = getMonotonicTimeNSec, abortCampaign
              , cluster = Nothing
              , breakCollector = Nothing
              }

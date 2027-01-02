@@ -27,6 +27,11 @@ shrinkLimit: 5000
 #shrinkTimeout: how many seconds the sequences of failed tests can still get shorter once all
 #workers have stopped fuzzing, 0 or null for no limit
 shrinkTimeout: 120
+#maxUnexpectedErrors: so many errors that nobody expected within unexpectedErrorWindow seconds stop
+#the campaign. 0: none do, they are only in the log, the status line and the report at the end
+maxUnexpectedErrors: 50
+#unexpectedErrorWindow: in how many seconds that is, from 1. Errors further apart never add up
+unexpectedErrorWindow: 60
 #coverage controls coverage guided testing
 coverage: true
 #whether to save per-line coverage hit counts

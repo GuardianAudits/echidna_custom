@@ -249,6 +249,11 @@ data CampaignConf = CampaignConf
   , shrinkTimeout :: !(Maybe Int)
     -- ^ How many seconds the shortening can take once no worker fuzzes any more, see
     -- 'Echidna.Shorten.waitUntilDoneFor'. Nothing: until 'shrinkLimit'
+  , maxUnexpectedErrors :: !Int
+    -- ^ So many errors that nobody expected within 'unexpectedErrorWindow' end the campaign, see
+    -- 'Echidna.Errors.noteUnexpectedError'. Below 1: none do, they are only told and counted
+  , unexpectedErrorWindow :: !Int
+    -- ^ In seconds
   , deterministic      :: !Bool
     -- ^ Whether the same seed has to give the same campaign again: one worker, nothing beside
     -- it, and no rule that looks at a clock. The config reader sets what else follows from it
@@ -375,6 +380,12 @@ defaultShrinkLimit = 5000
 
 defaultShrinkTimeout :: Maybe Int
 defaultShrinkTimeout = Just 120
+
+defaultMaxUnexpectedErrors :: Int
+defaultMaxUnexpectedErrors = 50
+
+defaultUnexpectedErrorWindow :: Int
+defaultUnexpectedErrorWindow = 60
 
 -- | For 'deterministic' campaigns, in place of the 900 seconds of the others
 defaultDeterministicRefreshSeqs :: Int

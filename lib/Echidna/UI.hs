@@ -41,6 +41,7 @@ import Echidna.ABI
 import Echidna.Campaign (spawnListener)
 import Echidna.Cluster.Breaks (breakSummary)
 import Echidna.Cluster.Setup (clusterStatus)
+import Echidna.Errors (ppErrorCount)
 import Echidna.Evm2 (resetWorkerMachine)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, formatLogicalStatus)
 import Echidna.Output.Corpus (saveCorpusEvent)
@@ -843,6 +844,7 @@ statusLine env restarts states lastUpdateRef = do
 
   unsure <- length <$> unsureTests env
   rpcPart <- ppRpcWaits env
+  errorsPart <- ppErrorCount env
   troubles <- ppTroubles env states
 
   pure $ "tests: " <> show (length $ filter didFail tests) <> "/" <> show (length tests)
@@ -858,5 +860,6 @@ statusLine env restarts states lastUpdateRef = do
     <> clusterPart
     <> breaksPart
     <> rpcPart
+    <> errorsPart
     <> ppRestarts restarts
     <> troubles

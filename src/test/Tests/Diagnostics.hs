@@ -4,11 +4,13 @@ module Tests.Diagnostics (diagnosticsTests) where
 
 import Control.Concurrent.STM (TChan, atomically, modifyTVar', readTVarIO, tryReadTChan)
 import Control.Exception (AsyncException(..), ErrorCall(..), IOException, SomeException, throwIO, toException, try)
-import Control.Monad (forM, forM_)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Control.Monad (forM_)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Map.Strict qualified as Map
 import Data.Sequence ((|>))
+import Data.Word (Word64)
+import Data.Yaml qualified as Y
 import System.Directory (listDirectory)
 import System.FilePath (takeExtension)
 import System.IO.Temp (withSystemTempDirectory)
@@ -16,11 +18,13 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 import Common (emptyEnv, testConfig)
+import Echidna.Config (defaultConfig, parseConfig)
 import Echidna.Errors
 import Echidna.Evm2 (Evm2Error(..), newEvm2)
 import Echidna.Shorten (runWaiting)
-import Echidna.Types.Campaign (CampaignConf(..))
-import Echidna.Types.Config (EConfig(..), Env(..))
+import Echidna.Types.Campaign (CampaignConf(..), defaultMaxUnexpectedErrors)
+import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..))
+import Echidna.Types.Errors (ErrorState(..), noErrors)
 import Echidna.Types.HevmQueue (HevmQueue(..), newHevmQueue)
 import Echidna.Types.Worker (CampaignEvent(..))
 import Echidna.UI.Report (ppRpcWaits)
@@ -39,41 +43,91 @@ diagnosticsTests = testGroup "Diagnostics"
           classifyException (toException Evm2DeadMachine) @?= "Evm2Error"
 
       , testCase "they are counted by class, and together they reach the limit" $ do
-          counts <- newIORef mempty
-          answers <- forM [anError, toException Evm2DeadMachine, anError, anError] $ recordUnexpectedError counts 3
-          answers @?= [("ErrorCall", 1, False), ("Evm2Error", 2, False), ("ErrorCall", 3, True), ("ErrorCall", 4, True)]
-          readIORef counts >>= (@?= Map.fromList [("ErrorCall", 3), ("Evm2Error", 1)])
+          (env, reasons, _) <- withClock $ \conf -> conf { maxUnexpectedErrors = 3 }
+          forM_ [(anError, 0), (toException $ userError "another class", 0), (anError, 1), (anError, 2)] $ \(e, aborts) -> do
+            noteUnexpectedError env "a test" e
+            length <$> readIORef reasons >>= (@?= aborts)
+          errors <- readIORef env.unexpectedErrors
+          (errors.byClass, errors.total) @?= (Map.fromList [("ErrorCall", 3), ("IOException", 1)], 4)
 
       , testCase "the log has the first ones, and at the limit the campaign ends" $ do
-          env <- emptyEnv testConfig
+          (env, reasons, _) <- withClock id
           events <- subscribeEvents env
-          reasons <- newIORef []
-          writeIORef env.abortCampaign $ \why -> modifyIORef' reasons (why :)
-          forM_ [2 .. maxUnexpectedErrors] $ \_ -> noteUnexpectedError env "a test" anError
+          forM_ [2 .. defaultMaxUnexpectedErrors] $ \_ -> noteUnexpectedError env "a test" anError
           said <- drain events
           [ text | Failure text <- said ] @?=
             [ "a test (ErrorCall): first line", "a test (ErrorCall): first line", "a test (ErrorCall): first line"
             , "a test (ErrorCall): first line (10 times)" ]
           readIORef reasons >>= (@?= [])
-          -- this one and all that come later, and the caller goes on
-          forM_ [maxUnexpectedErrors, maxUnexpectedErrors + 1] $ \n -> do
+          -- this one and all that come right after it, and the caller goes on
+          forM_ [defaultMaxUnexpectedErrors, defaultMaxUnexpectedErrors + 1] $ \n -> do
             noteUnexpectedError env "a test" anError
             why <- take 1 <$> readIORef reasons
-            why @?= ["too many unexpected errors (" <> show n <> ", last: ErrorCall)"]
-          errorSummary env >>= (@?= [("ErrorCall", maxUnexpectedErrors + 1)])
+            why @?= ["too many unexpected errors (50 within 60 seconds, " <> show n <> " in all, last: ErrorCall)"]
+          errorSummary env >>= (@?= [("ErrorCall", defaultMaxUnexpectedErrors + 1)])
+
+      , testCase "errors that come now and then never end the campaign" $ do
+          (env, reasons, pass) <- withClock $ \conf -> conf { maxUnexpectedErrors = 5, unexpectedErrorWindow = 12 }
+          -- of five in a row the first is as old as the window when the last one comes
+          forM_ [1 .. 100 :: Int] $ \_ -> noteUnexpectedError env "a test" anError >> pass 3
+          readIORef reasons >>= (@?= [])
+          errors <- readIORef env.unexpectedErrors
+          -- only the times of the last ones are kept
+          (errors.total, length errors.recent) @?= (100, 5)
+          ppUnexpectedErrors env >>= (@?= ["Unexpected errors: ErrorCall (100)"])
+
+      , testCase "the same number in a short time ends it, whatever came before" $ do
+          (env, reasons, pass) <- withClock $ \conf -> conf { maxUnexpectedErrors = 5, unexpectedErrorWindow = 12 }
+          forM_ [1 .. 20 :: Int] $ \_ -> noteUnexpectedError env "a test" anError >> pass 12
+          -- four, and a fifth one second before the first of them is too old
+          forM_ [3, 3, 3, 2] $ \seconds -> noteUnexpectedError env "a test" anError >> pass seconds
+          readIORef reasons >>= (@?= [])
+          noteUnexpectedError env "a test" anError
+          readIORef reasons >>= (@?= ["too many unexpected errors (5 within 12 seconds, 25 in all, last: ErrorCall)"])
+
+      , testCase "maxUnexpectedErrors: 0 only tells and counts them" $
+          forM_ [0, -1] $ \maxUnexpectedErrors -> do
+            (env, reasons, _) <- withClock $ \conf -> conf { maxUnexpectedErrors }
+            events <- subscribeEvents env
+            forM_ [1 .. 120 :: Int] $ \_ -> noteUnexpectedError env "a test" anError
+            readIORef reasons >>= (@?= [])
+            said <- drain events
+            length [ () | Failure _ <- said ] @?= 5
+            length . (.recent) <$> readIORef env.unexpectedErrors >>= (@?= 0)
+            ppUnexpectedErrors env >>= (@?= ["Unexpected errors: ErrorCall (120)"])
+            ppErrorCount env >>= (@?= ", unexpected errors: 120")
+
+      , testCase "in a deterministic campaign the clock ends nothing" $ do
+          (env, reasons, _) <- withClock $ \conf -> conf { maxUnexpectedErrors = 5, deterministic = True }
+          forM_ [1 .. 20 :: Int] $ \_ -> noteUnexpectedError env "a test" anError
+          readIORef reasons >>= (@?= [])
+          errorSummary env >>= (@?= [("ErrorCall", 20)])
+
+      , testCase "the limit and the window in the config" $ do
+          let limits :: CampaignConf -> (Int, Int)
+              limits conf = (conf.maxUnexpectedErrors, conf.unexpectedErrorWindow)
+              limitsOf yaml = either (Left . show) (Right . limits . (.campaignConf)) (Y.decodeEither' yaml :: Either Y.ParseException EConfig)
+          forM_ [ ("", (50, 60)), ("maxUnexpectedErrors: 7", (7, 60)), ("unexpectedErrorWindow: 3600", (50, 3600))
+                , ("maxUnexpectedErrors: 0\nunexpectedErrorWindow: 1", (0, 1)), ("maxUnexpectedErrors: -1", (-1, 60)) ] $ \(yaml, wanted) ->
+            limitsOf yaml @?= Right wanted
+          forM_ ["unexpectedErrorWindow: 0", "unexpectedErrorWindow: -5"] $ \yaml -> case limitsOf yaml of
+            Left why -> assertBool why $ "unexpectedErrorWindow: a number of seconds from 1" `isInfixOf` why
+            Right other -> assertFailure $ "it was taken: " <> show other
+          file <- (.econfig.campaignConf) <$> parseConfig "basic/default.yaml"
+          limits file @?= limits defaultConfig.campaignConf
 
       , testCase "what ends a thread from outside goes on and is not counted" $ do
           env <- emptyEnv testConfig
           events <- subscribeEvents env
           try (noteUnexpectedError env "a test" $ toException ThreadKilled) >>= (@?= Left ThreadKilled)
-          readIORef env.unexpectedErrors >>= (@?= mempty)
+          readIORef env.unexpectedErrors >>= (@?= noErrors)
           length <$> drain events >>= (@?= 0)
 
       , testCase "an error of evm2 goes on to where a worker gets a new machine, and is not counted" $ do
           env <- emptyEnv testConfig
           events <- subscribeEvents env
           try (noteUnexpectedError env "a test" $ toException Evm2DeadMachine) >>= (@?= Left Evm2DeadMachine)
-          readIORef env.unexpectedErrors >>= (@?= mempty)
+          readIORef env.unexpectedErrors >>= (@?= noErrors)
           length <$> drain events >>= (@?= 0)
 
       , testCase "a thread that confirms failures goes on after both kinds of errors" $ do
@@ -102,7 +156,8 @@ diagnosticsTests = testGroup "Diagnostics"
       , testCase "the report has a line about them, if there were any" $ do
           env <- emptyEnv testConfig
           ppUnexpectedErrors env >>= (@?= [])
-          writeIORef env.unexpectedErrors $ Map.fromList [("ErrorCall", 1), ("Evm2Error", 2), ("IOException", 12)]
+          ppErrorCount env >>= (@?= "")
+          writeIORef env.unexpectedErrors noErrors { byClass = Map.fromList [("ErrorCall", 1), ("Evm2Error", 2), ("IOException", 12)], total = 15 }
           errorSummary env >>= (@?= [("IOException", 12), ("Evm2Error", 2), ("ErrorCall", 1)])
           ppUnexpectedErrors env >>= (@?= ["Unexpected errors: IOException (12), Evm2Error (2), ErrorCall (1)"])
       ]
@@ -135,6 +190,16 @@ diagnosticsTests = testGroup "Diagnostics"
   where
   anError :: SomeException
   anError = toException $ ErrorCall "first line\nsecond line"
+
+-- | A campaign without contracts with these settings, the reasons for which it was ended, the
+-- last one first, and what lets so many seconds pass. No test waits for a clock.
+withClock :: (CampaignConf -> CampaignConf) -> IO (Env, IORef [String], Word64 -> IO ())
+withClock change = do
+  env <- emptyEnv (testConfig { campaignConf = change testConfig.campaignConf } :: EConfig)
+  nowRef <- newIORef 1_000_000_000_000
+  reasons <- newIORef []
+  writeIORef env.abortCampaign $ \why -> modifyIORef' reasons (why :)
+  pure (env { errorClock = readIORef nowRef } :: Env, reasons, \seconds -> modifyIORef' nowRef (+ seconds * 1_000_000_000))
 
 -- | What is in this channel, without the times.
 drain :: TChan (time, CampaignEvent) -> IO [CampaignEvent]

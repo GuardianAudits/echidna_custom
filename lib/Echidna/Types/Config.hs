@@ -33,6 +33,7 @@ import Echidna.Types.Core (CoreKind(..), isMedusish)
 import Echidna.Types.SavedState (StartPool)
 import Echidna.Types.Corpus (Corpus, corpusSize)
 import Echidna.Types.Coverage (CoverageMap, CovSlot)
+import Echidna.Types.Errors (ErrorState)
 import Echidna.Types.Feedback (Strategy)
 import Echidna.Types.HevmQueue (HevmQueue)
 import Echidna.Types.InterWorker (Bus)
@@ -289,8 +290,10 @@ data Env = Env
   -- 'Echidna.Onchain.fetchWithFallbacks'. The call is not over then: its worker asks again
   -- until one answers.
   , rpcWaits :: IORef Int
-  -- | How many errors of each class nobody expected, see 'Echidna.Errors.noteUnexpectedError'.
-  , unexpectedErrors :: IORef (Map String Int)
+  -- | The errors that nobody expected, see 'Echidna.Errors.noteUnexpectedError'.
+  , unexpectedErrors :: IORef ErrorState
+  -- | The clock for these, in nanoseconds. It only goes up. Tests have one of their own.
+  , errorClock :: IO Word64
   -- | Ends the campaign for this reason: the first one counts, and the report at the end still
   -- comes. Any thread can call it. Written once, by 'Echidna.UI.campaign'; before, and where no
   -- campaign runs, it does nothing.

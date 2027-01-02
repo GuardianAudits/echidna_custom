@@ -185,6 +185,9 @@ instance FromJSON EConfigWithUsage where
         givenFeedback <- v ..:? "feedback" >>= lift . maybe
           (pure $ feedbackFromLegacy contractInteractions fairCorpus) (parseFeedbackWith contractInteractions fairCorpus)
         shrinkTimeout <- shrinkTimeoutParser
+        maxUnexpectedErrors <- v ..:? "maxUnexpectedErrors" ..!= defaultMaxUnexpectedErrors
+        unexpectedErrorWindow <- v ..:? "unexpectedErrorWindow" ..!= defaultUnexpectedErrorWindow
+        when (unexpectedErrorWindow < 1) $ fail "unexpectedErrorWindow: a number of seconds from 1. To never stop, set maxUnexpectedErrors: 0"
         let -- whole runs in Rust are taken when they are faster, which is measured with a clock
             foundryRuns = if deterministic && givenFoundryRuns == WholeRuns then StepByStep else givenFoundryRuns
             feedback
@@ -250,6 +253,8 @@ instance FromJSON EConfigWithUsage where
           , feedback = feedback
           , explicitMutConsts = isJust givenMutConsts
           , shrinkTimeout = shrinkTimeout
+          , maxUnexpectedErrors = maxUnexpectedErrors
+          , unexpectedErrorWindow = unexpectedErrorWindow
           , deterministic = deterministic
           }
         where

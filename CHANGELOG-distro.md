@@ -7,8 +7,14 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 
 ## Unreleased
 
+### Added
+
+* `maxUnexpectedErrors` (default `50`) and `unexpectedErrorWindow` (default `60` seconds) in the config: so many errors that nobody expected within that time stop the campaign. `maxUnexpectedErrors: 0` never does. See [docs/cores.md](docs/cores.md)
+* The status line has the number of errors that nobody expected, if there were any
+
 ### Changed
 
+* A long campaign no longer stops after 100 unexpected errors in all, only when many come in a short time. With `deterministic: true` they never stop it
 * The GHC flags `-fspecialize-aggressively` and `-fexpose-all-unfoldings` are global again, as before 5.0. Setting them only in single modules saved no build time in the measurements, and the list of modules had to be kept right by hand
 * The test suite is built with `-threaded` and runs on two capabilities, as the programs do on theirs. One test still runs after another
 * The release workflow has the input `full_matrix`, which builds all four platforms without a tag
