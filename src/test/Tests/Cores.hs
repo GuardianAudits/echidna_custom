@@ -62,6 +62,7 @@ import Echidna.Transaction (changeTx, genTx)
 import Echidna.Types (ExecException(..))
 import Echidna.Types.Agent (runAgent)
 import Echidna.Types.Campaign (CampaignConf(..), WorkerState(..), initialWorkerState)
+import Echidna.Types.Feedback (feedbackFromLegacy)
 import Echidna.Types.Config (EConfig(..), EConfigWithUsage(..), Env(..), corpusFor)
 import Echidna.Types.Cluster (ClusterConf(..), SequenceOrigin(..))
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), HowMany(..), Keep(..), NewRule(..), Rules(..), ValueRule(..), coreOf, rulesOf, splitAmong, switches, switchesOff)
@@ -80,9 +81,11 @@ coreTests :: TestTree
 coreTests = testGroup "Kinds of workers"
   [ testCase "without a cores line the calls of a seed stay the same" $
       withSolcVersion (Just (>= solcV (0,8,25))) $ do
-        let recorded = 0x8d2245ef22006774bbcb4ba6dde47dd85d845827e44f0cdba961c0e9b15cbb9a
-        fingerprint Hevm >>= assertEqual "hevm" recorded
-        when Evm2.available $ fingerprint FastEvm >>= assertEqual "evm2" recorded
+        let recorded = 0x837b5e5fff7b4132f7655e8c63b2d8fae7be908d60c9f9316df13e01f8305cc
+        hevm <- fingerprint Hevm
+        -- first whether the engines agree: only then another number can be the one to record
+        when Evm2.available $ fingerprint FastEvm >>= assertEqual "evm2 does not do the same as hevm" hevm
+        assertEqual "not what was recorded" recorded hevm
   , testCase "cores and switchesOff in a config file" $ do
       map (coreOf []) [0 .. 3] @?= [Echidna, Echidna, Echidna, Echidna]
       map (coreOf defaultConfig.campaignConf.cores) [0 .. 3] @?= [EchidnaDeep, MedusishDeep, Foundry, EchidnaDeep]
@@ -1037,7 +1040,11 @@ fingerprint engine = do
   conf = overrideQuiet defaultConfig
     { solConf = defaultConfig.solConf { testMode = "assertion", disableSlither = True }
     , campaignConf = defaultConfig.campaignConf
-      { engine, seed = Just 7, seqLen = 20, testLimit = 300 * 21, shrinkLimit = 0 }
+        -- a single plain Echidna worker with evm2-only feedback off, so both engines take the
+        -- same calls and keep their sequences in 'corpusRef'
+      { cores = [], workers = Just 1, activeContracts = False, contractInteractions = False
+      , smallSteps = False, knownAddresses = False, feedback = feedbackFromLegacy False False
+      , engine, seed = Just 7, seqLen = 20, testLimit = 300 * 21, shrinkLimit = 0 }
     }
 
 -- | The states of the pool
