@@ -12,6 +12,7 @@ Echidna. Everything is described in [docs/cluster.md](docs/cluster.md).
 * The GHC flags `-fspecialize-aggressively` and `-fexpose-all-unfoldings` are global again, as before 5.0. Setting them only in single modules saved no build time in the measurements, and the list of modules had to be kept right by hand
 * The test suite is built with `-threaded` and runs on two capabilities, as the programs do on theirs. One test still runs after another
 * The release workflow has the input `full_matrix`, which builds all four platforms without a tag
+* Every change of a test wakes the threads that wait for something to confirm or shorten. They no longer look again every 2 seconds. They still do after 30, and what such a look finds counts as an unexpected error, `MissedWake`
 
 ## 5.0
 

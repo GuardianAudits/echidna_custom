@@ -12,6 +12,8 @@ module Echidna.HevmQueue
   , hasWaiting
   , bumpWake
   , bumpWakeIO
+  , modifyTestRef
+  , modifyTestRefs
   , noteWaiting
   , waitingFolder
   ) where
@@ -22,7 +24,7 @@ import Control.Monad (forM_, unless, when)
 import Data.Aeson (encodeFile)
 import Data.Either (isRight)
 import Data.Hashable (hash)
-import Data.IORef (IORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', readIORef)
 import Data.List (find)
 import Data.Maybe (isJust, isNothing)
 import Data.Sequence ((|>))
@@ -134,6 +136,18 @@ bumpWake queue = modifyTVar' queue.wake (+ 1)
 
 bumpWakeIO :: Env -> IO ()
 bumpWakeIO env = forM_ env.hevmQueue $ atomically . bumpWake
+
+-- | Change a test, and let the threads that wait look again. The tests are no 'TVar's, so those
+-- would not see it else. Whoever changes a test of a campaign does it with this or with
+-- 'modifyTestRefs', also where no other thread waits for that test today.
+modifyTestRef :: Env -> IORef EchidnaTest -> (EchidnaTest -> (EchidnaTest, a)) -> IO a
+modifyTestRef env ref change = atomicModifyIORef' ref change `finally` bumpWakeIO env
+
+-- | The same for all tests, in their order. The last argument writes down what came of it, and
+-- only after that the others look: they must not see the tests without it.
+modifyTestRefs :: Env -> (EchidnaTest -> (EchidnaTest, a)) -> ([a] -> IO b) -> IO b
+modifyTestRefs env change note =
+  (traverse (`atomicModifyIORef'` change) env.testRefs >>= note) `finally` bumpWakeIO env
 
 -- | At the end, or when the program is stopped: say where the failures are that hevm has not seen.
 noteWaiting :: Env -> IO ()

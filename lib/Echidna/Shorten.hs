@@ -16,6 +16,7 @@ module Echidna.Shorten
   , releaseTest
   , withClaim
   , replaceUnfinished
+  , MissedWake(..)
   , firstStage
   , candidate
   ) where
@@ -23,7 +24,7 @@ module Echidna.Shorten
 import Control.Concurrent (forkIO, killThread, newMVar, threadDelay)
 import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Concurrent.STM
-import Control.Monad (foldM, forM, forM_, forever, unless, void, when)
+import Control.Monad (foldM, forM, forM_, forever, unless, when)
 import Control.Monad.Random.Strict (runRandT)
 import Control.Monad.Reader (liftIO, runReaderT)
 import Data.Hashable (hash)
@@ -37,13 +38,13 @@ import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Random (mkStdGen)
 import System.Timeout (timeout)
-import UnliftIO.Exception (SomeException, bracket, bracket_, finally, fromException, mask, onException, tryAny)
+import UnliftIO.Exception (Exception(..), SomeException, bracket, bracket_, finally, mask, onException, tryAny)
 
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.Errors (noteUnexpectedError)
 import Echidna.Evm2 (Evm2Error, dropMachine)
-import Echidna.HevmQueue (bumpWake, hasWaiting, isShortenedLater)
+import Echidna.HevmQueue (bumpWake, hasWaiting, isShortenedLater, modifyTestRef, modifyTestRefs)
 import Echidna.Minimize.Replay (execFast, newQueriesWithFFI, privateEnv)
 import Echidna.Onchain (showError)
 import Echidna.Shrink (removeReverts, replaceByNoCall, shrinkTestWith, tidy)
@@ -78,28 +79,49 @@ withThreads env0 vm
   work env queue shortens = forever $ do
     seen <- readTVarIO queue.wake
     did <- workOnce shortens env vm queue
-    unless did $ waitForWork shortens queue seen
+    unless did $ do
+      tripped <- waitForWork shortens queue seen
+      when tripped $ checkTripwire env queue seen $ canShorten env queue
 
--- | Run an STM wait with a bounded fallback timer, portable across threaded and non-threaded RTS.
-withFallbackDelay :: Int -> (TVar Bool -> IO a) -> IO a
-withFallbackDelay micros act = do
+-- | Wait until this says that there is news. 'True' when there was none for 'tripwireMicros'. The
+-- timer is a thread, because 'registerDelay' needs the threaded RTS. It ends with the wait.
+waitOrTrip :: HevmQueue -> STM Bool -> IO Bool
+waitOrTrip queue news = do
   timed <- newTVarIO False
-  bracket (forkIO (threadDelay micros >> atomically (writeTVar timed True))) killThread (const $ act timed)
+  bracket (forkIO $ threadDelay queue.tripwireMicros >> atomically (writeTVar timed True)) killThread $ \_ ->
+    atomically $ news >>= \case
+      True -> pure False
+      False -> True <$ (readTVar timed >>= check)
 
 -- | Wait until something waits for hevm. A thread that shortens also goes on when 'wake' is
 -- not this number any more. It has to be read before the thread looks for work: what comes
--- while it looks is not missed then.
-waitForWork :: Bool -> HevmQueue -> Word64 -> IO ()
+-- while it looks is not missed then. 'True' when only the time was up, see 'checkTripwire'.
+waitForWork :: Bool -> HevmQueue -> Word64 -> IO Bool
 waitForWork shortens queue seen
-  | not shortens = atomically $ do
-      nothing <- null <$> readTVar queue.waiting
-      when nothing retry
-  | otherwise = withFallbackDelay 2_000_000 $ \fallback -> atomically $ do
-      nothing <- null <$> readTVar queue.waiting
-      when nothing $ do
-        asBefore <- (== seen) <$> readTVar queue.wake
-        timed <- readTVar fallback
-        when (asBefore && not timed) retry
+  -- 'waiting' tells all that this thread has to know
+  | not shortens = atomically $ False <$ (readTVar queue.waiting >>= check . not . null)
+  | otherwise = waitOrTrip queue $ do
+      some <- not . null <$> readTVar queue.waiting
+      now <- readTVar queue.wake
+      pure $ some || now /= seen
+
+-- | Something that ends a wait changed, and 'wake' did not go up: a mistake in Echidna.
+data MissedWake = MissedWake
+  deriving (Eq, Show)
+
+instance Exception MissedWake where
+  displayException MissedWake = "a thread waited for a change that nobody told it"
+
+-- | For a thread that waited until the time was up, with the number of 'wake' from before its last
+-- look: count a mistake if this says that there is something to do now. Whoever makes a change
+-- lets 'wake' go up after it, so the number is read last.
+checkTripwire :: Env -> HevmQueue -> Word64 -> IO Bool -> IO ()
+checkTripwire env queue seen look = do
+  found <- look
+  now <- readTVarIO queue.wake
+  when (found && now == seen) $ do
+    atomically $ modifyTVar' queue.tripwires (+ 1)
+    noteUnexpectedError env "shorten wake tripwire" $ toException MissedWake
 
 -- | Let hevm run the next thing that waits for it. When nothing does, make one attempt to
 -- shorten a sequence, if this thread does that. 'False' when there was nothing to do.
@@ -227,19 +249,26 @@ waitUntilDoneFor workerId limit campaignEnv vm = do
              if | left /= 0 -> do
                     did <- beforeDeadline deadline $ shortenOne env vm queue
                     -- other threads have what is left
-                    when (did == Just False) $ void $ beforeDeadline deadline $ waitForNews env queue seen lastOnes
+                    when (did == Just False) $ do
+                      tripped <- beforeDeadline deadline $ waitForNews env queue seen lastOnes
+                      when (tripped == Just True) $ checkTripwire env queue seen $ canGoOn env queue
                     help env queue ownDeadline
                 | lastOnes -> stop env queue
                 | otherwise -> summarise env
 
   -- until something waits for hevm, 'wake' goes up, or the last worker stops fuzzing: then
-  -- there is another deadline
-  waitForNews env queue seen lastOnes = withFallbackDelay 2_000_000 $ \fallback -> atomically $ do
-    nothing <- null <$> readTVar queue.waiting
+  -- there is another deadline. 'True' when only the time was up
+  waitForNews env queue seen lastOnes = waitOrTrip queue $ do
+    some <- not . null <$> readTVar queue.waiting
     now <- readTVar queue.wake
     allStopped <- allFinished env queue
-    timed <- readTVar fallback
-    when (nothing && now == seen && allStopped == lastOnes && not timed) retry
+    pure $ some || now /= seen || allStopped /= lastOnes
+
+  -- whether 'help' would do anything else now than wait
+  canGoOn env queue = do
+    done <- allDone env
+    reached <- any (.timedOut) <$> recordedSummary env
+    if done || reached then pure True else canShorten env queue
 
   -- other threads can still be at a failure, and the campaign must not end before them
   stop env queue = confirmAll env queue >> stopShortening env queue
@@ -301,24 +330,26 @@ unfinishedTests env = do
 -- When all sequences were short already, there is nothing to report about it.
 stopShortening :: Env -> HevmQueue -> IO ShrinkSummary
 stopShortening env queue = do
-  cut <- fmap catMaybes $ forM (zip [0 ..] env.testRefs) $ \(place, ref) ->
-    atomicModifyIORef' ref $ \test -> case test.state of
-      Large tries -> (test { state = Solved } :: EchidnaTest, if hasTriesLeft env tries then Just place else Nothing)
-      _ -> (test, Nothing)
-  failed <- length . filter didFail <$> traverse readIORef env.testRefs
-  -- by their places: an echidna worker that is just shrinking its test opens it again,
-  -- and then it is cut a second time
-  lost <- atomicModifyIORef' queue.cutShort $ \before -> let now = before <> Set.fromList cut in (now, Set.size now)
-  when (lost > 0) $ atomicModifyIORef' queue.shrinkSummary $ \before ->
-    -- another worker may have been faster with higher numbers
-    let now = case before of
-          Nothing -> summary failed lost
-          Just other -> summary (max failed other.total) (max lost (other.total - other.shortened))
-    in (Just now, ())
-  -- now the others can see that it is over, and how it ended
-  atomically $ bumpWake queue
+  -- the others wake up after all of this: then they see that it is over, and how it ended
+  modifyTestRefs env close $ \hadTriesLeft -> do
+    failed <- length . filter didFail <$> traverse readIORef env.testRefs
+    -- by their places: an echidna worker that is just shrinking its test opens it again,
+    -- and then it is cut a second time
+    let cut = Set.fromList [ place | (place, True) <- zip [0 ..] hadTriesLeft ]
+    lost <- atomicModifyIORef' queue.cutShort $ \before -> let now = before <> cut in (now, Set.size now)
+    when (lost > 0) $ atomicModifyIORef' queue.shrinkSummary $ \before ->
+      -- another worker may have been faster with higher numbers
+      let now = case before of
+            Nothing -> summary failed lost
+            Just other -> summary (max failed other.total) (max lost (other.total - other.shortened))
+      in (Just now, ())
   summarise env
-  where summary total lost = ShrinkSummary { shortened = total - lost, total, timedOut = True }
+  where
+  close :: EchidnaTest -> (EchidnaTest, Bool)
+  close test = case test.state of
+    Large tries -> (test { state = Solved } :: EchidnaTest, hasTriesLeft env tries)
+    _ -> (test, False)
+  summary total lost = ShrinkSummary { shortened = total - lost, total, timedOut = True }
 
 -- | The failed tests whose sequences can still get shorter, with their places.
 toShorten :: Env -> IO [(Int, IORef EchidnaTest, EchidnaTest, Int)]
@@ -327,6 +358,13 @@ toShorten env = fmap catMaybes $ forM (zip [0 ..] env.testRefs) $ \(place, ref) 
   pure $ case test.state of
     Large tries | hasTriesLeft env tries, isShortenedLater env test -> Just (place, ref, test, tries)
     _ -> Nothing
+
+-- | Whether 'shortenOne' would find a test that no other thread has.
+canShorten :: Env -> HevmQueue -> IO Bool
+canShorten env queue = do
+  tests <- toShorten env
+  taken <- readTVarIO queue.claimed
+  pure $ or [ place `Set.notMember` taken | (place, _, _, _) <- tests ]
 
 hasTriesLeft :: Env -> Int -> Bool
 hasTriesLeft env tries = tries < env.cfg.campaignConf.shrinkLimit
@@ -353,8 +391,8 @@ withClaim queue places = bracket (claimTest queue places) (mapM_ (releaseTest qu
 
 -- | Change a failed test, unless its sequence is final. An attempt can end after the
 -- deadline, and must not open again what 'stopShortening' has closed.
-replaceUnfinished :: IORef EchidnaTest -> EchidnaTest -> IO ()
-replaceUnfinished ref after = atomicModifyIORef' ref $ \now -> case now.state of
+replaceUnfinished :: Env -> IORef EchidnaTest -> EchidnaTest -> IO ()
+replaceUnfinished env ref after = modifyTestRef env ref $ \now -> case now.state of
   Large _ | now.workerId == after.workerId -> (after, ())
   _ -> (now, ())
 
@@ -385,17 +423,17 @@ shortenOne env vm queue = do
         -- hevm looks at it when the big steps are done, and at the end
         if ends || next.stage == AtRandom && now.stage /= AtRandom
           then settle ref test next (if ends then Solved else Large (tries + 1))
-          else replaceUnfinished ref (test { state = Large (tries + 1) } :: EchidnaTest)
+          else replaceUnfinished env ref (test { state = Large (tries + 1) } :: EchidnaTest)
         when ends $ changeShortening $ Map.delete place
   -- other threads change the places of other tests at the same time
   changeShortening change = atomicModifyIORef' queue.shortening $ \before -> (change before, ())
-  finish ref test = replaceUnfinished ref (test { state = Solved } :: EchidnaTest)
+  finish ref test = replaceUnfinished env ref (test { state = Solved } :: EchidnaTest)
   settle ref test next state
-    | next.txs == test.reproducer = replaceUnfinished ref (test { state } :: EchidnaTest)
+    | next.txs == test.reproducer = replaceUnfinished env ref (test { state } :: EchidnaTest)
     | otherwise = do
         (hevm, answer) <- withHevmSlot queue $ askHevm env vm next.txs $ \end -> (end,) <$> checkETest test end
         case answer of
-          Right (end, (value@(BoolValue False), vm')) -> replaceUnfinished ref (test
+          Right (end, (value@(BoolValue False), vm')) -> replaceUnfinished env ref (test
             { state, reproducer = next.txs, value, vm = Just (compactVMForReport end), result = getResultFromVM vm' } :: EchidnaTest)
           _ -> do
             finish ref test

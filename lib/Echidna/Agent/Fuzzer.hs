@@ -50,7 +50,7 @@ import Echidna.FoundryRuns (foundryRun, foundryTurn, noteNumbers)
 import Echidna.UI.Report (ppTx)
 import Echidna.Mutator.Corpus (getCorpusMutationWith, seqMutatorsStateless, seqMutatorsStateful, seqMutatorsStatefulActive, fromConsts)
 import Echidna.Mutator.Medusish (Slot(..), inNewBlock, medusishBaseActive, medusishBaseWith)
-import Echidna.HevmQueue (isShortenedLater, noteWaiting)
+import Echidna.HevmQueue (isShortenedLater, modifyTestRefs, noteWaiting)
 import Echidna.Shorten (allFuzzersDone, markWorkerFinished, waitUntilDoneFor)
 import Echidna.Shrink (shrinkTest)
 import Echidna.Transaction (changeTx, genTx, genTxFromPrototype)
@@ -212,8 +212,7 @@ fuzzerLoop foundry callback vm testLimit helps bus = do
     checkMessages
 
     env <- ask
-    let testRefs = env.testRefs
-    tests <- liftIO $ traverse readIORef testRefs
+    tests <- liftIO $ traverse readIORef env.testRefs
     CampaignConf{stopOnFail, shrinkLimit} <- asks (.cfg.campaignConf)
     ncalls <- gets (.ncalls)
     workerId <- gets (.workerId)
@@ -247,8 +246,7 @@ fuzzerLoop foundry callback vm testLimit helps bus = do
        -- NOTE: this is a hack which forces shrinking of optimization tests
        -- after test limit is reached
        | ncalls >= testLimit && any (\t -> isOpen t && isOptimizationTest t) tests -> do
-         liftIO $ forM_ testRefs $ \testRef ->
-            atomicModifyIORef' testRef (\test -> (closeOptimizationTest test, ()))
+         liftIO $ modifyTestRefs env (\test -> (closeOptimizationTest test, ())) (const $ pure ())
          callback >> run lastSyncedRef
 
        -- no more work to do, means we reached the test limit, exit

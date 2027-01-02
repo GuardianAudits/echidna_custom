@@ -42,8 +42,19 @@ data HevmQueue = HevmQueue
   , wake :: TVar Word64
     -- ^ Goes up with everything that can give a waiting thread something to do, or end its
     -- wait: the tests are no 'TVar's. Who finds nothing to do waits until this is another
-    -- number than before it looked, see 'Echidna.HevmQueue.bumpWake'
+    -- number than before it looked, see 'Echidna.HevmQueue.bumpWake'. Tests change only by
+    -- 'Echidna.HevmQueue.modifyTestRef' and 'Echidna.HevmQueue.modifyTestRefs', which do that
+  , tripwireMicros :: Int
+    -- ^ After so many microseconds who waits looks again without 'wake', see 'fallbackTripwireMicros'
+  , tripwires :: TVar Int
+    -- ^ How often such a look found something that 'wake' had not told. Each time is a mistake
+    -- in Echidna: something changed without 'Echidna.HevmQueue.bumpWake'
   }
+
+-- | Half a minute. Nothing should ever depend on it: without it a forgotten
+-- 'Echidna.HevmQueue.bumpWake' could hold up the end of a campaign for good.
+fallbackTripwireMicros :: Int
+fallbackTripwireMicros = 30_000_000
 
 -- | How many of the failed tests have a sequence with which the shortening was done.
 data ShrinkSummary = ShrinkSummary
@@ -83,9 +94,10 @@ newHevmQueue = do
   campaignDeadline <- newTVarIO Nothing
   hevmSlots <- newQSem 2
   wake <- newTVarIO 0
+  tripwires <- newTVarIO 0
   pure HevmQueue
     { waiting, underWay, confirming, unsure, shortening, claimed, cutShort, shrinkSummary
-    , finished, campaignDeadline, hevmSlots, wake }
+    , finished, campaignDeadline, hevmSlots, wake, tripwireMicros = fallbackTripwireMicros, tripwires }
 
 -- | A failing sequence that is being made shorter. evm2 says that it still fails.
 data Shortening = Shortening

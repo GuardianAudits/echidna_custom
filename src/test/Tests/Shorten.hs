@@ -8,6 +8,7 @@ import Control.Concurrent.STM (atomically, dupTChan, modifyTVar', readTVarIO)
 import Control.Exception (ErrorCall(..), throwIO, try)
 import Control.Monad (forM, forM_, replicateM, replicateM_, void, when)
 import Control.Monad.Reader (runReaderT)
+import Control.Monad.State.Strict (evalStateT)
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
@@ -26,20 +27,23 @@ import EVM.ABI (AbiType(..), AbiValue(..))
 import EVM.Types (VM, VMType(Concrete))
 
 import Echidna.ABI (emptyDict)
+import Echidna.Errors (errorSummary)
 import Echidna.Evm2 (countNote, newEvm2, noteCause)
 import Echidna.Evm2.Foreign qualified as Evm2
+import Echidna.Execution (updateTests)
+import Echidna.HevmQueue (modifyTestRef, modifyTestRefs)
 import Echidna.Output.JSON (encodeCampaign)
 import Echidna.Shorten
   ( allFuzzersDone, claimTest, markWorkerFinished, releaseTest, replaceUnfinished, runWaiting, waitUntilDoneFor
   , waitUntilDoneWith, withClaim )
-import Echidna.Types.Campaign (CampaignConf(..))
+import Echidna.Types.Campaign (CampaignConf(..), initialWorkerState)
 import Echidna.Types.Config (Env(..), EConfig(..), OperationMode(..), OutputFormat(..), UIConf(..))
 import Echidna.Types.Core (CoreKind(..))
 import Echidna.Types.Engine (Engine(..))
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.HevmQueue (HevmQueue(..), ShrinkSummary(..), Unsure(..), newHevmQueue)
 import Echidna.Types.Solidity (SolConf(..))
-import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..))
+import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail)
 import Echidna.Types.Tx (Tx(..), TxCall(..), basicTx)
 import Echidna.UI (ui)
 import Echidna.UI.Report (countUnconfirmed, ppPendingHevm, ppShortened, ppUnconfirmed)
@@ -87,7 +91,7 @@ shortenTests = testGroup "Shortening at the end of a campaign"
       test <- readIORef ref
       (test.state, test.reproducer) @?= (Solved, calls)
       -- what that thread finds after it is too late
-      replaceUnfinished ref (test { state = Large 1, reproducer = [] } :: EchidnaTest)
+      replaceUnfinished env ref (test { state = Large 1, reproducer = [] } :: EchidnaTest)
       late <- readIORef ref
       (late.state, late.reproducer) @?= (Solved, calls)
       -- an echidna worker can open its test again: it counts once, and nobody waits again
@@ -172,6 +176,46 @@ shortenTests = testGroup "Shortening at the end of a campaign"
       -- a look every 100 ms would come some 80 ms later, each time. The fastest counts: a busy
       -- machine can hold up one of them
       assertBool ("it took " <> show took <> " ms") $ minimum took < 50
+      readTVarIO queue.tripwires >>= (@?= 0)
+  , testCase "every way to change a test wakes those that wait" $ do
+      (env, vm, queue, ref, _) <- withFailure
+      failed <- readIORef ref
+      let places = [0 .. length env.testRefs - 1]
+          done = failed { state = Solved } :: EchidnaTest
+          changes =
+            [ ("modifyTestRef", modifyTestRef env ref (const (done, ())))
+            , ("modifyTestRefs", modifyTestRefs env (\test -> (if didFail test then done else test, ())) (const $ pure ()))
+            , ("replaceUnfinished", replaceUnfinished env ref done)
+              -- what echidna and symbolic workers do
+            , ("updateTests", runReaderT (evalStateT (updateTests $ \test -> pure $ if didFail test then Just done else Nothing) initialWorkerState) env) ]
+      -- nobody gives these back: only the change itself can tell that the test is done
+      forM_ places $ \place -> claimTest queue [place] >>= (@?= Just place)
+      forM_ changes $ \(name, change) -> do
+        writeIORef ref failed
+        withAsync (waitUntilDoneWith Nothing env vm) $ \helper -> do
+          threadDelay 100_000
+          isNothing <$> poll helper >>= assertBool (name <> ": it did not wait")
+          change
+          (seconds, summary) <- inTime $ wait helper
+          assertBool (name <> ": it took " <> show seconds <> " seconds") $ seconds < 20
+          summary @?= ShrinkSummary { shortened = 1, total = 1, timedOut = False }
+      readTVarIO queue.tripwires >>= (@?= 0)
+      errorSummary env >>= (@?= [])
+  , testCase "a change that nobody is told of ends the wait later, and counts as a mistake" $ do
+      (env0, vm, queue, ref, _) <- withFailure
+      let env = env0 { hevmQueue = Just queue { tripwireMicros = 300_000 } } :: Env
+      failed <- readIORef ref
+      forM_ [0 .. length env.testRefs - 1] $ \place -> claimTest queue [place] >>= (@?= Just place)
+      withAsync (waitUntilDoneWith Nothing env vm) $ \helper -> do
+        -- more than one look, which finds nothing and is no mistake
+        threadDelay 1_000_000
+        isNothing <$> poll helper >>= assertBool "it did not wait"
+        readTVarIO queue.tripwires >>= (@?= 0)
+        writeIORef ref (failed { state = Solved } :: EchidnaTest)
+        (_, summary) <- inTime $ wait helper
+        summary @?= ShrinkSummary { shortened = 1, total = 1, timedOut = False }
+      readTVarIO queue.tripwires >>= (@?= 1)
+      errorSummary env >>= (@?= [("MissedWake", 1)])
   , testCase "hevm runs no more than two at once" $ do
       (env, vm, queue, _, _) <- withFailureIn Hevm $ \conf -> conf { workers = Just 4, shrinkLimit = 0 }
       runningRef <- newIORef (0 :: Int)
@@ -204,7 +248,7 @@ shortenTests = testGroup "Shortening at the end of a campaign"
       test.state @?= Solved
       [ name | Tx { call = SolCall (name, _) } <- test.reproducer ] @?= ["first", "second", "third", "fourth"]
       readTVarIO queue.claimed >>= (@?= mempty)
-      readTVarIO queue.underWay >>= (@?= 0)
+      traverse readTVarIO [queue.underWay, queue.tripwires] >>= (@?= [0, 0])
   , testCase "each of them has a machine of its own" $ when Evm2.available $ do
       (env, vm, _, ref, _) <- withFailureIn FastEvm id
       void $ inTime $ concurrently (waitUntilDoneWith (Just 100) env vm) (waitUntilDoneWith (Just 100) env vm)

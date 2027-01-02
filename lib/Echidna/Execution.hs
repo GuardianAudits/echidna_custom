@@ -53,7 +53,7 @@ import Echidna.Feedback
   ( SequenceOutcome(..), applyBreakAndRefresh, applyCrossShare, computeShareWeight, extractCallAddrs, leaveDiverseFrontierStart
   , leaveStart, leaveStartWith, maxInteractionsPerFn, maxSeenInteractions, stepInteraction )
 import Echidna.FoundBy (noteFound, stillLooks)
-import Echidna.HevmQueue (bumpWakeIO, goesBeside, later, testsWithSecond, unsureTests)
+import Echidna.HevmQueue (goesBeside, later, modifyTestRef, testsWithSecond, unsureTests)
 import Echidna.LogicalCoverage (updateLogicalCoverage)
 import Echidna.Minimize.Replay (compactVM)
 import Echidna.Types.Campaign
@@ -1001,8 +1001,8 @@ forTests f = do
 -- the worker read it. That can be long ago: it may have asked hevm in between.
 -- So a failure belongs to the first worker that found it, and only that one
 -- shrinks it. 'False' when nothing was written.
-replaceTest :: IORef EchidnaTest -> EchidnaTest -> EchidnaTest -> IO Bool
-replaceTest testRef before after = atomicModifyIORef' testRef $ \now ->
+replaceTest :: Env -> IORef EchidnaTest -> EchidnaTest -> EchidnaTest -> IO Bool
+replaceTest env testRef before after = modifyTestRef env testRef $ \now ->
   if stillMine now then (after, True) else (now, False)
   where
   stillMine now
@@ -1017,8 +1017,10 @@ updateTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
   => (EchidnaTest -> m (Maybe EchidnaTest))
   -> m ()
-updateTests f = void $ forTests $ \testRef test ->
-  f test >>= mapM_ (liftIO . replaceTest testRef test)
+updateTests f = do
+  env <- ask
+  void $ forTests $ \testRef test ->
+    f test >>= mapM_ (liftIO . replaceTest env testRef test)
 
 findFailedTests
   :: (MonadIO m, MonadReader Env m, MonadState WorkerState m)
@@ -1103,11 +1105,12 @@ recordAnswer
   -> VM Concrete -- ^ VM after the check
   -> m Bool
 recordAnswer reproducer testRef test vm testValue vm' = do
+  env <- ask
   foundHow <- gets (.nowRunning)
   let
     result = getResultFromVM vm'
     record test' tell = do
-      first <- liftIO $ replaceTest testRef test test'
+      first <- liftIO $ replaceTest env testRef test test'
       first <$ when first tell
   case testValue of
     BoolValue False -> do
@@ -1120,7 +1123,6 @@ recordAnswer reproducer testRef test vm testValue vm' = do
                        , foundHow
                        }
       record test' $ do
-        ask >>= liftIO . bumpWakeIO
         pushWorkerEvent (TestFalsified (test' { Test.vm = Nothing }))
         asks (.breakCollector) >>= mapM_ (\collector -> collectFalsified collector vm test')
 

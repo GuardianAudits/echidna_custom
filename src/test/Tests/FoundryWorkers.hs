@@ -2,10 +2,11 @@
 module Tests.FoundryWorkers (foundryWorkerTests) where
 
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay, tryReadMVar)
-import Control.Concurrent.STM (newBroadcastTChanIO)
-import Control.Exception (finally)
+import Control.Concurrent.QSem (signalQSem, waitQSem)
+import Control.Concurrent.STM (newBroadcastTChanIO, readTVarIO)
+import Control.Exception (bracket_, finally)
 import Control.Monad.Reader (runReaderT)
-import Control.Monad (forM, forM_, replicateM, void, when)
+import Control.Monad (forM, forM_, replicateM, replicateM_, void, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef)
@@ -45,7 +46,7 @@ import Echidna.Types.Config (EConfig(..), Env(..), corpusFor)
 import Echidna.Types.Core (CoreKind(..), DictionaryLimits(..), FoundryRuns(..), HowMany(..))
 import Echidna.Types.Corpus (corpusEntries)
 import Echidna.Types.Engine (Engine(..))
-import Echidna.Types.HevmQueue (newHevmQueue)
+import Echidna.Types.HevmQueue (HevmQueue(..), newHevmQueue)
 import Echidna.Types.Evm2 (Evm2(..))
 import Echidna.Types.Solidity (Filter(..), SolConf(..))
 import Echidna.Types.Test (EchidnaTest(..), TestState(..), TestType(..), TestValue(..), didFail)
@@ -476,12 +477,15 @@ foundryWorkerTests = testGroup "Foundry workers"
         let env = env0 { hevmQueue = Just queue }
             files = listDirectory (dir </> waitingFolder)
             wait = testsWithSecond env >>= \found -> when (null found) $ threadDelay 5000 >> wait
+            allSlots act = replicateM_ 2 $ act queue.hevmSlots
         end <- newEmptyMVar
-        -- nobody runs what waits while these are replayed. Then the worker waits until all is run
-        void $ forkFinally (void $ work env vm dict [ ("", pure $ Just [basicTx "some" [AbiUInt 256 x] 0x10000 env.cfg.solConf.contractAddr 1000000 (0, 0)]) | x <- [1, 1, 2] ] 1) (putMVar end)
-        timeout 60_000_000 wait >>= (@?= Just ())
-        failures env >>= (@?= [])
-        files >>= assertBool "a sequence that waits has no file" . (>= 2) . length
+        -- After these the worker runs itself what waits for hevm. It cannot while this thread has
+        -- both slots, so all of it still waits when the test looks, however fast the worker is
+        bracket_ (allSlots waitQSem) (allSlots signalQSem) $ do
+          void $ forkFinally (void $ work env vm dict [ ("", pure $ Just [basicTx "some" [AbiUInt 256 x] 0x10000 env.cfg.solConf.contractAddr 1000000 (0, 0)]) | x <- [1, 1, 2] ] 1) (putMVar end)
+          timeout 60_000_000 wait >>= (@?= Just ())
+          failures env >>= (@?= [])
+          files >>= assertBool "a sequence that waits has no file" . (>= 2) . length
         let run = runWaiting env queue >>= \ran -> tryReadMVar end >>= \ended ->
               when (ran || isNothing ended) $ threadDelay 1000 >> run
         timeout 60_000_000 run >>= (@?= Just ())
@@ -489,6 +493,7 @@ foundryWorkerTests = testGroup "Foundry workers"
         [ ((.call) <$> test.reproducer) | test <- tests, nameOfTest test == "some", didFail test ] @?= [[SolCall ("some", [AbiUInt 256 2])]]
         files >>= (@?= [])
         length <$> unsureTests env >>= (@?= 0)
+        readTVarIO queue.tripwires >>= (@?= 0)
   , withCores "a failure that hevm had not seen when the program was stopped is in a folder, and runs again" $
       withSystemTempDirectory "waiting" $ \dir -> do
         let campaign = prepare "cores/Foundry.sol" "Selfdestructs" FastEvm $ \conf -> (alone Foundry conf) { corpusDir = Just dir }
