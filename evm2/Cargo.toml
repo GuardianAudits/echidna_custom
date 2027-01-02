@@ -10,6 +10,8 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 default = ["foundry"]
 # workers that let Foundry's fuzzer choose their calls, see ../foundry-core
 foundry = ["dep:foundry_core", "dep:foundry-shim", "dep:alloy-dyn-abi", "dep:alloy-json-abi", "dep:serde_json"]
+# use mimalloc for Rust allocations in static musl builds (avoids musl mallocng mmap/TLB churn and futex contention)
+musl-mimalloc = ["dep:mimalloc"]
 # a second count of every instruction to check ours, for developers, see src/referee.rs
 referee = []
 
@@ -27,6 +29,10 @@ k256 = { version = "0.13", features = ["ecdsa"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 psm = "0.1"
+
+# opt-in Rust global allocator for static musl release builds; override is off so C/GHC RTS keeps musl malloc
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "3.7.3", default-features = false, optional = true }
 
 [target.'cfg(not(unix))'.dependencies]
 stacker = "0.1"

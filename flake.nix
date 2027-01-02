@@ -152,7 +152,7 @@
           "AR_${variable}" = "${target.stdenv.cc.bintools.bintools}/bin/${target.stdenv.cc.targetPrefix}ar";
           buildPhase = ''
             runHook preBuild
-            cargo rustc --manifest-path evm2/Cargo.toml --release --offline --lib --crate-type staticlib --target ${triple} -j "$NIX_BUILD_CORES"
+            cargo rustc --manifest-path evm2/Cargo.toml --release --offline --lib --crate-type staticlib ${pkgs.lib.optionalString target.stdenv.hostPlatform.isMusl "--features musl-mimalloc"} --target ${triple} -j "$NIX_BUILD_CORES"
             runHook postBuild
           '';
           installPhase = ''

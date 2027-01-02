@@ -17,6 +17,7 @@ module Echidna.Evm2
   , checkAnswer
   , checkStatus
   , evm2Selftest
+  , evm2Allocator
   , NoAnswer(..)
   , MissingKey(..)
   , untilKnown
@@ -167,6 +168,14 @@ evm2Selftest :: IO Bool
 evm2Selftest
   | available = (\caught version -> caught == 1 && version == wireVersion) <$> c_selftest <*> c_wireVersion
   | otherwise = pure False
+
+-- | Name of the Rust global allocator compiled into @libechidna_evm2@.
+evm2Allocator :: IO String
+evm2Allocator
+  | available = c_allocator <&> \case
+      1 -> "mimalloc"
+      _ -> "system"
+  | otherwise = pure "none"
 
 -- | An error if the library that is linked has another 'wireVersion': its words could mean
 -- anything. 'Echidna.mkEnv' asks before the first of them goes over, with every engine, because

@@ -49,7 +49,7 @@ import Echidna.Cluster.Launch.Sync (SyncCommand, runSync, syncParser)
 import Echidna.Cluster.Replay (replayServer)
 import Echidna.Cluster.Setup (checkCluster)
 import Echidna.Config
-import Echidna.Evm2 (evm2Selftest, noteTotals)
+import Echidna.Evm2 (evm2Allocator, evm2Selftest, noteTotals)
 import Echidna.Evm2.Foreign qualified as Evm2
 import Echidna.HevmQueue (unsureTests)
 import Echidna.LogicalCoverage (mergeLogicalCoverage, logicalCoverageByCore, logicalCoverageToJSON)
@@ -101,7 +101,9 @@ main = withUtf8 $ withCP65001 $ withStrippedExceptions $ do
 -- wire format. How it was linked decides that, so no test of the library alone can tell.
 selftest :: IO ()
 selftest = evm2Selftest >>= \case
-  True -> putStrLn "evm2 selftest: panic caught, same wire version" >> exitSuccess
+  True -> do
+    alloc <- evm2Allocator
+    putStrLn ("evm2 selftest: panic caught, same wire version, allocator: " <> alloc) >> exitSuccess
   False -> hPutStrLn stderr "evm2 selftest: FAILED (no engine, a panic that was not caught, or another wire version)" >> exitFailure
 
 loadWith :: Options -> FilePath -> IO EConfig

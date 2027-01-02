@@ -490,6 +490,13 @@ pub unsafe extern "C" fn evm2_selftest() -> u64 {
     ffi_guard(|| 1, || panic!("evm2_selftest"))
 }
 
+/// Which global allocator this library was compiled with: 1 for mimalloc (static musl release builds),
+/// 0 for the platform system allocator.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn evm2_allocator() -> u64 {
+    ffi_guard(|| 0, || cfg!(all(target_env = "musl", feature = "musl-mimalloc")) as u64)
+}
+
 fn call(machine: &mut Machine, input: Reader<'_>) -> Writer {
     let (block, tx, mode) = read_call(input);
     if mode == 1 {
@@ -659,5 +666,12 @@ mod tests {
         let printed: Vec<_> = (0..=100_000).filter(|number| super::is_printed(*number)).collect();
         assert_eq!(printed, [1, 10, 100, 1_000, 10_000, 100_000]);
         assert!(!super::is_printed(u64::MAX));
+    }
+
+    #[test]
+    fn allocator_and_selftest_report_build_configuration() {
+        let expected = cfg!(all(target_env = "musl", feature = "musl-mimalloc")) as u64;
+        assert_eq!(unsafe { super::evm2_allocator() }, expected);
+        assert_eq!(unsafe { super::evm2_selftest() }, 1);
     }
 }

@@ -444,17 +444,24 @@ the log first, and then set a higher number or `0`.
 ## Memory
 
 What the Rust library and hevm take from the C library is not part of the Haskell
-heap, so `+RTS -M` does not limit it. glibc gives threads memory parts (arenas) of
-their own, which it does not give back well. In a big suite with 8 workers and
-about 300 calls per second this was 1.1 GB after 8 minutes, and 0.5 GB with
-`MALLOC_ARENA_MAX=2` in the environment, at the same speed.
+heap, so `+RTS -M` does not limit it.
 
-It is not the default because workers of a fast suite then wait for each other. A
-small suite with 8 foundry workers on 8 cores made so many calls per second:
+**Static Linux release binaries (musl):** the `evm2` Rust engine uses `mimalloc`
+as its Rust allocator (with C override disabled, so GHC's RTS and C libraries
+continue to use musl). This avoids musl `mallocng`'s cross-core `mmap`/`munmap`
+TLB shootdowns and lock contention under multi-worker fuzzing. If memory is tight,
+`mimalloc` purge behavior can be tuned with standard environment variables such
+as `MIMALLOC_PURGE_DELAY` (milliseconds before returning unused segments to the
+OS).
+
+**Dynamic Linux builds (glibc):** glibc gives threads memory arenas of their own,
+which it does not return aggressively. In a large suite with 8 workers and about
+300 calls per second, setting `MALLOC_ARENA_MAX=2` halved RSS (1.1 GB to 0.5 GB)
+at the same speed, at the cost of lock contention in very fast suites:
 
 | `MALLOC_ARENA_MAX` | 1 | 2 | 4 | 8 | not set |
 |---|---|---|---|---|---|
 | calls per second | 32,000 | 52,000 | 63,000 | 73,000 | 80,000 |
 
-So set it only where memory is short and calls are slow. For the shards of a
-cluster it is `arenas=2` in the pool file.
+So set `MALLOC_ARENA_MAX` only on glibc builds where memory is short and calls
+are slow. For the shards of a cluster it is `arenas=2` in the pool file.

@@ -31,6 +31,7 @@ foreign import ccall safe "evm2_precompile" c_precompile :: Ptr Word64 -> CSize 
 foreign import ccall safe "evm2_machine_judge" c_machineJudge :: Ptr Machine -> Word64 -> IO Word64
 foreign import ccall safe "evm2_machine_judge_alone" c_machineJudgeAlone :: Ptr Machine -> IO Word64
 foreign import ccall safe "evm2_selftest" c_selftest :: IO Word64
+foreign import ccall safe "evm2_allocator" c_allocator :: IO Word64
 foreign import ccall unsafe "evm2_free" c_free :: Ptr Word64 -> CSize -> IO ()
 
 -- the core of a foundry worker, evm2/src/cores.rs
@@ -81,6 +82,8 @@ c_machineJudgeAlone = notBuilt
 -- No panic was caught, and the flag that asks for it works in every build.
 c_selftest :: IO Word64
 c_selftest = pure 0
+c_allocator :: IO Word64
+c_allocator = pure 0
 c_free :: Ptr Word64 -> CSize -> IO ()
 c_free = notBuilt
 c_coreNew :: Ptr Base -> Ptr Word64 -> CSize -> Ptr CSize -> IO (Ptr Word64)

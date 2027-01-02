@@ -1,4 +1,8 @@
 //! Runs Echidna's calls in evm2. State in, one call, state changes out.
+#[cfg(all(target_env = "musl", feature = "musl-mimalloc"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod cheats;
 mod check;
 #[cfg(feature = "foundry")]

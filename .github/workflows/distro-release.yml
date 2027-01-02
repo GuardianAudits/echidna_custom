@@ -101,6 +101,9 @@ jobs:
           selftest=$("./redistributable/bin/echidna" --evm2-selftest)
           echo "$selftest"
           [[ "$selftest" == *"panic caught, same wire version"* ]] || { echo "evm2 unwind/version selftest failed" >&2; exit 1; }
+          if [ "$RUNNER_OS" = Linux ]; then
+            [[ "$selftest" == *"allocator: mimalloc"* ]] || { echo "expected mimalloc allocator on Linux static musl build" >&2; exit 1; }
+          fi
           tar -czf "$NAME-$VERSION-$TUPLE.tar.gz" -C ./redistributable/bin/ echidna echidna-hub
         env:
           NIX_SYSTEM: ${{ matrix.system }}
@@ -125,7 +128,7 @@ jobs:
     name: Create release
     timeout-minutes: 10
     needs: [nixBuild]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
